@@ -10,12 +10,14 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_fused_grouped import FusedGroupedMoEFunction, warm_fused_grouped_moe_kernels
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -175,6 +177,8 @@ class EPExpertComputeMixin:
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+                if self._can_use_fused_grouped_moe(device, dtype) and isinstance(self._fused_glu_mul, GluCombine):
+                    warm_fused_grouped_moe_kernels(self._expert_intermediate_width(), self._fused_glu_mul, device, dtype)
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
@@ -233,6 +237,25 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _can_use_fused_grouped_moe(self, device: torch.device, output_dtype: torch.dtype) -> bool:
+        return (
+            env_flag("HALO_FUSED_GROUPED_MOE", True)
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and device.type == "cuda"
+            and self._use_grouped_mm
+            and self._stores_fused_glu
+            and self._lowp is None
+            and not self.fp32_experts
+            and not (self._expert_adapters_enabled and bool(self._expert_lora_attrs))
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and fused_glu_enabled()
+            and hasattr(self, "gate_up_proj")
+            and hasattr(self, "down_proj")
+            and self.gate_up_proj.dtype == output_dtype
+            and self.down_proj.dtype == output_dtype
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -244,6 +267,33 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        if tokens.dtype == output_dtype and self._can_use_fused_grouped_moe(tokens.device, output_dtype):
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
+            divisor = max(1, getattr(self, "_expert_grad_prescaled_divisor", 1))
+            if (
+                divisor > 1
+                and torch.is_grad_enabled()
+                and (self.gate_up_proj.requires_grad or self.down_proj.requires_grad)
+            ):
+                self._prescaled_step_used = True
+                inv_grad_divisor = 1.0 / divisor
+            else:
+                inv_grad_divisor = 1.0
+            return FusedGroupedMoEFunction.apply(
+                tokens,
+                self.gate_up_proj,
+                self.down_proj,
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                offs,
+                self._fused_glu_mul,
+                inv_grad_divisor,
+            )
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

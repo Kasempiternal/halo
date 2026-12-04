@@ -10,8 +10,67 @@ import triton.language as tl
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+_SCATTER_BLOCK_N = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+
+
+@triton.jit(do_not_specialize=["n_elem"])
+def _scatter_sum_1d_kernel(
+    grad_out_ptr,
+    idx_ptr,
+    grad_table_ptr,
+    n_elem,
+    BLOCK_N: tl.constexpr,
+):
+    """Deterministic atomic-free scatter-add into a small 1D parameter table (e.g. per-expert scale)."""
+    table_idx = tl.program_id(0)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for start in range(0, n_elem, BLOCK_N):
+        offs = start + tl.arange(0, BLOCK_N)
+        mask = offs < n_elem
+        idx = tl.load(idx_ptr + offs, mask=mask, other=-1)
+        g = tl.load(grad_out_ptr + offs, mask=mask & (idx == table_idx), other=0.0).to(tl.float32)
+        acc += g
+    tl.store(grad_table_ptr + table_idx, tl.sum(acc, axis=0))
+
+
+class _AtomicFreeIndex1D(torch.autograd.Function):
+    """``table[indices]`` with deterministic atomic-free scatter-sum backward."""
+
+    @staticmethod
+    def forward(ctx, table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(indices)
+        ctx.table_len = table.shape[0]
+        ctx.table_dtype = table.dtype
+        return table.index_select(0, indices.reshape(-1)).view(indices.shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (indices,) = ctx.saved_tensors
+        table_len = ctx.table_len
+        flat_idx = indices.reshape(-1).contiguous()
+        flat_grad = grad_out.reshape(-1).contiguous()
+        n_elem = flat_idx.numel()
+        if not flat_grad.is_cuda or n_elem == 0:
+            acc = torch.zeros(table_len, device=flat_grad.device, dtype=torch.float32)
+            if n_elem:
+                acc.index_add_(0, flat_idx, flat_grad.to(torch.float32))
+            return acc.to(ctx.table_dtype), None
+        grad_table = torch.empty(table_len, device=flat_grad.device, dtype=torch.float32)
+        _scatter_sum_1d_kernel[(table_len,)](
+            flat_grad,
+            flat_idx,
+            grad_table,
+            n_elem,
+            BLOCK_N=_SCATTER_BLOCK_N,
+        )
+        return grad_table.to(ctx.table_dtype), None
+
+
+def atomic_free_index_1d(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Gather ``table[indices]`` for a 1D parameter with atomic-free fp32 gradient accumulation."""
+    return _AtomicFreeIndex1D.apply(table, indices)
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.

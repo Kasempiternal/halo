@@ -158,6 +158,8 @@ class EPMoELayerBase(
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
+        self._expert_grad_prescaled_divisor = 1
+        self._prescaled_step_used = False
 
         # Not cacheable once experts are FSDP2-managed: the unsharded param's version counter is pinned,
         # so the per-step quant cache would serve step-0 weights forever.

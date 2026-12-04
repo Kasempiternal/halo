@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import triton
+import triton.language as tl
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
@@ -45,11 +50,128 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
+_NORM_BLOCK_SIZE = 1024
+_NORM_BLOCKS_PER_PROGRAM = 16
+_NORM_MAX_TENSORS = 256
+_NORM_HALVINGS = 8  # log2(256)
+_NORM_MAX_STAGING_SLOTS = 16
+_NORM_STAGING_POOL: dict[int, list[list[Any]]] = {}
+
+
+@triton.jit(do_not_specialize=["num_tensors"])
+def _multi_tensor_norm_sq_kernel(
+    base_ptr,
+    table_ptr,
+    out_sq_ptr,
+    num_tensors,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    HALVINGS: tl.constexpr,
+):
+    """Sum squared L2 norms of up to 256 contiguous CUDA bf16 shards into a scalar fp32 accumulator.
+    Table rows (int64, stride ``num_tensors``): row 0 = first_program, row 1 = numel, row 2 = elem_offset."""
+    pid = tl.program_id(0)
+    tensor = 0
+    for level in tl.static_range(HALVINGS):
+        probe = tl.minimum(tensor + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
+        tensor = tl.where(tl.load(table_ptr + probe) <= pid, probe, tensor)
+    n_elements = tl.load(table_ptr + num_tensors + tensor)
+    elem_off = tl.load(table_ptr + 2 * num_tensors + tensor)
+    data_ptr = base_ptr + elem_off
+    first_block = (pid - tl.load(table_ptr + tensor)) * BLOCKS_PER_PROGRAM
+    end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
+
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for block in range(first_block, end_block):
+        offs = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        x = tl.load(data_ptr + offs, mask=offs < n_elements, other=0.0).to(tl.float32)
+        acc += x * x
+    tl.atomic_add(out_sq_ptr, tl.sum(acc, axis=0))
+
+
+def _acquire_norm_staging_slot(device: torch.device) -> list[Any]:
+    dev_idx = 0 if device.index is None else device.index
+    pool = _NORM_STAGING_POOL.setdefault(dev_idx, [])
+    for idx, slot in enumerate(pool):
+        if slot[0] is None or slot[0].query():
+            pool.append(pool.pop(idx))
+            return slot
+    if len(pool) < _NORM_MAX_STAGING_SLOTS:
+        slot = [None, torch.empty(3 * _NORM_MAX_TENSORS, dtype=torch.int64, pin_memory=True)]
+        pool.append(slot)
+        return slot
+    oldest = pool.pop(0)
+    oldest[0].synchronize()
+    pool.append(oldest)
+    return oldest
+
+
+def _triton_bf16_norm_sq(shards: list[torch.Tensor], device: torch.device) -> torch.Tensor:
+    out_sq = torch.zeros((), device=device, dtype=torch.float32)
+    per_program = _NORM_BLOCK_SIZE * _NORM_BLOCKS_PER_PROGRAM
+    stream = torch.cuda.current_stream(device)
+    for start in range(0, len(shards), _NORM_MAX_TENSORS):
+        batch = shards[start : start + _NORM_MAX_TENSORS]
+        n = len(batch)
+        base = batch[0]
+        base_ptr = base.data_ptr()
+        elem_size = base.element_size()
+        slot = _acquire_norm_staging_slot(device)
+        host_tbl = slot[1][: 3 * n].view(3, n)
+        tbl_np = np.asarray(host_tbl)
+        num_programs = 0
+        for idx, s in enumerate(batch):
+            ne = s.numel()
+            tbl_np[0, idx] = num_programs
+            tbl_np[1, idx] = ne
+            tbl_np[2, idx] = (s.data_ptr() - base_ptr) // elem_size
+            num_programs += (ne + per_program - 1) // per_program
+        dev_tbl = host_tbl.to(device, non_blocking=True)
+        _multi_tensor_norm_sq_kernel[(num_programs,)](
+            base,
+            dev_tbl,
+            out_sq,
+            n,
+            BLOCK_SIZE=_NORM_BLOCK_SIZE,
+            BLOCKS_PER_PROGRAM=_NORM_BLOCKS_PER_PROGRAM,
+            TABLE_SIZE=_NORM_MAX_TENSORS,
+            HALVINGS=_NORM_HALVINGS,
+            num_warps=4,
+        )
+        ev = slot[0]
+        if ev is None:
+            ev = torch.cuda.Event()
+            slot[0] = ev
+        ev.record(stream)
+    return out_sq
+
+
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if (
+        isinstance(device, torch.device)
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+        and not torch.are_deterministic_algorithms_enabled()
+        and env_flag("HALO_TRITON_GRAD_NORM", True)
+    ):
+        bf16_fast: list[torch.Tensor] = []
+        rest: list[torch.Tensor] = []
+        for s in shards:
+            if s.is_cuda and s.device == device and s.dtype == torch.bfloat16 and s.is_contiguous() and s.numel() > 0:
+                bf16_fast.append(s)
+            elif s.numel() > 0:
+                rest.append(s)
+        if bf16_fast:
+            total = _triton_bf16_norm_sq(bf16_fast, device)
+            if rest:
+                norms = torch._foreach_norm(rest, dtype=torch.float32)
+                total = total + torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+            return total
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -154,8 +276,32 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        cache = getattr(self, "_defer_opt_param_cache", None)
+        if cache is not None and cache[0] is optimizer and len(cache[1]) == len(params):
+            cached_params, stepped_only = cache[1], cache[2]
+            if all(a is b for a, b in zip(cached_params, params, strict=True)) and not any(
+                p.grad is not None for p in stepped_only
+            ):
+                return optimizer
+        stepped_list = [p for group in optimizer.param_groups for p in group["params"]]
+        if len(stepped_list) == len(params) and all(a is b for a, b in zip(stepped_list, params, strict=True)):
+            self._defer_opt_param_cache = (optimizer, tuple(params), ())
+            return optimizer
+        clipped_ids = {id(p) for p in params}
+        stepped_ids = {id(p) for p in stepped_list}
+        if (
+            stepped_ids.issuperset(clipped_ids)
+            and len(stepped_ids) == len(stepped_list)
+            and len(clipped_ids) == len(params)
+        ):
+            stepped_only = tuple(p for p in stepped_list if id(p) not in clipped_ids)
+            if len(params) == len(stepped_list) - len(stepped_only):
+                self._defer_opt_param_cache = (optimizer, tuple(params), stepped_only)
+                if not any(p.grad is not None for p in stepped_only):
+                    return optimizer
+                return None
         clipped = {id(p) for p in params if p.grad is not None}
-        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
+        stepped = {id(p) for p in stepped_list if p.grad is not None}
         return optimizer if clipped == stepped else None
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
@@ -167,6 +313,8 @@ class GradientClippingMixin:
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
+        ep_cfg = self._ep_config
+        ep_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -174,22 +322,34 @@ class GradientClippingMixin:
         elif self._fsdp_wrapped:
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+            top = self._top_level_model()
             expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            cached = getattr(self, "_fsdp_shard_group_cache", None)
+            if cached is not None and cached[0] is top and cached[1] is expert_ids:
+                group = cached[2]
+            else:
+                sharded = next(
+                    (p for p in top.parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+                    None,
+                )
+                group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                self._fsdp_shard_group_cache = (top, expert_ids, group)
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size <= 1
+                and ep_cfg.dispatch_ep_group is not None
+                and ep_cfg.dispatch_ep_group == group
+            ):
+                pair = torch.stack((norm_sq["fsdp_full"], norm_sq["expert"]))
+                dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + pair.sum()
+                ep_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not ep_reduced:
             expert_norm_sq = norm_sq["expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
@@ -207,23 +367,39 @@ class GradientClippingMixin:
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
+        entry = getattr(self, "_grad_bucket_cache_entry", None)
+        if (
+            entry is not None
+            and entry[0] is expert_ids
+            and entry[1] is tp_sharded_plain_ids
+            and entry[2] is self._device_mesh
+        ):
+            bucket_cache = entry[3]
+        else:
+            bucket_cache = {}
+            self._grad_bucket_cache_entry = (expert_ids, tp_sharded_plain_ids, self._device_mesh, bucket_cache)
         shards: dict[str, list[torch.Tensor]] = {
             name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
         }
+        no_mesh = self._device_mesh is None
         for param in params:
             grad = param.grad
             if grad is None:
                 continue
+            pid = id(param)
             is_dtensor = isinstance(grad, DTensor)
-            tp_disjoint = id(param) in tp_sharded_plain_ids
-            if id(param) in expert_ids:
-                bucket = "expert"
-            elif is_dtensor and self._device_mesh is None:
-                bucket = "fsdp_full"
-            elif is_dtensor or tp_disjoint:
-                bucket = self._sharded_grad_bucket(grad, tp_disjoint)
-            else:
-                bucket = "other"
+            bucket = bucket_cache.get(pid)
+            if bucket is None:
+                tp_disjoint = pid in tp_sharded_plain_ids
+                if pid in expert_ids:
+                    bucket = "expert"
+                elif is_dtensor and no_mesh:
+                    bucket = "fsdp_full"
+                elif is_dtensor or tp_disjoint:
+                    bucket = self._sharded_grad_bucket(grad, tp_disjoint)
+                else:
+                    bucket = "other"
+                bucket_cache[pid] = bucket
             shards[bucket].append(grad._local_tensor if is_dtensor else grad)
         return shards
 

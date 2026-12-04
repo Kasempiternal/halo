@@ -19,6 +19,8 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2AllGatherBackend
+from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -72,7 +74,8 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        idx_dtype = getattr(dispatcher.backend, "topk_idx_dtype", None) or deep_ep().topk_idx_t
+        topk_idx = topk_idx.contiguous().to(idx_dtype)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
@@ -167,6 +170,16 @@ class DeepEPDispatcher:
         if self._noop:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
+            return
+        if (
+            self.ep_size == 2
+            and not self.spans_domains
+            and ep_config.ep_buffer_backend != "legacy"
+            and env_flag("HALO_EP2_ALLGATHER", True)
+        ):
+            self.backend = EP2AllGatherBackend(self, ep_config)
+            if is_global_main_process():
+                logger.info("DeepEPDispatcher (ep2_allgather): NVLink AllGather/ReduceScatter backend (no DeepEP IPC buffer)")
             return
         if not deep_ep_available():
             raise ImportError(

@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -279,24 +280,159 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+_TEXT_ONLY_INPUT_KEYS = frozenset(
+    {
+        "input_ids",
+        "attention_mask",
+        "labels",
+        "shift_labels",
+        "position_ids",
+        "token_type_ids",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+        "num_items_in_batch",
+    }
+)
+_MODALITY_STATE: dict[str, object] | None = None
+_MODALITY_BUFFERS: dict[int, list] = {}
+
+
+def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window: bool) -> None:
+    """Async overlap a 1-byte global check indicating whether any rank holds non-text (e.g. image) inputs."""
+    global _MODALITY_STATE
+    if not is_fsdp or not dist.is_initialized() or not env_flag("HALO_FSDP_SKIP_TEXT_GRAD_AGREE", True):
+        _MODALITY_STATE = None
+        return
+    prev_mm = bool(_MODALITY_STATE and _MODALITY_STATE.get("window_has_mm", False))
+    local_text_only = isinstance(inputs, dict) and all(
+        key in _TEXT_ONLY_INPUT_KEYS or value is None for key, value in inputs.items()
+    )
+    local_has_mm = 0 if local_text_only else 1
+    if dist.get_backend() == "nccl" and torch.cuda.is_available():
+        dev_idx = torch.cuda.current_device()
+        bufs = _MODALITY_BUFFERS.get(dev_idx)
+        if bufs is None:
+            dev = torch.device("cuda", dev_idx)
+            bufs = [
+                torch.zeros(1, dtype=torch.uint8, device=dev),
+                torch.zeros(1, dtype=torch.uint8, pin_memory=True),
+                torch.cuda.Stream(device=dev),
+                torch.cuda.Event(),
+                torch.cuda.Event(),
+                False,
+            ]
+            _MODALITY_BUFFERS[dev_idx] = bufs
+        dev_buf, host_pin, d2h_stream, allreduce_ev, d2h_ev, pending_d2h = bufs
+        if pending_d2h:
+            d2h_ev.synchronize()
+            bufs[5] = False
+        dev_buf.fill_(local_has_mm)
+        dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX)
+        allreduce_ev.record(torch.cuda.current_stream(dev_idx))
+        d2h_stream.wait_event(allreduce_ev)
+        with torch.cuda.stream(d2h_stream):
+            host_pin.copy_(dev_buf, non_blocking=True)
+            d2h_ev.record(d2h_stream)
+        bufs[5] = True
+        _MODALITY_STATE = {
+            "d2h_ev": d2h_ev,
+            "host_pin": host_pin,
+            "resolved": None,
+            "window_has_mm": prev_mm,
+            "is_last_in_window": is_last_in_window,
+            "bufs": bufs,
+        }
+        return
+    cpu_buf = torch.tensor([local_has_mm], dtype=torch.uint8)
+    dist.all_reduce(cpu_buf, op=dist.ReduceOp.MAX)
+    _MODALITY_STATE = {
+        "d2h_ev": None,
+        "host_pin": cpu_buf,
+        "resolved": int(cpu_buf[0].item()),
+        "window_has_mm": prev_mm,
+        "is_last_in_window": is_last_in_window,
+    }
+
+
+def end_fsdp2_step_modality_check() -> None:
+    """Resolve and advance/reset window modality state at end of ``training_step``."""
+    global _MODALITY_STATE
+    state = _MODALITY_STATE
+    if state is None:
+        return
+    if state["is_last_in_window"]:
+        _MODALITY_STATE = None
+        return
+    if state["resolved"] is None:
+        d2h_ev = state["d2h_ev"]
+        if d2h_ev is not None:
+            d2h_ev.synchronize()
+            if state.get("bufs") is not None:
+                state["bufs"][5] = False
+        state["resolved"] = int(state["host_pin"][0].item())
+    if state["resolved"]:
+        state["window_has_mm"] = True
+
+
+def _resolved_step_text_only() -> bool:
+    state = _MODALITY_STATE
+    if state is None:
+        return False
+    if state["window_has_mm"]:
+        return False
+    if state["resolved"] is None:
+        d2h_ev = state["d2h_ev"]
+        if d2h_ev is not None:
+            d2h_ev.synchronize()
+            if state.get("bufs") is not None:
+                state["bufs"][5] = False
+        state["resolved"] = int(state["host_pin"][0].item())
+    if state["resolved"]:
+        state["window_has_mm"] = True
+        return False
+    return True
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
     gradient; what no rank reached keeps ``grad is None``, so a text-only run never writes its tower."""
-    trainable = [fsdp_param for fsdp_param in group.fsdp_params if fsdp_param.sharded_param.requires_grad]
+    num_params = len(group.fsdp_params)
+    cached_trainable = getattr(group, "_halo_trainable_fsdp_params", None)
+    if cached_trainable is not None and cached_trainable[0] == num_params:
+        trainable = cached_trainable[1]
+    else:
+        trainable = [fsdp_param for fsdp_param in group.fsdp_params if fsdp_param.sharded_param.requires_grad]
+        group._halo_trainable_fsdp_params = (num_params, trainable)
     if not trainable:
         return
-    local = [
-        fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
-        for fsdp_param in trainable
-    ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+    text_only_step = _resolved_step_text_only()
+    if text_only_step and getattr(group, "_halo_text_only_verified", None) == len(trainable):
+        return
+    local = []
+    for fsdp_param in trainable:
+        unsharded = getattr(fsdp_param, "_unsharded_param", None)
+        local.append(
+            unsharded is not None
+            and (unsharded.grad is not None or fsdp_param.unsharded_accumulated_grad is not None)
+        )
+    n_trainable = len(local)
+    flags = torch.tensor(local + [not x for x in local], dtype=torch.uint8, device=group.device)
     # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
     if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
     if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+    flags_list = flags.tolist()
+    anywhere_list = flags_list[:n_trainable]
+    missing_anywhere_list = flags_list[n_trainable:]
+    mismatch_anywhere = any(
+        anywhere and missing_anywhere
+        for anywhere, missing_anywhere in zip(anywhere_list, missing_anywhere_list, strict=True)
+    )
+    for fsdp_param, here, anywhere in zip(trainable, local, anywhere_list, strict=True):
         if anywhere and not here:
             fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.
@@ -304,6 +440,8 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         for fsdp_param in trainable:
             fsdp_param.accumulate_unsharded_grad_if_needed()
             fsdp_param.to_accumulated_grad_if_needed()
+    if text_only_step and not mismatch_anywhere:
+        group._halo_text_only_verified = n_trainable
 
 
 def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
@@ -379,6 +517,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        unit_heads: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -386,6 +525,7 @@ def apply_fsdp2_per_layer(
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
+            unit_heads.append(unit_layers[0])
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
@@ -394,6 +534,11 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        for prev_head, next_head in zip(unit_heads, unit_heads[1:], strict=False):
+            if isinstance(prev_head, FSDPModule) and isinstance(next_head, FSDPModule):
+                prev_head.set_modules_to_forward_prefetch([next_head])
+        if unit_heads and isinstance(embed_backbone, FSDPModule) and isinstance(unit_heads[0], FSDPModule):
+            embed_backbone.set_modules_to_forward_prefetch([unit_heads[0]])
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -599,11 +744,21 @@ def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
 def _holds_unsharded_grad(group: FSDPParamGroup) -> bool:
     """Whether a parameter of ``group`` holds a gradient FSDP2 has not reduce-scattered onto its shard: autograd's
     on the unsharded parameter, or the accumulator a ``set_requires_gradient_sync(False)`` microstep keeps."""
-    return any(
-        hasattr(fsdp_param, "_unsharded_param")
-        and (fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None)
-        for fsdp_param in group.fsdp_params
-    )
+    for fsdp_param in group.fsdp_params:
+        unsharded = getattr(fsdp_param, "_unsharded_param", None)
+        if unsharded is not None and (unsharded.grad is not None or fsdp_param.unsharded_accumulated_grad is not None):
+            return True
+    return False
+
+
+def finish_and_verify_fsdp2_post_backward(groups: list[FSDPParamGroup]) -> int:
+    """Single-pass post-backward completion and verification over ``groups``."""
+    pending = [group for group in groups if group.is_unsharded or _holds_unsharded_grad(group)]
+    if not pending:
+        return 0
+    reduced = complete_fsdp2_post_backward(groups)
+    reject_unfinished_fsdp2_backward(groups)
+    return reduced
 
 
 def complete_fsdp2_post_backward(groups: list[FSDPParamGroup]) -> int:

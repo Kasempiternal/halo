@@ -10,10 +10,9 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.fsdp import (
-    complete_fsdp2_post_backward,
+    finish_and_verify_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
-    reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
@@ -103,8 +102,7 @@ class GradientSyncMixin:
             self._fsdp2_groups_of = (model, groups)
         if not groups:
             return
-        reduced = complete_fsdp2_post_backward(groups)
-        reject_unfinished_fsdp2_backward(groups)
+        reduced = finish_and_verify_fsdp2_post_backward(groups)
         if reduced and not getattr(self, "_fsdp2_completion_logged", False) and is_global_main_process():
             self._fsdp2_completion_logged = True
             logger.info(
@@ -156,6 +154,22 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
+    def _prescaled_expert_param_ids(self, expert_divisor: int) -> set[int]:
+        """Ids of expert FFN weights whose gradients were already divided by ``expert_divisor`` in backward."""
+        prescaled: set[int] = set()
+        for layer in self._ep_layers():
+            if getattr(layer, "_prescaled_step_used", False) and getattr(
+                layer, "_expert_grad_prescaled_divisor", 1
+            ) == expert_divisor:
+                layer._prescaled_step_used = False
+                for attr in ("gate_up_proj", "down_proj"):
+                    param = getattr(layer, attr, None)
+                    if param is not None:
+                        prescaled.add(id(param))
+            else:
+                layer._prescaled_step_used = False
+        return prescaled
+
     def _run_deferred_grad_sweep(self) -> None:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
@@ -176,12 +190,18 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
+            prescaled = (
+                self._prescaled_expert_param_ids(expert_divisor)
+                if hasattr(self, "_prescaled_expert_param_ids")
+                else set()
+            )
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            for param in expert_params:
+                if param.grad is not None and id(param) not in prescaled:
+                    param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -190,9 +210,14 @@ class GradientSyncMixin:
                 expert_grads, op=dist.ReduceOp.SUM, divisor=expert_divisor, group=replica_group, fp32=fp32
             )
         else:
+            prescaled = (
+                self._prescaled_expert_param_ids(expert_divisor)
+                if hasattr(self, "_prescaled_expert_param_ids")
+                else set()
+            )
             # R==1: the combine already summed every replica, so only the storage-dtype divide remains,
             # and with no collective an expert this rank never touched keeps grad None.
-            expert_grads = [p.grad for p in expert_params if p.grad is not None]
+            expert_grads = [p.grad for p in expert_params if p.grad is not None and id(p) not in prescaled]
             if expert_grads:
                 torch._foreach_div_(expert_grads, expert_divisor)
         # DP-scope AVG, not data_parallel_size: the per-rank loss is mean-normalized.
@@ -213,12 +238,16 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG)."""
+        model = self._top_level_model()
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        cache = getattr(self, "_deferred_params_cache", None)
+        if cache is not None and cache[0] is model and cache[1] is ep_cfg and cache[2] is expert_ids and cache[3] is ep_ids:
+            return cache[4]
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +264,10 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        result = (expert_params, world_params, replica_params)
+        if isinstance(model, nn.Module):
+            self._deferred_params_cache = (model, ep_cfg, expert_ids, ep_ids, result)
+        return result
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

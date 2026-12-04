@@ -3,6 +3,8 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 
 import torch
@@ -10,8 +12,9 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.env import env_flag, env_non_negative_int
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
+from halo.kernels.flash_wide_head import WIDE_FLASH_HEAD_DIM, warm_wide_flash_kernels, wide_flash_attention
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -20,6 +23,7 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -61,6 +65,7 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_SLIDING_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -167,6 +172,96 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_flash_sliding_varlen_fn() -> tuple | None:
+    """Resolve the fastest installed Flash varlen kernel for sliding-window GQA on CUDA, or ``None`` if unavailable."""
+    candidates = ("flash_attention_3", "flash_attention_2") if is_hopper_gpu() else ("flash_attention_2",)
+    for impl in candidates:
+        try:
+            fn = flash_kernel(impl, varlen=True)
+            params = inspect.signature(fn).parameters
+        except (ImportError, Exception):
+            continue
+        if "window_size" in params and "softmax_scale" in params:
+            return fn, "deterministic" in params
+    return None
+
+
+def _resolve_flash_sliding_varlen_fn() -> tuple | None:
+    if not env_flag("HALO_FLASH_SLIDING", True):
+        return None
+    return _cached_flash_sliding_varlen_fn()
+
+
+def sliding_causal_documents(attention_mask: torch.Tensor, sliding_window: int) -> tuple[torch.Tensor, int] | None:
+    """``(cu_seqlens, max_len)`` when each query attends its own document clipped to ``sliding_window`` keys up to
+    itself; ``None`` for any other mask. Built once per ``(attention_mask, sliding_window)``."""
+    cache = getattr(attention_mask, _SLIDING_DOCUMENTS_ATTR, None)
+    if isinstance(cache, dict) and sliding_window in cache:
+        return cache[sliding_window]
+    batch, _, seq, _ = attention_mask.shape
+    positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
+    causal = torch.ones((), dtype=torch.bool, device=attention_mask.device)
+    starts: list[torch.Tensor] = []
+    documents: tuple[torch.Tensor, int] | None = None
+    for row in attention_mask.to(torch.bool):
+        intervals = key_intervals(row[0])
+        if intervals is None:
+            break
+        first, last = intervals
+        begins = first == positions
+        document_start = torch.where(begins, positions, 0).cummax(dim=0).values
+        expected_first = torch.maximum(document_start, positions - (sliding_window - 1))
+        causal &= ((last == positions) & (first == expected_first)).all()
+        starts.append(positions[begins] + len(starts) * seq)
+    else:
+        if causal.item():
+            cu_seqlens = torch.cat([*starts, positions.new_tensor([batch * seq])])
+            documents = cu_seqlens, int(cu_seqlens.diff().max())
+    if not isinstance(cache, dict):
+        cache = {}
+        setattr(attention_mask, _SLIDING_DOCUMENTS_ATTR, cache)
+    cache[sliding_window] = documents
+    return documents
+
+
+def _flash_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    documents: tuple[torch.Tensor, int],
+    scaling: float,
+    sliding_window: int,
+    resolved: tuple,
+) -> torch.Tensor:
+    """Native-GQA varlen FlashAttention sliding window; returns ``[B, S, H, D]``."""
+    fn, has_deterministic = resolved
+    batch, heads, seq, dim = query.shape
+    cu_seqlens, max_len = documents
+    query, key, value = to_autocast_dtype(query, key, value)
+    q = query.transpose(1, 2).reshape(batch * seq, heads, dim).contiguous()
+    k = key.transpose(1, 2).reshape(batch * seq, key.shape[1], dim).contiguous()
+    v = value.transpose(1, 2).reshape(batch * seq, value.shape[1], dim).contiguous()
+    extra = {"deterministic": torch.are_deterministic_algorithms_enabled()} if has_deterministic else {}
+    with torch.autocast(query.device.type, enabled=False):
+        out = fn(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_len,
+            max_len,
+            softmax_scale=scaling,
+            causal=True,
+            window_size=(sliding_window - 1, 0),
+            **extra,
+        )
+    if isinstance(out, tuple):
+        out = out[0]
+    return out.view(batch, seq, heads, dim)
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -407,6 +502,10 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+def _wide_flash_min_seq() -> int:
+    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 4096)
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -420,7 +519,8 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    FlexAttention, wide-head ones past the budget on Split-D Triton FlashAttention or mem-efficient attention per
+    document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -440,10 +540,50 @@ def flex_sliding_attention(
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     if (
         mem_efficient_only
+        and env_flag("HALO_WIDE_FLASH_ATTN", True)
+        and query.shape[-1] == WIDE_FLASH_HEAD_DIM
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-2] >= _wide_flash_min_seq()
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and (is_causal is None or is_causal)
+    ):
+        documents: tuple[torch.Tensor, int] | None = None
+        if attention_mask is None:
+            batch, _, seq, _ = query.shape
+            cu_seqlens = torch.arange(0, (batch + 1) * seq, seq, dtype=torch.int32, device=query.device)
+            documents = (cu_seqlens, seq)
+        elif _varlen_serves(query, key, attention_mask):
+            documents = causal_documents(attention_mask)
+        if documents is not None:
+            return wide_flash_attention(query, key, value, documents, scale), None
+    if (
+        mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if (
+        eligible
+        and (is_causal is None or is_causal)
+        and sliding_window is not None
+        and sliding_window > 0
+        and query.shape[-1] == value.shape[-1]
+        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and query.shape[-2] == key.shape[-2]
+    ):
+        resolved = _resolve_flash_sliding_varlen_fn()
+        if resolved is not None:
+            if attention_mask is None:
+                batch, _, seq, _ = query.shape
+                cu_seqlens = torch.arange(0, (batch + 1) * seq, seq, dtype=torch.int32, device=query.device)
+                documents: tuple[torch.Tensor, int] | None = (cu_seqlens, seq)
+            elif attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2]):
+                documents = sliding_causal_documents(attention_mask, sliding_window)
+            else:
+                documents = None
+            if documents is not None:
+                return _flash_sliding_attention(query, key, value, documents, scale, sliding_window, resolved), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
@@ -509,11 +649,18 @@ def warm_flex_sliding_kernels(
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    wide_calls = [
+        call
+        for call in attention_calls(model)
+        if call.head_dim == WIDE_FLASH_HEAD_DIM and call.v_head_dim == WIDE_FLASH_HEAD_DIM and call.softcap is None
+    ]
+    if wide_calls and env_flag("HALO_WIDE_FLASH_ATTN", True):
+        warm_wide_flash_kernels(wide_calls, dtype=dtype, device=device)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return
-    if device is None:
-        device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import types
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -16,12 +17,17 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import (
+    begin_fsdp2_step_modality_check,
+    end_fsdp2_step_modality_check,
+    reshard_fsdp2_modules,
+)
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -176,6 +182,34 @@ def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str,
     if config.is_cp_mode:
         fields["parallelism/cp_size"] = config.cp_size
     return fields
+
+
+def _ensure_fast_model_train(model: nn.Module) -> None:
+    """Short-circuit repeat ``model.train(True)`` walks over thousands of submodules once latched in train mode."""
+    if not isinstance(model, nn.Module) or not env_flag("HALO_FAST_MODEL_TRAIN", True):
+        return
+    if getattr(model, "_halo_fast_train_installed", False):
+        return
+    orig_train = model.train
+    orig_add_module = model.add_module
+
+    def fast_train(self, mode: bool = True):
+        if mode and getattr(self, "_halo_train_mode_latched", False):
+            return self
+        self._halo_train_mode_latched = False
+        result = orig_train(mode)
+        if mode:
+            self._halo_train_mode_latched = True
+        return result
+
+    def invalidate_on_add_module(self, name: str, module: nn.Module | None) -> None:
+        self._halo_train_mode_latched = False
+        orig_add_module(name, module)
+
+    model._halo_train_mode_latched = False
+    model._halo_fast_train_installed = True
+    model.train = types.MethodType(fast_train, model)
+    model.add_module = types.MethodType(invalidate_on_add_module, model)
 
 
 class DistributedTrainerMixin(
@@ -423,6 +457,16 @@ class DistributedTrainerMixin(
         # global grad norm and the ETP generation broadcast all read the process groups it holds.
         ep_layers = self._ep_layers()
         self._ep_config = ep_layers[0].ep_config if ep_layers else None
+        if (
+            self._ep_config is not None
+            and self._ep_config.runs_post_backward_sweep
+            and not self._ep_config.sweep_reduces_across_replicas
+        ):
+            expert_divisor = self._ep_config.stage_world_size // self._ep_config.expert_tp_size
+            if expert_divisor > 1:
+                for ep_layer in ep_layers:
+                    if hasattr(ep_layer, "_expert_grad_prescaled_divisor"):
+                        ep_layer._expert_grad_prescaled_divisor = expert_divisor
 
         self._wrap_for_parallel_mode()
 
@@ -578,7 +622,12 @@ class DistributedTrainerMixin(
 
     def _top_level_model(self) -> nn.Module:
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        cached = getattr(self, "_cached_top_level_model", None)
+        if cached is not None and cached[0] is self.model:
+            return cached[1]
+        top = unwrap_framework_wrappers(self.model)
+        self._cached_top_level_model = (self.model, top)
+        return top
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -626,11 +675,15 @@ class DistributedTrainerMixin(
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
             return loss
+        _ensure_fast_model_train(model)
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
-        self._set_window_end(self.accelerator.sync_gradients)
+        is_last = self.accelerator.sync_gradients
+        self._set_window_end(is_last)
+        begin_fsdp2_step_modality_check(inputs, is_fsdp=self._fsdp_wrapped, is_last_in_window=is_last)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
+            self._finish_fsdp2_backward(model)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -640,8 +693,9 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
-        self._finish_fsdp2_backward(model)
-        if self.accelerator.sync_gradients:
+        finally:
+            end_fsdp2_step_modality_check()
+        if is_last:
             free_retired_ep_buffers()
         return loss
 
@@ -689,6 +743,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        _ensure_fast_model_train(self.model)
         return self.optimizer
 
     def cleanup_ep(self):

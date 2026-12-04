@@ -13,6 +13,7 @@ from types import ModuleType
 
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
+from halo.kernels.gemma4_rope import patch_gemma4_rope
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.model_loading.liger.fused_modules import GLU_FLAGS, apply_fused_modules, apply_fused_modules_to_model
@@ -128,6 +129,9 @@ class LigerApplier:
         if flags.get("cross_entropy"):
             patch_loss_utils_cross_entropy()
             patched.append("CrossEntropy")
+
+        if any(mt in ("gemma4", "gemma4_text") for mt in spec.model_types) and patch_gemma4_rope():
+            patched.append("FusedRoPE")
 
         if model is not None:
             apply_fused_modules_to_model(model, spec, flags)
