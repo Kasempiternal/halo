@@ -87,8 +87,8 @@ def _liger_model_types(model_config) -> tuple[str | None, str | None]:
 
 
 def _resolve_applier(model_type: str | None, fallback_type: str | None) -> tuple[str | None, Callable | None]:
-    """``(model_type, applier)``: the toolkit's for either spelling, else upstream's, as an upstream wrapper applier
-    (Gemma 4's) would replace the roles the tower's spec takes over."""
+    """``(model_type, applier)``: the toolkit's for either spelling, else upstream's, so an upstream wrapper applier
+    never replaces the roles a tower's toolkit spec takes over."""
     for registry in _APPLIER_REGISTRIES:
         for candidate in (model_type, fallback_type):
             if candidate in registry:

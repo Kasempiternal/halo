@@ -337,11 +337,19 @@ def test_the_trainer_re_sanitization_forces_the_swap_off_too(model_type, paralle
     assert config["rms_norm"] is not _toolkit_takes_over(model_type, "rms_norm")
 
 
-@pytest.mark.parametrize(("model_type", "role"), [("gpt_oss", "rms_norm"), ("gemma4_text", "geglu")])
+@pytest.mark.parametrize(
+    ("model_type", "role"),
+    [
+        ("gpt_oss", "rms_norm"),
+        ("gemma4", "geglu"),
+        ("gemma4", "fused_linear_cross_entropy"),
+        ("gemma4_text", "geglu"),
+    ],
+)
 def test_the_trainer_re_sanitization_turns_the_taken_over_roles_off(model_type, role):
     """Upstream's instance patch would bind its variant over the family's (the llama-cast norm over GptOss's
-    Gemma-cast one)."""
-    assert role in liger_applier(model_type).spec.upstream_off, "premise: the spec took it over"
+    Gemma-cast one, or upstream's GeGLU/FLCE over Gemma 4's toolkit-owned roles)."""
+    assert not liger_applier(model_type).hands_upstream(role), "premise: the toolkit owns the role"
     assert _trainer_liger_config(CONFIG_MAPPING[model_type](), {role: True})[role] is False
 
 

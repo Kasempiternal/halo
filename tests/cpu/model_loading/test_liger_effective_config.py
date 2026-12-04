@@ -111,15 +111,22 @@ def test_flce_is_never_applied_through_a_multimodal_wrappers_text_tower(monkeypa
 
 
 def test_a_wrapper_upstream_registers_still_resolves_to_its_towers_toolkit_applier(monkeypatch):
-    """liger-kernel's `gemma4` applier runs its swaps over classes the `gemma4_text` spec takes over, so it is never
-    called."""
+    """When upstream registers a wrapper whose text tower a toolkit spec owns, the toolkit spec wins so upstream's
+    wrapper applier never runs over the toolkit-owned tower."""
     upstream_wrapper = _RecordingApplier()
     tower = _RecordingApplier()
-    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "gemma4", upstream_wrapper)
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", tower)
-    applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
+    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "qwen4_exp", upstream_wrapper)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "qwen4_exp_text", tower)
+    applied = dispatch.apply_liger_kernel(_wrapper_config("qwen4_exp", "qwen4_exp_text"), None)
     assert tower.calls == [applied]
     assert upstream_wrapper.calls == [], "upstream's wrapper applier ran over the toolkit-owned tower"
+
+    gemma4_toolkit = _RecordingApplier()
+    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "gemma4", upstream_wrapper)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4", gemma4_toolkit)
+    gemma4_applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
+    assert gemma4_toolkit.calls == [gemma4_applied]
+    assert upstream_wrapper.calls == [], "upstream's gemma4 applier ran over the toolkit spec"
 
     monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "wrapper_of_an_upstream_tower", upstream_wrapper)
     dispatch.apply_liger_kernel(_wrapper_config("wrapper_of_an_upstream_tower", "llama"), {"cross_entropy": False})
@@ -564,12 +571,14 @@ def test_finalize_turns_the_withheld_roles_off_for_trls_reapplication():
     assert training_config.liger_kernel_config == {**applied, "rms_norm": False}
     assert model.config._halo_liger_applied_config == applied, "the effective record must not change"
 
-    # Through a wrapper's text config too: Gemma 4's dense GeGLU and its norms are the toolkit's.
+    # Gemma 4 is fully toolkit-owned (norms, dense GeGLU, and softcapped FLCE), so TRL re-application turns off every
+    # upstream flag to avoid overwriting Halo's patched head and modules.
     wrapper = _wrapper_config("gemma4", "gemma4_text")
-    geglu_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "geglu": True}
-    reapplied = dispatch.trl_reapplication_config(wrapper, geglu_applied)
+    gemma_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "swiglu": True}
+    reapplied = dispatch.trl_reapplication_config(wrapper, gemma_applied)
     assert reapplied["geglu"] is False and reapplied["rms_norm"] is False
-    assert {flag for flag, on in reapplied.items() if on} == {"fused_linear_cross_entropy"}
+    assert reapplied["fused_linear_cross_entropy"] is False
+    assert {flag for flag, on in reapplied.items() if on} == {"swiglu"}
     assert dispatch.trl_reapplication_config(_zaya_like_config(), applied) == applied
 
 

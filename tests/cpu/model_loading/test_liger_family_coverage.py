@@ -22,6 +22,7 @@ from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import _bridge_gated_norm
 from halo.models.head_transform import resolve_head_transform_spec
+from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import moe_model_types
 from halo.models.moe.router_logits import honors_router_logits_flag
 from tests.common.liger_appliers import liger_applier
@@ -44,7 +45,6 @@ _LLAMA_RMS_NORM_BODY = (
 # Wrappers carry no decoder classes; their text tower may be either sibling, or the wrapper runs its own head
 # (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong.
 RESOLVED_THROUGH_TEXT_CONFIG = {
-    "gemma4": "gemma4_text",
     "lfm2_vl": "lfm2",
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
@@ -347,8 +347,14 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
-    transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    config = CONFIG_MAPPING[spec.model_types[0]]()
+    transform = resolve_head_transform_spec(head_class).transform(config)
+    allowed: set[str] = set()
+    if transform.logit_scale is not None:
+        allowed.add("logit_scale")
+    if hasattr(text_config(config), "final_logit_softcapping"):
+        allowed.add("tanh")
+    return allowed
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
@@ -437,6 +443,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
+    TINY_GEMMA4_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN4_EXP_CONFIG,
@@ -445,6 +452,7 @@ from tests.common.models import (
 failures = []
 for model_type, tiny in (
     ("cohere2_moe", TINY_COHERE2_MOE_CONFIG),
+    ("gemma4", {"text_config": {**TINY_GEMMA4_MOE_CONFIG, "final_logit_softcapping": 0.02}}),
     ("glm4_moe_lite", TINY_GLM4_MOE_LITE_CONFIG),
     ("nemotron_h", TINY_NEMOTRON_H_CONFIG),
     ("qwen4_exp_text", TINY_QWEN4_EXP_CONFIG),
@@ -453,7 +461,8 @@ for model_type, tiny in (
     torch.manual_seed(0)
     reference = AutoModelForCausalLM.from_config(config).float()
     reference.train()
-    input_ids = torch.randint(0, config.vocab_size, (2, 16))
+    vocab_size = config.get_text_config().vocab_size
+    input_ids = torch.randint(0, vocab_size, (2, 16))
     reference_out = reference(input_ids=input_ids, labels=input_ids.clone())
     reference_out.loss.backward()
     reference_grads = {n: p.grad.clone() for n, p in reference.named_parameters() if p.grad is not None}
