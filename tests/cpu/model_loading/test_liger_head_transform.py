@@ -149,6 +149,18 @@ def test_fused_loss_trains_the_configured_softcap(family, monkeypatch):
     assert not torch.allclose(fused.loss, uncapped, atol=1e-2), "softcap did not move the loss — check is vacuous"
 
 
+def test_flce_chunk_mem_const_scales_chunks_for_wide_vocabularies():
+    """Wide vocabularies (e.g. Gemma 4's 262k) must not degenerate to 64 tiny GEMMs under Liger's default C=1."""
+    # Gemma 4 26B-A4B bf16 head: H=3840, V=262144, 2 bytes/elem -> 2 GiB budget = 4096 rows/chunk.
+    c_2k = cross_entropy._flce_chunk_mem_const(2048, 3840, 262144, 2)
+    c_16k = cross_entropy._flce_chunk_mem_const(16384, 3840, 262144, 2)
+    c_32k = cross_entropy._flce_chunk_mem_const(32768, 3840, 262144, 2)
+    assert c_2k == 69
+    assert c_16k == 18
+    assert c_32k == 9
+    assert cross_entropy._flce_chunk_mem_const(4096, 4096, 32000, 2) >= 1
+
+
 def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
     truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))

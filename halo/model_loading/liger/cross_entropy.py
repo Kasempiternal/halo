@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 
 import torch
@@ -127,6 +128,20 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+# Bound FLCE's transient logits buffer to 2 GiB (4096 rows at V=262k bf16) instead of Liger's default
+# ``chunk_mem_const=1``, which splits large-vocab heads into ~64 tiny GEMMs and re-streams ``lm_head.weight`` 64x.
+_FLCE_CHUNK_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _flce_chunk_mem_const(num_tokens: int, hidden_size: int, vocab_size: int, element_size: int) -> int:
+    """``chunk_mem_const`` for ``liger_fused_linear_cross_entropy`` targeting up to ``_FLCE_CHUNK_BUDGET_BYTES`` of
+    transient logits, eliminating small-chunk weight re-streaming on wide vocabularies."""
+    target_rows = max(256, _FLCE_CHUNK_BUDGET_BYTES // max(1, vocab_size * max(1, element_size)))
+    eff_rows = min(max(1, num_tokens), target_rows)
+    desired_chunks = max(1, math.ceil(num_tokens / eff_rows))
+    return max(1, math.ceil(vocab_size / max(1, hidden_size * desired_chunks)))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -144,15 +159,22 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    vocab_size, hidden_size = model.lm_head.weight.shape
+    num_tokens = fused_hidden_states.numel() // hidden_size
+    loss_kwargs = dict(kwargs)
+    loss_kwargs.setdefault(
+        "chunk_mem_const",
+        _flce_chunk_mem_const(num_tokens, hidden_size, vocab_size, fused_hidden_states.element_size()),
+    )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        hidden_size=hidden_size,
         final_logit_softcapping=transform.softcap,
-        **kwargs,
+        **loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -270,6 +292,9 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=_flce_chunk_mem_const(
+            fused_hidden.shape[0], weight.shape[1], weight.shape[0], fused_hidden.element_size()
+        ),
     )
     return result.loss, result.predicted_tokens
 
