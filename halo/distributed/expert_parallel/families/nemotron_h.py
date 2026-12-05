@@ -1,15 +1,28 @@
-"""EP layer for Nemotron-H MoE: gateless experts on a latent, which is what travels between the ranks."""
+"""EP layer for Nemotron-H MoE: gateless experts with fused relu2, shared-expert dispatch overlap, and
+rank-synchronized memory-budgeted selective gradient checkpointing."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.nemotron_h import fused_relu2
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.moe.family_specs import NEMOTRON_H
+
+# Conservative per-token saved activation bytes for each Nemotron-H block kind (includes 1.4x EP imbalance cushion).
+_MOE_BYTES_PER_TOKEN = 220_000
+_ATTN_BYTES_PER_TOKEN = 35_000
+_MAMBA_BYTES_PER_TOKEN = 105_000
+_TRANSIENT_BYTES_PER_TOKEN = 420_000
+_TRANSIENT_BASE_BYTES = 4 << 30
+_HBM_BUDGET_FRACTION = 0.80
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -22,6 +35,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+    # Nemotron-H carries a wide shared expert (3712 on Lightning) that overlaps cleanly with DeepEP dispatch.
+    _PREFER_SHARED_OVERLAP = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -32,6 +47,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        self._has_latent_proj = not (
+            isinstance(self.fc1_latent_proj, nn.Identity) and isinstance(self.fc2_latent_proj, nn.Identity)
+        )
+        self._use_fused_relu2 = type(self.act_fn).__name__ == "ReLUSquaredActivation"
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -43,7 +62,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Single-pass Triton relu2 on CUDA; autocast-off eager fallback on CPU or custom activations."""
+        if tokens.is_cuda and self._use_fused_relu2:
+            return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
@@ -64,6 +85,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
+        if not self._has_latent_proj:
+            return super()._dispatch_compute_combine(flat, experts, weights, input_dtype)
         routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
         return self.fc2_latent_proj(routed)
 
@@ -71,3 +94,135 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return super().replicated_named_params() + self._submodule_named_params(
             [("fc1_latent_proj", self.fc1_latent_proj), ("fc2_latent_proj", self.fc2_latent_proj)]
         )
+
+
+def plan_nemotron_selective_checkpointing(
+    block_kinds: list[str],
+    tokens: int,
+    static_bytes: int,
+    total_hbm_bytes: int,
+) -> frozenset[int]:
+    """Return block indices to keep UNCHECKPOINTED under a conservative HBM budget.
+
+    Prioritizes MoE blocks first (largest recompute savings after Triton Mamba-2 SSD), then Attention (tiny activation
+    footprint), then Mamba-2, preferring later layers within each group so backward frees saved tensors earliest.
+    """
+    if tokens <= 0 or total_hbm_bytes <= 0:
+        return frozenset()
+    ceiling = int(_HBM_BUDGET_FRACTION * total_hbm_bytes)
+    transient = _TRANSIENT_BASE_BYTES + tokens * _TRANSIENT_BYTES_PER_TOKEN
+    headroom = ceiling - static_bytes - transient
+    if headroom <= 0:
+        return frozenset()
+
+    costs = {
+        "moe": tokens * _MOE_BYTES_PER_TOKEN,
+        "attention": tokens * _ATTN_BYTES_PER_TOKEN,
+        "mamba": tokens * _MAMBA_BYTES_PER_TOKEN,
+    }
+    uncheckpointed: set[int] = set()
+    used = 0
+    for kind in ("moe", "attention", "mamba"):
+        cost = costs[kind]
+        for idx in range(len(block_kinds) - 1, -1, -1):
+            if block_kinds[idx] != kind:
+                continue
+            if used + cost <= headroom:
+                uncheckpointed.add(idx)
+                used += cost
+    return frozenset(uncheckpointed)
+
+
+def _block_kind(block: nn.Module) -> str:
+    mixer = getattr(block, "mixer", None)
+    if isinstance(mixer, EPMoELayerBase):
+        return "moe"
+    btype = getattr(block, "block_type", "")
+    if btype in ("full_attention", "attention"):
+        return "attention"
+    if btype in ("linear_attention", "mamba"):
+        return "mamba"
+    return "other"
+
+
+def _extract_tokens(args: tuple, kwargs: dict) -> int:
+    for key in ("input_ids", "inputs_embeds"):
+        t = kwargs.get(key)
+        if isinstance(t, torch.Tensor) and t.ndim >= 2:
+            return int(t.shape[0] * t.shape[1])
+    if args and isinstance(args[0], torch.Tensor) and args[0].ndim >= 2:
+        return int(args[0].shape[0] * args[0].shape[1])
+    return 0
+
+
+def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None:
+    if in_backward_pass():
+        return
+    blocks = [m for m in module.modules() if type(m).__name__ == "NemotronHBlock"]
+    if not blocks:
+        return
+
+    # Latch the set of blocks originally enabled for GC (idempotent across steps and PEFT wraps).
+    orig_gc: set[int] | None = getattr(module, "_nemotron_orig_gc_ids", None)
+    if orig_gc is None:
+        if not any(getattr(b, "gradient_checkpointing", False) for b in blocks):
+            return
+        orig_gc = {id(b) for b in blocks if getattr(b, "gradient_checkpointing", False)}
+        module._nemotron_orig_gc_ids = orig_gc
+    elif not orig_gc:
+        return
+
+    if not (module.training and torch.is_grad_enabled()):
+        for b in blocks:
+            if id(b) in orig_gc:
+                b.gradient_checkpointing = True
+        return
+
+    # Skip if activation offloading is active on any checkpointed block.
+    gc_blocks = [b for b in blocks if id(b) in orig_gc]
+    for b in gc_blocks:
+        fn = getattr(b, "_gradient_checkpointing_func", None)
+        if fn is not None and "offload" in repr(fn).lower():
+            return
+
+    tokens = _extract_tokens(args, kwargs)
+    param = next((p for p in gc_blocks[0].parameters() if p.is_cuda), None)
+    if param is None or tokens <= 0:
+        for b in gc_blocks:
+            b.gradient_checkpointing = True
+        return
+
+    device = param.device
+    total_hbm = torch.cuda.get_device_properties(device).total_memory
+    alloc_bytes = torch.cuda.memory_allocated(device)
+
+    # Reserve for unallocated step-1 gradients and Adam moments so step 1 never OOMs during optimizer.step().
+    cached_floor: int | None = getattr(module, "_nemotron_static_floor", None)
+    if cached_floor is None:
+        weight_bytes = sum(p.numel() * p.element_size() for p in module.parameters() if p.is_cuda)
+        trainable_bytes = sum(
+            p.numel() * p.element_size() for p in module.parameters() if p.is_cuda and p.requires_grad
+        )
+        cached_floor = weight_bytes + 4 * trainable_bytes
+        module._nemotron_static_floor = cached_floor
+    static_bytes = max(alloc_bytes, cached_floor)
+
+    # Rank-uniform decision across all EP/DP ranks so every rank checkpoints the exact same layers.
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        stats = torch.tensor([tokens, static_bytes], device=device, dtype=torch.int64)
+        dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+        tokens, static_bytes = int(stats[0].item()), int(stats[1].item())
+
+    kinds = [_block_kind(b) for b in gc_blocks]
+    unckpt = plan_nemotron_selective_checkpointing(kinds, tokens, static_bytes, total_hbm)
+    for idx, b in enumerate(gc_blocks):
+        b.gradient_checkpointing = idx not in unckpt
+
+
+def register_nemotron_selective_checkpointing(model: nn.Module) -> None:
+    """Install the rank-synchronized selective-GC pre-hook on a Nemotron-H EP model. Idempotent."""
+    if not any(isinstance(m, EPNemotronHMoELayer) for m in model.modules()):
+        return
+    if _selective_gc_pre_hook in model._forward_pre_hooks.values():
+        return
+    model.register_forward_pre_hook(_selective_gc_pre_hook, with_kwargs=True)
