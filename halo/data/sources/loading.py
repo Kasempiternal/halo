@@ -5,10 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
-from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -93,12 +90,10 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
-            if builder == "parquet" and os.path.isfile(key):
-                return DatasetDict({"train": Dataset(InMemoryTable(pq.read_table(key)))})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
-        except (FileNotFoundError, OSError, ValueError, pa.ArrowInvalid) as e:
+        except (FileNotFoundError, OSError, ValueError) as e:
             raise FileNotFoundError(
                 f"Could not load dataset from local path '{path}'. A path ending in "
                 f"{'/'.join(DATA_FILE_BUILDERS)} is read as a data file; anything else must be a "

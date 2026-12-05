@@ -25,11 +25,13 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.batch_text_packing import preload_gigatoken_from_dir
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_reader import read_parquet_table
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
+from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
@@ -87,7 +89,23 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    should_preload = (
+        not config.is_vlm
+        and config.mode == "text"
+        and config.tokenizer_backend in ("hf", "gigatoken")
+        and not config.train_on_completions_only
+    )
+    if should_preload:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
+            prebuilt_gt = gt_future.result()
+        if prebuilt_gt is not None:
+            tokenizer._halo_prebuilt_gigatoken = prebuilt_gt
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -115,7 +133,14 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    if str(args.input).endswith(".parquet") and os.path.isfile(args.input):
+        try:
+            table = read_parquet_table(args.input, num_proc=bake_num_proc())
+            dataset: Dataset | DatasetDict = DatasetDict({"train": Dataset(InMemoryTable(table))})
+        except Exception:
+            dataset = load_dataset_from_source(args.input)
+    else:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -349,31 +374,33 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         if not config.is_vlm and str(args.input).endswith(".parquet") and os.path.isfile(args.input):
+            pq_file = pq.ParquetFile(args.input)
+            pq_cols = pq_file.schema_arrow.names
+            has_unconsumed_images = bool(set(pq_cols) & set(VLM_IMAGE_COLUMNS))
             needed_cols: list[str] | None = None
-            if config.mode == "text" and not args.test_size:
-                pq_cols = pq.ParquetFile(args.input).schema_arrow.names
-                if config.text_field in pq_cols:
-                    needed_cols = [config.text_field]
+            if (
+                config.mode == "text"
+                and not args.test_size
+                and not has_unconsumed_images
+                and config.text_field in pq_cols
+            ):
+                needed_cols = [config.text_field]
+            total_workers = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
+            pq_workers = max(1, total_workers - 2)
 
             def _load_parquet() -> DatasetDict:
                 if needed_cols is not None:
-                    return DatasetDict({"train": Dataset(InMemoryTable(pq.read_table(args.input, columns=needed_cols)))})
+                    table = read_parquet_table(
+                        args.input, columns=needed_cols, num_proc=pq_workers, parquet_file=pq_file
+                    )
+                    return DatasetDict({"train": Dataset(InMemoryTable(table))})
                 return load_input_dataset(args)
 
-            def _preload_gigatoken():
-                if config.mode != "text" or config.tokenizer_backend != "hf" or config.train_on_completions_only:
-                    return None
-                return preload_gigatoken_from_dir(config.model_name_or_path)
-
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
                 tok_future = pool.submit(load_tokenizer, config)
                 ds_future = pool.submit(_load_parquet)
-                gt_future = pool.submit(_preload_gigatoken)
                 tokenizer_or_processor = tok_future.result()
                 dataset = ds_future.result()
-                prebuilt_gt = gt_future.result()
-                if prebuilt_gt is not None:
-                    tokenizer_or_processor._halo_prebuilt_gigatoken = prebuilt_gt
         else:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
             dataset = load_input_dataset(args)
