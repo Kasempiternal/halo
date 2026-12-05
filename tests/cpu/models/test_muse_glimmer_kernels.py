@@ -10,6 +10,7 @@ from peft import LoraConfig, get_peft_model
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
+    centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
     qk_norm_scale_rope,
     sigmoid_gate,
@@ -43,6 +44,29 @@ def test_centered_rmsnorm_and_residual_add_match_eager():
 
     y_plain = centered_rms_norm(x.detach(), w.detach(), eps)
     torch.testing.assert_close(y_plain, y_ref.detach() - res_ref.detach(), atol=1e-6, rtol=1e-5)
+
+    x2 = x.detach().clone().requires_grad_(True)
+    res2 = res.detach().clone().requires_grad_(True)
+    w_post = nn.Parameter(w.detach().clone())
+    w_pre = nn.Parameter(torch.randn(32) * 0.1)
+    x2_ref = x2.detach().clone().requires_grad_(True)
+    res2_ref = res2.detach().clone().requires_grad_(True)
+    w_post_ref = nn.Parameter(w_post.detach().clone())
+    w_pre_ref = nn.Parameter(w_pre.detach().clone())
+
+    rm_ref = res2_ref + centered_rms_norm(x2_ref, w_post_ref, eps)
+    y2_ref = centered_rms_norm(rm_ref, w_pre_ref, 1e-6)
+    (rm_ref * 0.3 + y2_ref * 0.7).sum().backward()
+
+    rm_opt, y2_opt = centered_rms_norm_residual_pre_norm(x2, res2, w_post, w_pre, eps, 1e-6)
+    (rm_opt * 0.3 + y2_opt * 0.7).sum().backward()
+
+    torch.testing.assert_close(rm_opt, rm_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(y2_opt, y2_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(x2.grad, x2_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(res2.grad, res2_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(w_post.grad, w_post_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(w_pre.grad, w_pre_ref.grad, atol=1e-6, rtol=1e-5)
 
 
 def test_weightless_rmsnorm_qk_rope_and_sigmoid_gate_match_eager():

@@ -15,6 +15,7 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activa
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
+    centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
     qk_norm_scale_rope,
     sigmoid_gate,
@@ -136,8 +137,9 @@ def _attention_forward(upstream):
 
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         eps = self.qk_norm.variance_epsilon
-        query_states = qk_norm_scale_rope(q_raw, cos, sin, eps, float(self.qk_scale_factor))
-        key_states = qk_norm_scale_rope(k_raw, cos, sin, eps, 1.0)
+        bshd_layout = "flash" in str(self.config._attn_implementation)
+        query_states = qk_norm_scale_rope(q_raw, cos, sin, eps, float(self.qk_scale_factor), bshd_layout=bshd_layout)
+        key_states = qk_norm_scale_rope(k_raw, cos, sin, eps, 1.0, bshd_layout=bshd_layout)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -210,15 +212,27 @@ def _decoder_layer_forward(upstream):
             cache=cache,
             **kwargs,
         )
-        if _can_fuse_centered_post_norm(self.post_attention_layernorm, hidden_states, residual):
-            hidden_states = centered_rms_norm_residual_add(
-                hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+        if _can_fuse_centered_post_norm(
+            self.post_attention_layernorm, hidden_states, residual
+        ) and _can_fuse_centered_post_norm(self.pre_feedforward_layernorm, hidden_states, residual):
+            residual, hidden_states = centered_rms_norm_residual_pre_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.eps,
+                self.pre_feedforward_layernorm.eps,
             )
         else:
-            hidden_states = residual + self.post_attention_layernorm(hidden_states)
+            if _can_fuse_centered_post_norm(self.post_attention_layernorm, hidden_states, residual):
+                hidden_states = centered_rms_norm_residual_add(
+                    hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+                )
+            else:
+                hidden_states = residual + self.post_attention_layernorm(hidden_states)
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
 
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         if _can_fuse_centered_post_norm(self.post_feedforward_layernorm, hidden_states, residual):
             hidden_states = centered_rms_norm_residual_add(

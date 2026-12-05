@@ -112,6 +112,107 @@ def _centered_rmsnorm_bwd_dw_partial_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
+def _centered_rmsnorm_residual_pre_norm_fwd_kernel(
+    x_ptr,
+    res_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    res_mid_ptr,
+    y_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    n_rows,
+    stride_x,
+    stride_res,
+    stride_rm,
+    stride_y,
+    eps_post,
+    eps_pre,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    res = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)
+    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    rstd_post = tl.rsqrt(tl.sum(x * x, axis=0) / N + eps_post)
+    res_mid = res + (x * rstd_post) * (1.0 + w_post)
+    res_mid_out = res_mid.to(res_mid_ptr.dtype.element_ty)
+    tl.store(res_mid_ptr + row * stride_rm + cols, res_mid_out, mask=mask)
+    tl.store(rstd_post_ptr + row, rstd_post)
+
+    rm = res_mid_out.to(tl.float32)
+    rstd_pre = tl.rsqrt(tl.sum(rm * rm, axis=0) / N + eps_pre)
+    y = (rm * rstd_pre) * (1.0 + w_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+    tl.store(y_ptr + row * stride_y + cols, y, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _centered_rmsnorm_residual_pre_norm_bwd_kernel(
+    x_ptr,
+    res_mid_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    dres_skip_ptr,
+    dy_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    dx_ptr,
+    dres_mid_ptr,
+    n_rows,
+    stride_x,
+    stride_rm,
+    stride_drs,
+    stride_dy,
+    stride_dx,
+    stride_drm,
+    HAS_DRES_SKIP: tl.constexpr,
+    HAS_DY: tl.constexpr,
+    WRITE_DX: tl.constexpr,
+    WRITE_DRES: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
+    d_rm = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if HAS_DRES_SKIP:
+        d_rm += tl.load(dres_skip_ptr + row * stride_drs + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_DY:
+        rm = tl.load(res_mid_ptr + row * stride_rm + cols, mask=mask, other=0.0).to(tl.float32)
+        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd_pre = tl.load(rstd_pre_ptr + row)
+        rn = rm * rstd_pre
+        g_pre = dy * (1.0 + w_pre)
+        dot_pre = tl.sum(g_pre * rn, axis=0) / N
+        d_rm += (g_pre - rn * dot_pre) * rstd_pre
+
+    if WRITE_DRES:
+        tl.store(dres_mid_ptr + row * stride_drm + cols, d_rm, mask=mask)
+
+    if WRITE_DX:
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd_post = tl.load(rstd_post_ptr + row)
+        xn = x * rstd_post
+        g_post = d_rm * (1.0 + w_post)
+        dot_post = tl.sum(g_post * xn, axis=0) / N
+        dx = (g_post - xn * dot_post) * rstd_post
+        tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _weightless_rmsnorm_fwd_kernel(
     x_ptr,
     y_ptr,
@@ -450,6 +551,112 @@ class _CenteredRMSNormResidualAddFunction(torch.autograd.Function):
         return dx, dres, dw, None
 
 
+class _CenteredRMSNormResidualPreNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_weight: torch.Tensor,
+        pre_weight: torch.Tensor,
+        post_eps: float,
+        pre_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        shape = x.shape
+        width = shape[-1]
+        x2d = x.contiguous().view(-1, width)
+        res2d = residual.contiguous().view(-1, width)
+        n_rows = x2d.shape[0]
+        res_mid = torch.empty_like(x2d)
+        y = torch.empty_like(x2d)
+        rstd_post = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
+        rstd_pre = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
+        block_n, warps = _norm_block(width)
+        _centered_rmsnorm_residual_pre_norm_fwd_kernel[(n_rows,)](
+            x2d,
+            res2d,
+            post_weight,
+            pre_weight,
+            res_mid,
+            y,
+            rstd_post,
+            rstd_pre,
+            n_rows,
+            x2d.stride(0),
+            res2d.stride(0),
+            res_mid.stride(0),
+            y.stride(0),
+            post_eps,
+            pre_eps,
+            N=width,
+            BLOCK_N=block_n,
+            num_warps=warps,
+        )
+        ctx.save_for_backward(x2d, res_mid, post_weight, pre_weight, rstd_post, rstd_pre)
+        ctx.shape = shape
+        return res_mid.view(shape), y.view(shape)
+
+    @staticmethod
+    def backward(ctx, d_res_skip: torch.Tensor | None, dy: torch.Tensor | None):
+        x2d, res_mid, post_weight, pre_weight, rstd_post, rstd_pre = ctx.saved_tensors
+        width = x2d.shape[-1]
+        n_rows = x2d.shape[0]
+        has_drs = d_res_skip is not None
+        has_dy = dy is not None
+        drs2d = d_res_skip.contiguous().view(-1, width) if has_drs else x2d
+        dy2d = dy.contiguous().view(-1, width) if has_dy else x2d
+
+        need_dx = ctx.needs_input_grad[0]
+        need_dres = ctx.needs_input_grad[1]
+        need_dw_post = ctx.needs_input_grad[2]
+        need_dw_pre = ctx.needs_input_grad[3]
+        write_dres = need_dres or need_dw_post
+
+        dx = torch.empty_like(x2d) if need_dx else x2d
+        dres_mid = torch.empty_like(x2d) if write_dres else x2d
+        block_n, warps = _norm_block(width)
+        _centered_rmsnorm_residual_pre_norm_bwd_kernel[(n_rows,)](
+            x2d,
+            res_mid,
+            post_weight,
+            pre_weight,
+            drs2d,
+            dy2d,
+            rstd_post,
+            rstd_pre,
+            dx,
+            dres_mid,
+            n_rows,
+            x2d.stride(0),
+            res_mid.stride(0),
+            drs2d.stride(0),
+            dy2d.stride(0),
+            dx.stride(0),
+            dres_mid.stride(0),
+            HAS_DRES_SKIP=has_drs,
+            HAS_DY=has_dy,
+            WRITE_DX=need_dx,
+            WRITE_DRES=write_dres,
+            N=width,
+            BLOCK_N=block_n,
+            num_warps=warps,
+        )
+        dw_post = _dw_centered_rmsnorm(x2d, dres_mid, rstd_post, post_weight.dtype) if need_dw_post else None
+        dw_pre = (
+            _dw_centered_rmsnorm(res_mid, dy2d, rstd_pre, pre_weight.dtype)
+            if (need_dw_pre and has_dy)
+            else (torch.zeros_like(pre_weight) if need_dw_pre else None)
+        )
+        return (
+            dx.view(ctx.shape) if need_dx else None,
+            dres_mid.view(ctx.shape) if need_dres else None,
+            dw_post,
+            dw_pre,
+            None,
+            None,
+        )
+
+
 class _WeightlessRMSNormFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -509,10 +716,16 @@ class _QKNormScaleRoPEFunction(torch.autograd.Function):
         sin: torch.Tensor | None,
         eps: float,
         scale: float,
+        bshd_layout: bool,
     ) -> torch.Tensor:
         batch, seq, heads, dim = x.shape
         x4d = x.contiguous()
-        y = torch.empty((batch, heads, seq, dim), device=x.device, dtype=x.dtype)
+        if bshd_layout:
+            # Contiguous [B, S, H, D] returned as a zero-copy [B, H, S, D] view so Flash Attention's
+            # `.transpose(1, 2)` receives an already-contiguous [B, S, H, D] buffer with no copy.
+            y = torch.empty((batch, seq, heads, dim), device=x.device, dtype=x.dtype).transpose(1, 2)
+        else:
+            y = torch.empty((batch, heads, seq, dim), device=x.device, dtype=x.dtype)
         rstd = torch.empty((batch * seq, heads), device=x.device, dtype=torch.float32)
         apply_rope = cos is not None and sin is not None
         cos_t = cos.contiguous() if apply_rope else x4d
@@ -553,7 +766,7 @@ class _QKNormScaleRoPEFunction(torch.autograd.Function):
     def backward(ctx, dy: torch.Tensor):
         x4d, cos_t, sin_t, rstd = ctx.saved_tensors
         batch, seq, heads, dim = ctx.shape
-        dy4d = dy.contiguous()
+        dy4d = dy if dy.stride(-1) == 1 else dy.contiguous()
         dx = torch.empty_like(x4d)
         stride_cb = cos_t.stride(0) if ctx.apply_rope and cos_t.shape[0] > 1 else 0
         stride_cs = cos_t.stride(1) if ctx.apply_rope else 0
@@ -583,7 +796,7 @@ class _QKNormScaleRoPEFunction(torch.autograd.Function):
             HALF_D=dim // 2,
             num_warps=2,
         )
-        return dx, None, None, None, None
+        return dx, None, None, None, None, None
 
 
 class _SigmoidGateFunction(torch.autograd.Function):
@@ -622,8 +835,8 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         shape = x.shape
         x2d = x.reshape(-1, shape[-1])
-        mid = torch.matmul(x2d, lora_a.t())
-        out = torch.matmul(x2d, weight.t())
+        mid = torch.mm(x2d, lora_a.t())
+        out = torch.mm(x2d, weight.t())
         out.addmm_(mid, lora_b.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x2d, weight, lora_a, lora_b, mid)
         ctx.scaling = scaling
@@ -634,12 +847,17 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
     def backward(ctx, dout: torch.Tensor):
         x2d, weight, lora_a, lora_b, mid = ctx.saved_tensors
         do2d = dout.reshape(-1, weight.shape[0])
-        d_mid = torch.matmul(do2d, lora_b) * ctx.scaling
-        d_lora_b = torch.matmul(do2d.t(), mid) * ctx.scaling if ctx.needs_input_grad[3] else None
-        d_lora_a = torch.matmul(d_mid.t(), x2d) if ctx.needs_input_grad[2] else None
+        d_mid = torch.mm(do2d, lora_b)
+        d_mid.mul_(ctx.scaling)
+        if ctx.needs_input_grad[3]:
+            d_lora_b = torch.mm(do2d.t(), mid)
+            d_lora_b.mul_(ctx.scaling)
+        else:
+            d_lora_b = None
+        d_lora_a = torch.mm(d_mid.t(), x2d) if ctx.needs_input_grad[2] else None
         dx = None
         if ctx.needs_input_grad[0]:
-            dx = torch.matmul(do2d, weight)
+            dx = torch.mm(do2d, weight)
             dx.addmm_(d_mid, lora_a, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
         return dx, None, d_lora_a, d_lora_b, None
@@ -662,6 +880,27 @@ def centered_rms_norm_residual_add(
     return residual + centered_rms_norm(x, weight, eps)
 
 
+def centered_rms_norm_residual_pre_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``res_mid = residual + centered_rms_norm(x, post_w)`` and ``centered_rms_norm(res_mid, pre_w)``."""
+    if (
+        x.is_cuda
+        and residual.is_cuda
+        and post_weight.is_cuda
+        and pre_weight.is_cuda
+        and x.shape[-1] <= _MAX_NORM_BLOCK
+    ):
+        return _CenteredRMSNormResidualPreNormFunction.apply(x, residual, post_weight, pre_weight, post_eps, pre_eps)
+    res_mid = residual + centered_rms_norm(x, post_weight, post_eps)
+    return res_mid, centered_rms_norm(res_mid, pre_weight, pre_eps)
+
+
 def weightless_rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     """``x * rsqrt(mean(x^2) + eps)`` in fp32 cast to ``x.dtype``."""
     if x.is_cuda and x.shape[-1] <= _MAX_NORM_BLOCK:
@@ -676,12 +915,14 @@ def qk_norm_scale_rope(
     sin: torch.Tensor | None,
     eps: float,
     scale: float,
+    *,
+    bshd_layout: bool = False,
 ) -> torch.Tensor:
     """Weightless RMSNorm, optional query ``scale``, optional RoPE, and ``[B, S, H, D] -> [B, H, S, D]`` transpose."""
     dim = x.shape[-1]
     half = dim // 2
     if x.is_cuda and dim % 2 == 0 and dim <= _MAX_HEAD_DIM and half > 0 and (half & (half - 1)) == 0:
-        return _QKNormScaleRoPEFunction.apply(x, cos, sin, eps, scale)
+        return _QKNormScaleRoPEFunction.apply(x, cos, sin, eps, scale, bshd_layout)
     out = weightless_rms_norm(x, eps).transpose(1, 2)
     if scale != 1.0:
         out = out * scale
@@ -721,8 +962,11 @@ def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_s
         x = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
         res = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
         w = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=True)
+        w2 = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=True)
         centered_rms_norm(x, w, 1e-5).sum().backward()
         centered_rms_norm_residual_add(x, res, w, 1e-8).sum().backward()
+        rm, yn = centered_rms_norm_residual_pre_norm(x, res, w, w2, 1e-8, 1e-5)
+        (rm.sum() + yn.sum()).backward()
         weightless_rms_norm(x, 1e-5).sum().backward()
 
     half = head_dim // 2
@@ -730,8 +974,8 @@ def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_s
         q = torch.zeros((1, 2, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
         cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
         sin = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
-        qk_norm_scale_rope(q, cos, sin, 1e-5, 1.0).sum().backward()
-        qk_norm_scale_rope(q, None, None, 1e-5, 1.0).sum().backward()
+        qk_norm_scale_rope(q, cos, sin, 1e-5, 1.0, bshd_layout=True).sum().backward()
+        qk_norm_scale_rope(q, None, None, 1e-5, 1.0, bshd_layout=True).sum().backward()
 
     a = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
     g = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
