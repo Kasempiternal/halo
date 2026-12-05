@@ -237,7 +237,9 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
             grad_h = torch.zeros((batch, seq, hidden), device=valid_idx.device, dtype=ctx.h_dtype)
             if valid_idx.numel() > 0:
                 scaled = dh_valid * grad_loss.to(dh_valid.dtype)
-                grad_h[:, :-1, :].reshape(-1, hidden).index_copy_(0, valid_idx, scaled)
+                shift_seq = seq - 1
+                flat_idx = (valid_idx // shift_seq) * seq + (valid_idx % shift_seq)
+                grad_h.view(-1, hidden).index_copy_(0, flat_idx, scaled)
         if ctx.has_dw:
             grad_w = (dw * grad_loss.float()).to(ctx.w_dtype)
         return grad_h, grad_w, None, None, None, None
