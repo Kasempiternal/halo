@@ -7,10 +7,13 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
+from datasets.table import InMemoryTable
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -20,6 +23,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.batch_text_packing import preload_gigatoken_from_dir
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -344,8 +348,35 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if not config.is_vlm and str(args.input).endswith(".parquet") and os.path.isfile(args.input):
+            needed_cols: list[str] | None = None
+            if config.mode == "text" and not args.test_size:
+                pq_cols = pq.ParquetFile(args.input).schema_arrow.names
+                if config.text_field in pq_cols:
+                    needed_cols = [config.text_field]
+
+            def _load_parquet() -> DatasetDict:
+                if needed_cols is not None:
+                    return DatasetDict({"train": Dataset(InMemoryTable(pq.read_table(args.input, columns=needed_cols)))})
+                return load_input_dataset(args)
+
+            def _preload_gigatoken():
+                if config.mode != "text" or config.tokenizer_backend != "hf" or config.train_on_completions_only:
+                    return None
+                return preload_gigatoken_from_dir(config.model_name_or_path)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                tok_future = pool.submit(load_tokenizer, config)
+                ds_future = pool.submit(_load_parquet)
+                gt_future = pool.submit(_preload_gigatoken)
+                tokenizer_or_processor = tok_future.result()
+                dataset = ds_future.result()
+                prebuilt_gt = gt_future.result()
+                if prebuilt_gt is not None:
+                    tokenizer_or_processor._halo_prebuilt_gigatoken = prebuilt_gt
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
