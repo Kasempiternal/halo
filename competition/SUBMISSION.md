@@ -21,7 +21,7 @@ Audited Halo's offline raw-text preparation path (`prepare_dataset_tool.py`, `pr
 
 ## Result
 
-Measured with `compare.py run qwen3-4b-data-processing-cpu16 --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 --repeats 3` inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs (`CPUs 0-15`, cold run of 100,000 FineWeb-Edu rows per launch, 1 discarded warm-up + 3 interleaved repeats per side, seed `42`):
+Measured with `compare.py run qwen3-4b-data-processing-cpu16 --base f08583f65e4bb927f0f3d61d6d16daaa01ef7824 --repeats 3` inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs (`CPUs 0-15`, cold run of 100,000 FineWeb-Edu rows per launch, 1 discarded warm-up + 3 interleaved repeats per side):
 
 - **Headline:** **`2,677.6 → 22,763.5 rows/s`** (**`8.5015×` / `+750.15%`**)
 - **Measured points:**

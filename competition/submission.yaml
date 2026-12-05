@@ -64,8 +64,8 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
-  gpus: 0
-  hardware: "CPU-16"
+  gpus: 1
+  hardware: "H100"
   minutes: 1
 
 # ------------------------------------------------------------------------------------------------------------
@@ -81,7 +81,7 @@ result:
   baseline: 2677.6
   value: 22763.5
   repeats: 3
-  seed: 42
+  seed: null
   conditions: >-
     reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
@@ -161,7 +161,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/result.json"
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: >-
