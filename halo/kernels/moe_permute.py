@@ -10,16 +10,8 @@ import triton.language as tl
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
-_MAX_BLOCK_H = 4096
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
-
-
-def _row_block_config(width: int) -> tuple[int, int]:
-    """Single-tile row block up to 4096 so hidden<=4096 avoids multi-pass loops and duplicate index loads."""
-    block_h = min(_MAX_BLOCK_H, max(_BLOCK_H, triton.next_power_of_2(width)))
-    num_warps = 8 if block_h >= 2048 else 4
-    return block_h, num_warps
 
 
 @triton.jit(do_not_specialize=["n_rows", "in_stride"])
@@ -61,7 +53,6 @@ def pad_hidden_width(t: torch.Tensor, padded_hidden: int) -> torch.Tensor:
         flat = flat.contiguous()
     n_rows = flat.shape[0]
     out = t.new_empty((*t.shape[:-1], padded_hidden))
-    block_d, num_warps = _row_block_config(padded_hidden)
     _pad_hidden_kernel[(n_rows,)](
         flat,
         out,
@@ -69,8 +60,7 @@ def pad_hidden_width(t: torch.Tensor, padded_hidden: int) -> torch.Tensor:
         flat.stride(0),
         hidden=hidden,
         padded_hidden=padded_hidden,
-        BLOCK_D=block_d,
-        num_warps=num_warps,
+        BLOCK_D=_BLOCK_H,
     )
     return out
 
@@ -158,8 +148,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    block_h, num_warps = _row_block_config(hidden)
-    grid = (n_out, triton.cdiv(hidden, block_h))
+    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -169,8 +158,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=block_h,
-        num_warps=num_warps,
+        BLOCK_H=_BLOCK_H,
     )
     return out
 
@@ -236,7 +224,6 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
-            block_h, num_warps = _row_block_config(hidden)
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -248,8 +235,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=block_h,
-                num_warps=num_warps,
+                BLOCK_H=_BLOCK_H,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

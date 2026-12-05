@@ -337,7 +337,7 @@ class _ElasticBackend(DeepEPBackend):
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            sms = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
@@ -345,6 +345,11 @@ class _ElasticBackend(DeepEPBackend):
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+        # Hopper 132-SM intranode NVLink under-provisions combine/dispatch at 14 SMs; 24 saturates NVLink while
+        # keeping 108 SMs free for side-stream shared-expert overlap.
+        if not self._d.spans_domains and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+            sms = max(sms, 24)
+        return sms
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
