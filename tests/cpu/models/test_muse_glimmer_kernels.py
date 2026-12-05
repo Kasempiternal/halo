@@ -1,0 +1,158 @@
+#!/usr/bin/env python
+"""CPU contract tests for Muse Glimmer's fused kernels, masked softcapped head loss, and family patch guards."""
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
+
+from halo.kernels.muse_glimmer import (
+    centered_rms_norm,
+    centered_rms_norm_residual_add,
+    fused_lora_linear,
+    qk_norm_scale_rope,
+    sigmoid_gate,
+    weightless_rms_norm,
+)
+from halo.kernels.softcap_cross_entropy import fused_masked_softcap_ce
+from halo.models.families import muse_glimmer as muse_glimmer_family
+
+
+def test_centered_rmsnorm_and_residual_add_match_eager():
+    torch.manual_seed(0)
+    x = torch.randn(2, 5, 32, requires_grad=True)
+    res = torch.randn(2, 5, 32, requires_grad=True)
+    w = nn.Parameter(torch.randn(32) * 0.1)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    res_ref = res.detach().clone().requires_grad_(True)
+    w_ref = nn.Parameter(w.detach().clone())
+
+    eps = 1e-5
+    y_ref = res_ref + (x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + eps)) * (1.0 + w_ref)
+    y_ref.sum().backward()
+
+    y_opt = centered_rms_norm_residual_add(x, res, w, eps)
+    y_opt.sum().backward()
+
+    torch.testing.assert_close(y_opt, y_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(res.grad, res_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(w.grad, w_ref.grad, atol=1e-6, rtol=1e-5)
+
+    y_plain = centered_rms_norm(x.detach(), w.detach(), eps)
+    torch.testing.assert_close(y_plain, y_ref.detach() - res_ref.detach(), atol=1e-6, rtol=1e-5)
+
+
+def test_weightless_rmsnorm_qk_rope_and_sigmoid_gate_match_eager():
+    torch.manual_seed(1)
+    q = torch.randn(2, 6, 4, 16, requires_grad=True)
+    q_ref = q.detach().clone().requires_grad_(True)
+    cos = torch.randn(2, 6, 16)
+    sin = torch.randn(2, 6, 16)
+
+    out_rope = qk_norm_scale_rope(q, cos, sin, 1e-5, 3.87)
+    out_rope.sum().backward()
+
+    normed = weightless_rms_norm(q_ref, 1e-5).transpose(1, 2) * 3.87
+    rot = torch.cat((-normed[..., 8:], normed[..., :8]), dim=-1)
+    ref_rope = normed * cos.unsqueeze(1) + rot * sin.unsqueeze(1)
+    ref_rope.sum().backward()
+
+    torch.testing.assert_close(out_rope, ref_rope, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(q.grad, q_ref.grad, atol=1e-6, rtol=1e-5)
+
+    out_nope = qk_norm_scale_rope(q.detach(), None, None, 1e-5, 1.0)
+    torch.testing.assert_close(out_nope, weightless_rms_norm(q.detach(), 1e-5).transpose(1, 2), atol=1e-6, rtol=1e-5)
+
+    a = torch.randn(2, 6, 32, requires_grad=True)
+    g = torch.randn(2, 6, 32, requires_grad=True)
+    a_ref, g_ref = a.detach().clone().requires_grad_(True), g.detach().clone().requires_grad_(True)
+    sigmoid_gate(a, g).sum().backward()
+    (a_ref * torch.sigmoid(g_ref)).sum().backward()
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(g.grad, g_ref.grad, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("frozen_head", [True, False], ids=["frozen_head", "trainable_head"])
+@pytest.mark.parametrize("num_items", [None, 12], ids=["mean", "num_items"])
+def test_masked_softcap_ce_matches_eager_and_handles_ignored_tokens(frozen_head, num_items):
+    torch.manual_seed(2)
+    hidden = torch.randn(2, 8, 24, requires_grad=True)
+    weight = torch.randn(64, 24, requires_grad=not frozen_head)
+    labels = torch.randint(0, 64, (2, 8))
+    labels[:, :4] = -100
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(not frozen_head)
+    mult, cap = 0.196, 20.0
+
+    logits = torch.tanh(F.linear(h_ref, w_ref) * mult / cap) * cap
+    shift_logits = logits[:, :-1, :].reshape(-1, 64)
+    shift_labels = labels[:, 1:].reshape(-1)
+    if num_items is None:
+        loss_ref = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100, reduction="mean")
+    else:
+        loss_ref = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100, reduction="sum") / num_items
+    loss_ref.backward()
+
+    loss_opt, acc_opt = fused_masked_softcap_ce(
+        hidden, weight, labels, logit_scale=mult, softcap=cap, num_items_in_batch=num_items
+    )
+    loss_opt.backward()
+
+    mask = shift_labels != -100
+    acc_ref = (shift_logits.argmax(dim=-1)[mask] == shift_labels[mask]).float().mean()
+    torch.testing.assert_close(loss_opt, loss_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(acc_opt, acc_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(hidden.grad, h_ref.grad, atol=1e-6, rtol=1e-5)
+    if frozen_head:
+        assert weight.grad is None
+    else:
+        torch.testing.assert_close(weight.grad, w_ref.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_masked_softcap_ce_handles_all_ignored_labels():
+    hidden = torch.randn(1, 4, 16, requires_grad=True)
+    weight = torch.randn(32, 16)
+    labels = torch.full((1, 4), -100, dtype=torch.long)
+    loss, acc = fused_masked_softcap_ce(hidden, weight, labels, logit_scale=0.196, softcap=20.0)
+    loss.backward()
+    assert loss.item() == 0.0 and acc.item() == 0.0
+    assert torch.equal(hidden.grad, torch.zeros_like(hidden))
+
+
+def test_fused_lora_linear_matches_peft_and_apply_patches_is_idempotent():
+    torch.manual_seed(3)
+    base = nn.Sequential(nn.Linear(16, 24, bias=False))
+    model = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=["0"]))
+    lora_mod = model.base_model.model[0]
+    with torch.no_grad():
+        lora_mod.lora_B["default"].weight.normal_(std=0.05)
+
+    x = torch.randn(2, 5, 16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    out_ref = lora_mod(x_ref)
+    out_opt = fused_lora_linear(
+        x,
+        lora_mod.get_base_layer().weight,
+        lora_mod.lora_A["default"].weight,
+        lora_mod.lora_B["default"].weight,
+        float(lora_mod.scaling["default"]),
+    )
+    torch.testing.assert_close(out_opt, out_ref, atol=1e-6, rtol=1e-5)
+
+    # On CPU, _extract_single_lora returns None (CUDA-only fast path).
+    assert muse_glimmer_family._extract_single_lora(lora_mod, x) is None
+
+    muse_glimmer_family.apply_muse_glimmer_patches()
+    muse_glimmer_family.apply_muse_glimmer_patches()
+    assert (
+        muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextCenteredRMSNorm.forward
+        is muse_glimmer_family._centered_rms_norm_forward
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
