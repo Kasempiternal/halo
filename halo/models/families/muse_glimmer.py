@@ -46,9 +46,9 @@ def _is_plain_tensor(tensor: torch.Tensor) -> bool:
 
 def _extract_single_lora(
     module: nn.Module, x: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
-    """``(weight, lora_a, lora_b, scaling)`` when ``module`` is an eligible frozen-base single-adapter ``LoraLinear``,
-    else ``None``."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
+    """``(weight, lora_a, lora_b, scaling, dropout_p)`` when ``module`` is an eligible frozen-base single-adapter
+    ``LoraLinear``, else ``None``."""
     if not isinstance(module, LoraLinear) or not x.is_cuda:
         return None
     if module.merged or module.disable_adapters or len(module.active_adapters) != 1:
@@ -60,7 +60,10 @@ def _extract_single_lora(
     if type(base) is not nn.Linear or base.bias is not None or base.weight.requires_grad:
         return None
     dropout = module.lora_dropout[adapter]
-    if getattr(dropout, "p", 0.0) != 0.0:
+    if not isinstance(dropout, (nn.Dropout, nn.Identity)):
+        return None
+    dropout_p = float(getattr(dropout, "p", 0.0)) if (module.training and isinstance(dropout, nn.Dropout)) else 0.0
+    if dropout_p >= 1.0:
         return None
     lora_a = module.lora_A[adapter]
     lora_b = module.lora_B[adapter]
@@ -71,7 +74,7 @@ def _extract_single_lora(
         return None
     if weight.dtype != x.dtype or wa.dtype != x.dtype or wb.dtype != x.dtype:
         return None
-    return weight, wa, wb, float(module.scaling[adapter])
+    return weight, wa, wb, float(module.scaling[adapter]), dropout_p
 
 
 def _call_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -81,9 +84,14 @@ def _call_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return module(x)
 
 
+def _rms_norm_eps(module: nn.Module) -> float:
+    eps = getattr(module, "variance_epsilon", None)
+    return float(module.eps if eps is None else eps)
+
+
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     if not self.with_scale and hidden_states.is_cuda and _is_plain_tensor(hidden_states):
-        return weightless_rms_norm(hidden_states, self.variance_epsilon)
+        return weightless_rms_norm(hidden_states, _rms_norm_eps(self))
     return UPSTREAM_RMSNORM_FORWARD(self, hidden_states)
 
 
@@ -136,7 +144,7 @@ def _attention_forward(upstream):
         value_states = _call_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-        eps = self.qk_norm.variance_epsilon
+        eps = _rms_norm_eps(self.qk_norm)
         bshd_layout = "flash" in str(self.config._attn_implementation)
         query_states = qk_norm_scale_rope(q_raw, cos, sin, eps, float(self.qk_scale_factor), bshd_layout=bshd_layout)
         key_states = qk_norm_scale_rope(k_raw, cos, sin, eps, 1.0, bshd_layout=bshd_layout)

@@ -389,7 +389,8 @@ def _qk_norm_scale_rope_bwd_kernel(
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_gate_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.multiple_of(off, 8)
     mask = off < n_elements
     a = tl.load(a_ptr + off, mask=mask).to(tl.float32)
     g = tl.load(g_ptr + off, mask=mask).to(tl.float32)
@@ -398,7 +399,8 @@ def _sigmoid_gate_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elements, BLOCK: tl.constexp
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_gate_bwd_kernel(a_ptr, g_ptr, do_ptr, da_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
-    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.multiple_of(off, 8)
     mask = off < n_elements
     a = tl.load(a_ptr + off, mask=mask).to(tl.float32)
     g = tl.load(g_ptr + off, mask=mask).to(tl.float32)
@@ -406,6 +408,17 @@ def _sigmoid_gate_bwd_kernel(a_ptr, g_ptr, do_ptr, da_ptr, dg_ptr, n_elements, B
     sig = tl.sigmoid(g)
     tl.store(da_ptr + off, do * sig, mask=mask)
     tl.store(dg_ptr + off, do * a * sig * (1.0 - sig), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _masked_scale_add_kernel(dx_ptr, dxl_ptr, mask_ptr, n_elements, inv_keep, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.multiple_of(off, 8)
+    in_bounds = off < n_elements
+    dx = tl.load(dx_ptr + off, mask=in_bounds, other=0.0).to(tl.float32)
+    dxl = tl.load(dxl_ptr + off, mask=in_bounds, other=0.0).to(tl.float32)
+    keep = tl.load(mask_ptr + off, mask=in_bounds, other=0) != 0
+    tl.store(dx_ptr + off, tl.where(keep, dx + dxl * inv_keep, dx), mask=in_bounds)
 
 
 def _dw_centered_rmsnorm(
@@ -806,7 +819,7 @@ class _SigmoidGateFunction(torch.autograd.Function):
         g = gate.contiguous()
         out = torch.empty_like(a)
         n = a.numel()
-        _sigmoid_gate_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](a, g, out, n, BLOCK=_ELEMWISE_BLOCK)
+        _sigmoid_gate_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](a, g, out, n, BLOCK=_ELEMWISE_BLOCK, num_warps=4)
         ctx.save_for_backward(a, g)
         return out
 
@@ -817,12 +830,14 @@ class _SigmoidGateFunction(torch.autograd.Function):
         da = torch.empty_like(a)
         dg = torch.empty_like(g)
         n = a.numel()
-        _sigmoid_gate_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](a, g, do, da, dg, n, BLOCK=_ELEMWISE_BLOCK)
+        _sigmoid_gate_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+            a, g, do, da, dg, n, BLOCK=_ELEMWISE_BLOCK, num_warps=4
+        )
         return da, dg
 
 
 class _FusedLoRALinearFunction(torch.autograd.Function):
-    """Frozen base linear plus one active LoRA adapter, fused via in-place ``addmm_`` in both directions."""
+    """Frozen base linear plus one active LoRA adapter, with fused dropout mask backward and in-place ``addmm_``."""
 
     @staticmethod
     def forward(
@@ -832,20 +847,29 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
         lora_a: torch.Tensor,
         lora_b: torch.Tensor,
         scaling: float,
+        dropout_p: float,
     ) -> torch.Tensor:
         shape = x.shape
         x2d = x.reshape(-1, shape[-1])
-        mid = torch.mm(x2d, lora_a.t())
+        if dropout_p > 0.0:
+            x_drop, drop_mask = torch._fused_dropout(x2d, p=1.0 - dropout_p)
+            mid = torch.mm(x_drop, lora_a.t())
+        else:
+            x_drop = x2d
+            drop_mask = x.new_empty(0, dtype=torch.uint8)
+            mid = torch.mm(x2d, lora_a.t())
+
         out = torch.mm(x2d, weight.t())
         out.addmm_(mid, lora_b.t(), beta=1.0, alpha=scaling)
-        ctx.save_for_backward(x2d, weight, lora_a, lora_b, mid)
+        ctx.save_for_backward(x_drop, drop_mask, weight, lora_a, lora_b, mid)
         ctx.scaling = scaling
+        ctx.dropout_p = dropout_p
         ctx.shape = shape
         return out.view(*shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
-        x2d, weight, lora_a, lora_b, mid = ctx.saved_tensors
+        x_drop, drop_mask, weight, lora_a, lora_b, mid = ctx.saved_tensors
         do2d = dout.reshape(-1, weight.shape[0])
         d_mid = torch.mm(do2d, lora_b)
         d_mid.mul_(ctx.scaling)
@@ -854,13 +878,26 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
             d_lora_b.mul_(ctx.scaling)
         else:
             d_lora_b = None
-        d_lora_a = torch.mm(d_mid.t(), x2d) if ctx.needs_input_grad[2] else None
+        d_lora_a = torch.mm(d_mid.t(), x_drop) if ctx.needs_input_grad[2] else None
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.mm(do2d, weight)
-            dx.addmm_(d_mid, lora_a, beta=1.0, alpha=1.0)
+            if ctx.dropout_p > 0.0:
+                dx_lora = torch.mm(d_mid, lora_a)
+                n = dx.numel()
+                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    dx,
+                    dx_lora,
+                    drop_mask,
+                    n,
+                    1.0 / (1.0 - ctx.dropout_p),
+                    BLOCK=_ELEMWISE_BLOCK,
+                    num_warps=4,
+                )
+            else:
+                dx.addmm_(d_mid, lora_a, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
-        return dx, None, d_lora_a, d_lora_b, None
+        return dx, None, d_lora_a, d_lora_b, None, None
 
 
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -947,11 +984,13 @@ def fused_lora_linear(
     lora_a: torch.Tensor,
     lora_b: torch.Tensor,
     scaling: float,
+    dropout_p: float = 0.0,
 ) -> torch.Tensor:
-    """``F.linear(x, weight) + F.linear(F.linear(x, lora_a), lora_b) * scaling`` for a frozen base ``weight``."""
-    if x.is_cuda and weight.is_cuda and lora_a.is_cuda and lora_b.is_cuda:
-        return _FusedLoRALinearFunction.apply(x, weight, lora_a, lora_b, scaling)
-    return F.linear(x, weight) + F.linear(F.linear(x, lora_a), lora_b) * scaling
+    """``F.linear(x, weight) + F.linear(F.linear(dropout(x), lora_a), lora_b) * scaling`` for a frozen base."""
+    if x.is_cuda and weight.is_cuda and lora_a.is_cuda and lora_b.is_cuda and dropout_p < 1.0:
+        return _FusedLoRALinearFunction.apply(x, weight, lora_a, lora_b, scaling, dropout_p)
+    x_in = F.dropout(x, p=dropout_p, training=True) if dropout_p > 0.0 else x
+    return F.linear(x, weight) + F.linear(F.linear(x_in, lora_a), lora_b) * scaling
 
 
 def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_size: int, head_dim: int) -> None:
@@ -980,3 +1019,7 @@ def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_s
     a = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
     g = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
     sigmoid_gate(a, g).sum().backward()
+    w_base = torch.zeros((64, 64), device=device, dtype=dtype)
+    wa = torch.zeros((8, 64), device=device, dtype=dtype, requires_grad=True)
+    wb = torch.zeros((64, 8), device=device, dtype=dtype, requires_grad=True)
+    fused_lora_linear(a, w_base, wa, wb, 1.0, 0.05).sum().backward()
