@@ -10,8 +10,11 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 
 from halo.distributed.expert_parallel.families.nemotron_h import (
     EPNemotronHMoELayer,
+    _is_nemotron_block,
+    _local_param_bytes,
     plan_nemotron_selective_checkpointing,
 )
+from halo.kernels.moe_permute import pad_hidden_width
 from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated
 from halo.models.families.nemotron_h import (
     UPSTREAM_MLP_FORWARD,
@@ -105,6 +108,42 @@ def test_selective_checkpointing_plan_prioritizes_moe_and_respects_budget():
     # Large max-batch (49152 tokens): zero headroom -> keeps all layers checkpointed (no OOM).
     u_max = plan_nemotron_selective_checkpointing(kinds, 49152, static_sft, hbm)
     assert len(u_max) == 0
+
+
+def test_is_nemotron_block_matches_fsdp_subclass_and_local_param_bytes():
+    class NemotronHBlock(nn.Module):
+        pass
+
+    class FSDPNemotronHBlock(NemotronHBlock):
+        pass
+
+    assert _is_nemotron_block(NemotronHBlock()) is True
+    assert _is_nemotron_block(FSDPNemotronHBlock()) is True
+    assert _is_nemotron_block(nn.Linear(4, 4)) is False
+
+    plain = nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16))
+    assert _local_param_bytes(plain) == 8 * 4 * 2
+
+    class _FakeDTensor:
+        def __init__(self):
+            self._local_tensor = torch.zeros(4, dtype=torch.bfloat16)
+
+        def numel(self):
+            return 32
+
+        def element_size(self):
+            return 2
+
+    assert _local_param_bytes(_FakeDTensor()) == 4 * 2
+
+
+def test_pad_hidden_width_cpu_zero_pads_tail():
+    x = torch.randn(5, 13, dtype=torch.bfloat16)
+    y = pad_hidden_width(x, 16)
+    assert y.shape == (5, 16)
+    assert torch.equal(y[:, :13], x)
+    assert torch.all(y[:, 13:] == 0)
+    assert pad_hidden_width(x, 13) is x
 
 
 if __name__ == "__main__":

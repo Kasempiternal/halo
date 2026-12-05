@@ -16,10 +16,10 @@ from halo.kernels.nemotron_h import fused_relu2
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.moe.family_specs import NEMOTRON_H
 
-# Conservative per-token saved activation bytes for each Nemotron-H block kind (includes 1.4x EP imbalance cushion).
-_MOE_BYTES_PER_TOKEN = 220_000
+# Conservative per-token marginal saved activation bytes per Nemotron-H block kind (includes 1.35x EP imbalance cushion).
+_MOE_BYTES_PER_TOKEN = 175_000
 _ATTN_BYTES_PER_TOKEN = 35_000
-_MAMBA_BYTES_PER_TOKEN = 105_000
+_MAMBA_BYTES_PER_TOKEN = 85_000
 _TRANSIENT_BYTES_PER_TOKEN = 420_000
 _TRANSIENT_BASE_BYTES = 4 << 30
 _HBM_BUDGET_FRACTION = 0.80
@@ -155,10 +155,21 @@ def _extract_tokens(args: tuple, kwargs: dict) -> int:
     return 0
 
 
+def _is_nemotron_block(module: nn.Module) -> bool:
+    """Match both plain ``NemotronHBlock`` and FSDP2-wrapped ``FSDPNemotronHBlock`` subclasses."""
+    return any(cls.__name__ == "NemotronHBlock" for cls in type(module).__mro__)
+
+
+def _local_param_bytes(param: nn.Parameter) -> int:
+    """Local GPU shard bytes for both plain tensors and FSDP2 ``DTensor`` parameters."""
+    local = getattr(param, "_local_tensor", param)
+    return local.numel() * local.element_size()
+
+
 def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None:
     if in_backward_pass():
         return
-    blocks = [m for m in module.modules() if type(m).__name__ == "NemotronHBlock"]
+    blocks = [m for m in module.modules() if _is_nemotron_block(m)]
     if not blocks:
         return
 
@@ -196,13 +207,11 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
     total_hbm = torch.cuda.get_device_properties(device).total_memory
     alloc_bytes = torch.cuda.memory_allocated(device)
 
-    # Reserve for unallocated step-1 gradients and Adam moments so step 1 never OOMs during optimizer.step().
+    # Reserve for unallocated step-1 gradients and Adam moments using local shard sizes (FSDP2 DTensor safe).
     cached_floor: int | None = getattr(module, "_nemotron_static_floor", None)
     if cached_floor is None:
-        weight_bytes = sum(p.numel() * p.element_size() for p in module.parameters() if p.is_cuda)
-        trainable_bytes = sum(
-            p.numel() * p.element_size() for p in module.parameters() if p.is_cuda and p.requires_grad
-        )
+        weight_bytes = sum(_local_param_bytes(p) for p in module.parameters() if p.is_cuda)
+        trainable_bytes = sum(_local_param_bytes(p) for p in module.parameters() if p.is_cuda and p.requires_grad)
         cached_floor = weight_bytes + 4 * trainable_bytes
         module._nemotron_static_floor = cached_floor
     static_bytes = max(alloc_bytes, cached_floor)

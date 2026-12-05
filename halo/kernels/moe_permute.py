@@ -10,8 +10,69 @@ import triton.language as tl
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+_MAX_BLOCK_H = 4096
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+
+
+def _row_block_config(width: int) -> tuple[int, int]:
+    """Single-tile row block up to 4096 so hidden<=4096 avoids multi-pass loops and duplicate index loads."""
+    block_h = min(_MAX_BLOCK_H, max(_BLOCK_H, triton.next_power_of_2(width)))
+    num_warps = 8 if block_h >= 2048 else 4
+    return block_h, num_warps
+
+
+@triton.jit(do_not_specialize=["n_rows", "in_stride"])
+def _pad_hidden_kernel(
+    in_ptr,
+    out_ptr,
+    n_rows,
+    in_stride,
+    hidden: tl.constexpr,
+    padded_hidden: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Single-pass coalesced copy + zero-pad along the trailing feature axis for DeepEP wire alignment."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    in_row = in_ptr + row * in_stride
+    out_row = out_ptr + row * padded_hidden
+    for start in tl.static_range(0, padded_hidden, BLOCK_D):
+        cols = start + tl.arange(0, BLOCK_D)
+        in_mask = cols < hidden
+        out_mask = cols < padded_hidden
+        vals = tl.load(in_row + cols, mask=in_mask, other=0.0)
+        tl.store(out_row + cols, vals, mask=out_mask)
+
+
+def pad_hidden_width(t: torch.Tensor, padded_hidden: int) -> torch.Tensor:
+    """Zero-pad ``t``'s trailing dim to ``padded_hidden`` in one coalesced Triton pass on CUDA."""
+    hidden = t.shape[-1]
+    if padded_hidden == hidden:
+        return t
+    if not t.is_cuda or t.numel() == 0:
+        out = t.new_empty((*t.shape[:-1], padded_hidden))
+        out[..., :hidden].copy_(t)
+        out[..., hidden:].zero_()
+        return out
+    flat = t.reshape(-1, hidden)
+    if flat.stride(-1) != 1:
+        flat = flat.contiguous()
+    n_rows = flat.shape[0]
+    out = t.new_empty((*t.shape[:-1], padded_hidden))
+    block_d, num_warps = _row_block_config(padded_hidden)
+    _pad_hidden_kernel[(n_rows,)](
+        flat,
+        out,
+        n_rows,
+        flat.stride(0),
+        hidden=hidden,
+        padded_hidden=padded_hidden,
+        BLOCK_D=block_d,
+        num_warps=num_warps,
+    )
+    return out
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -97,7 +158,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    block_h, num_warps = _row_block_config(hidden)
+    grid = (n_out, triton.cdiv(hidden, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -107,7 +169,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
+        num_warps=num_warps,
     )
     return out
 
@@ -173,6 +236,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
+            block_h, num_warps = _row_block_config(hidden)
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -184,7 +248,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=block_h,
+                num_warps=num_warps,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

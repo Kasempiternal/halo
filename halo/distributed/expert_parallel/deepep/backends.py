@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.moe_permute import pad_hidden_width
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -304,6 +305,8 @@ class _ElasticBackend(DeepEPBackend):
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
+            if self._needs_pad and torch.cuda.is_available():
+                pad_hidden_width(torch.zeros((1, d.hidden_dim), device="cuda", dtype=torch.bfloat16), self._padded_hidden)
             self._log_built(self._arena.capacity, deterministic)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
@@ -393,14 +396,10 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one coalesced Triton pass on CUDA."""
         if not self._needs_pad:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        return pad_hidden_width(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""
