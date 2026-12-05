@@ -112,7 +112,9 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         return UPSTREAM_MLP_FORWARD(self, x)
     gate = _call_linear(self.gate_proj, x)
     up = _call_linear(self.up_proj, x)
-    return _call_linear(self.down_proj, _SILU_COMBINE(gate, up))
+    mid = _SILU_COMBINE(gate, up)
+    del gate, up
+    return _call_linear(self.down_proj, mid)
 
 
 def _attention_forward(upstream):
@@ -187,6 +189,132 @@ def _can_fuse_centered_post_norm(norm: nn.Module, x: torch.Tensor, residual: tor
     )
 
 
+def _decoder_layer_body(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    kwargs: dict,
+) -> torch.Tensor:
+    residual = hidden_states
+    if (
+        getattr(layer, "_muse_ckpt_attn_only", False)
+        and layer.training
+        and torch.is_grad_enabled()
+        and hidden_states.requires_grad
+    ):
+
+        def _attn_sublayer(h: torch.Tensor) -> torch.Tensor:
+            h_norm = layer.input_layernorm(h)
+            attn_out, _ = layer.self_attn(
+                hidden_states=h_norm,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+            return attn_out
+
+        hidden_states = layer._gradient_checkpointing_func(_attn_sublayer, hidden_states)
+    else:
+        hidden_states = layer.input_layernorm(hidden_states)
+        hidden_states, _ = layer.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+    if _can_fuse_centered_post_norm(
+        layer.post_attention_layernorm, hidden_states, residual
+    ) and _can_fuse_centered_post_norm(layer.pre_feedforward_layernorm, hidden_states, residual):
+        residual, hidden_states = centered_rms_norm_residual_pre_norm(
+            hidden_states,
+            residual,
+            layer.post_attention_layernorm.weight,
+            layer.pre_feedforward_layernorm.weight,
+            layer.post_attention_layernorm.eps,
+            layer.pre_feedforward_layernorm.eps,
+        )
+    else:
+        if _can_fuse_centered_post_norm(layer.post_attention_layernorm, hidden_states, residual):
+            hidden_states = centered_rms_norm_residual_add(
+                hidden_states, residual, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps
+            )
+        else:
+            hidden_states = residual + layer.post_attention_layernorm(hidden_states)
+        residual = hidden_states
+        hidden_states = layer.pre_feedforward_layernorm(hidden_states)
+
+    hidden_states = layer.mlp(hidden_states)
+    if _can_fuse_centered_post_norm(layer.post_feedforward_layernorm, hidden_states, residual):
+        hidden_states = centered_rms_norm_residual_add(
+            hidden_states, residual, layer.post_feedforward_layernorm.weight, layer.post_feedforward_layernorm.eps
+        )
+    else:
+        hidden_states = residual + layer.post_feedforward_layernorm(hidden_states)
+    return hidden_states
+
+
+class _CpuOffloadCheckpoint(torch.autograd.Function):
+    """Bit-exact activation checkpoint that holds the layer boundary input in reusable pinned host RAM."""
+
+    @staticmethod
+    def forward(ctx, h_gpu: torch.Tensor, layer: nn.Module, pos_emb, attn_mask, pos_ids, cache, kwargs: dict):
+        ctx.layer = layer
+        ctx.pos_emb = pos_emb
+        ctx.attn_mask = attn_mask
+        ctx.pos_ids = pos_ids
+        ctx.cache = cache
+        ctx.kwargs = kwargs
+        ctx.device = h_gpu.device
+        ctx.autocast_enabled = torch.is_autocast_enabled("cuda")
+        ctx.autocast_dtype = torch.get_autocast_dtype("cuda")
+        ctx.rng_cpu = torch.get_rng_state()
+        ctx.rng_cuda = torch.cuda.get_rng_state(h_gpu.device)
+
+        pool = getattr(layer, "_muse_offload_pool", None)
+        buf = pool.pop() if pool else None
+        if buf is None or buf.shape != h_gpu.shape or buf.dtype != h_gpu.dtype:
+            buf = torch.empty(h_gpu.shape, dtype=h_gpu.dtype, pin_memory=True)
+        buf.copy_(h_gpu, non_blocking=True)
+        ctx.h_cpu = buf
+
+        with torch.no_grad():
+            return _decoder_layer_body(layer, h_gpu, pos_emb, attn_mask, pos_ids, cache, kwargs)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        buf = ctx.h_cpu
+        h_gpu = buf.to(ctx.device, non_blocking=False).detach().requires_grad_(True)
+        ctx.h_cpu = None
+        if getattr(ctx.layer, "_muse_offload_ckpt", False):
+            pool = getattr(ctx.layer, "_muse_offload_pool", None)
+            if pool is None:
+                ctx.layer._muse_offload_pool = [buf]
+            else:
+                pool.append(buf)
+        del buf
+        cur_cpu = torch.get_rng_state()
+        cur_cuda = torch.cuda.get_rng_state(ctx.device)
+        try:
+            torch.set_rng_state(ctx.rng_cpu)
+            torch.cuda.set_rng_state(ctx.rng_cuda, ctx.device)
+            with torch.enable_grad(), torch.amp.autocast("cuda", enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype):
+                out = _decoder_layer_body(
+                    ctx.layer, h_gpu, ctx.pos_emb, ctx.attn_mask, ctx.pos_ids, ctx.cache, ctx.kwargs
+                )
+            torch.autograd.backward(out, grad_out)
+        finally:
+            torch.set_rng_state(cur_cpu)
+            torch.cuda.set_rng_state(cur_cuda, ctx.device)
+        return h_gpu.grad, None, None, None, None, None, None
+
+
 def _decoder_layer_forward(upstream):
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -210,45 +338,18 @@ def _decoder_layer_forward(upstream):
                 **kwargs,
             )
 
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
+        if (
+            getattr(self, "_muse_offload_ckpt", False)
+            and self.training
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+        ):
+            return _CpuOffloadCheckpoint.apply(
+                hidden_states, self, position_embeddings, attention_mask, position_ids, cache, kwargs
+            )
+        return _decoder_layer_body(
+            self, hidden_states, position_embeddings, attention_mask, position_ids, cache, kwargs
         )
-        if _can_fuse_centered_post_norm(
-            self.post_attention_layernorm, hidden_states, residual
-        ) and _can_fuse_centered_post_norm(self.pre_feedforward_layernorm, hidden_states, residual):
-            residual, hidden_states = centered_rms_norm_residual_pre_norm(
-                hidden_states,
-                residual,
-                self.post_attention_layernorm.weight,
-                self.pre_feedforward_layernorm.weight,
-                self.post_attention_layernorm.eps,
-                self.pre_feedforward_layernorm.eps,
-            )
-        else:
-            if _can_fuse_centered_post_norm(self.post_attention_layernorm, hidden_states, residual):
-                hidden_states = centered_rms_norm_residual_add(
-                    hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
-                )
-            else:
-                hidden_states = residual + self.post_attention_layernorm(hidden_states)
-            residual = hidden_states
-            hidden_states = self.pre_feedforward_layernorm(hidden_states)
-
-        hidden_states = self.mlp(hidden_states)
-        if _can_fuse_centered_post_norm(self.post_feedforward_layernorm, hidden_states, residual):
-            hidden_states = centered_rms_norm_residual_add(
-                hidden_states, residual, self.post_feedforward_layernorm.weight, self.post_feedforward_layernorm.eps
-            )
-        else:
-            hidden_states = residual + self.post_feedforward_layernorm(hidden_states)
-        return hidden_states
 
     return forward
 
@@ -276,6 +377,90 @@ def _can_use_fused_head_ce(
         and head.weight.is_cuda
         and head.weight.dtype == hidden_states.dtype
     )
+
+
+def _plan_selective_checkpointing(model: nn.Module, tokens: int, device: torch.device) -> None:
+    """Trade VRAM freed by fused softcapped CE for MLP-first / full-layer uncheckpointing on non-sharded CUDA runs,
+    keeping strict headroom so large sequences and ``batch=max`` probes stay fully checkpointed."""
+    lang = getattr(getattr(model, "model", None), "language_model", None)
+    layers = getattr(lang, "layers", None)
+    if not layers or not isinstance(layers, nn.ModuleList):
+        return
+    first = layers[0]
+    if getattr(first, "_gradient_checkpointing_func", None) is None or getattr(first, "_is_fsdp_managed_module", False):
+        return
+    if not _is_plain_tensor(first.input_layernorm.weight):
+        return
+    orig_gc = getattr(model, "_muse_orig_gc", None)
+    if orig_gc is None:
+        orig_gc = bool(first.gradient_checkpointing)
+        model._muse_orig_gc = orig_gc
+    if not orig_gc:
+        return
+
+    param_bytes = getattr(model, "_muse_param_bytes", None)
+    if param_bytes is None:
+        param_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.is_cuda)
+        model._muse_param_bytes = param_bytes
+
+    step_count = getattr(model, "_muse_gc_steps", 0)
+    alloc_bytes = torch.cuda.memory_allocated(device)
+    opt_allocated = alloc_bytes > param_bytes + (1 << 30)
+    plan_key = (tokens, opt_allocated)
+    if step_count >= 3 and getattr(model, "_muse_gc_plan_key", None) == plan_key:
+        return
+    model._muse_gc_steps = step_count + 1
+    model._muse_gc_plan_key = plan_key
+
+    total_bytes = torch.cuda.get_device_properties(device).total_memory
+    opt_reserve = 0 if opt_allocated else (4 << 30)
+    cfg = model.config.text_config
+    h = int(cfg.hidden_size)
+    inter = int(cfg.intermediate_size)
+    hq_d = int(cfg.num_attention_heads) * int(cfg.head_dim)
+    hk_d = int(cfg.num_key_value_heads) * int(cfg.head_dim)
+    n_layers = len(layers)
+
+    boundary_bytes = max(1, tokens * h * 2)
+    # MLP holds ~73% of layer GEMM FLOPs for ~230 KB/tok: uncheckpoint MLP first (Attention-only checkpointing),
+    # then uncheckpoint full layers from the end if all MLPs fit with headroom left.
+    mlp_layer_bytes = max(1, int(tokens * (14 * h + 7 * inter) * 1.15))
+    attn_layer_bytes = max(1, int(tokens * (16 * h + 13 * hq_d + 6 * hk_d) * 1.15))
+    # Peak transient scratch during one full checkpointed layer's backward recompute holds both Attention and MLP.
+    transient_bytes = (1 << 30) + mlp_layer_bytes + attn_layer_bytes
+    safety_floor = 4_500_000_000
+    budget = total_bytes - alloc_bytes - opt_reserve - n_layers * boundary_bytes - transient_bytes - safety_floor
+
+    if budget < 0:
+        # Full GPU checkpointing would exceed device memory: offload only the earliest boundary inputs to pinned RAM.
+        n_offload = min(n_layers, (-budget + boundary_bytes - 1) // boundary_bytes)
+        for idx, layer in enumerate(layers):
+            offload = idx < n_offload
+            layer.gradient_checkpointing = not offload
+            layer._muse_ckpt_attn_only = False
+            layer._muse_offload_ckpt = offload
+            if not offload and hasattr(layer, "_muse_offload_pool"):
+                layer._muse_offload_pool.clear()
+        return
+
+    n_mlp = min(n_layers, budget // mlp_layer_bytes) if budget >= 2 * mlp_layer_bytes else 0
+    rem_budget = max(0, budget - n_mlp * mlp_layer_bytes)
+    n_full = min(n_mlp, rem_budget // attn_layer_bytes) if n_mlp == n_layers else 0
+
+    for idx, layer in enumerate(layers):
+        from_end = n_layers - 1 - idx
+        layer._muse_offload_ckpt = False
+        if hasattr(layer, "_muse_offload_pool"):
+            layer._muse_offload_pool.clear()
+        if from_end < n_full:
+            layer.gradient_checkpointing = False
+            layer._muse_ckpt_attn_only = False
+        elif from_end < n_mlp:
+            layer.gradient_checkpointing = False
+            layer._muse_ckpt_attn_only = True
+        else:
+            layer.gradient_checkpointing = True
+            layer._muse_ckpt_attn_only = False
 
 
 def _for_conditional_generation_forward(upstream):
@@ -325,6 +510,9 @@ def _for_conditional_generation_forward(upstream):
             )
 
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        if torch.is_grad_enabled():
+            tokens = int(labels.numel())
+            _plan_selective_checkpointing(self, tokens, self.lm_head.weight.device)
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,

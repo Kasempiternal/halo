@@ -178,5 +178,74 @@ def test_fused_lora_linear_matches_peft_and_apply_patches_is_idempotent():
     )
 
 
+def test_selective_checkpointing_plan_stages_and_offload(monkeypatch):
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.Module()
+            self.input_layernorm.weight = nn.Parameter(torch.zeros(16))
+            self.gradient_checkpointing = True
+            self._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
+
+    class _Model(nn.Module):
+        def __init__(self, n_layers: int):
+            super().__init__()
+            self.config = type(
+                "Cfg",
+                (),
+                {
+                    "text_config": type(
+                        "TCfg",
+                        (),
+                        {
+                            "hidden_size": 6656,
+                            "intermediate_size": 19968,
+                            "num_attention_heads": 52,
+                            "num_key_value_heads": 8,
+                            "head_dim": 128,
+                        },
+                    )()
+                },
+            )()
+            self.model = nn.Module()
+            self.model.language_model = nn.Module()
+            self.model.language_model.layers = nn.ModuleList([_Layer() for _ in range(n_layers)])
+
+    total_h100 = 85_000_000_000
+    alloc_steady = 63_800_000_000
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: alloc_steady)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _dev: type("Props", (), {"total_memory": total_h100})()
+    )
+
+    m = _Model(52)
+    m._muse_param_bytes = 60_000_000_000
+    dev = torch.device("cpu")
+
+    # 512 tokens: all 52 MLPs uncheckpointed, plus full-layer uncheckpointing at the tail, zero offload.
+    muse_glimmer_family._plan_selective_checkpointing(m, 512, dev)
+    layers = m.model.language_model.layers
+    assert all(not layer._muse_offload_ckpt for layer in layers)
+    assert all(not layer.gradient_checkpointing for layer in layers)
+    assert any(not layer._muse_ckpt_attn_only for layer in layers[-4:])
+
+    # 1k tokens: all 52 MLPs uncheckpointed, zero offload.
+    muse_glimmer_family._plan_selective_checkpointing(m, 1024, dev)
+    assert all(not layer._muse_offload_ckpt for layer in layers)
+    assert all(not layer.gradient_checkpointing for layer in layers)
+
+    # 4k tokens: partial MLP uncheckpointing at the tail, full GPU checkpointing at the front, zero offload.
+    muse_glimmer_family._plan_selective_checkpointing(m, 4096, dev)
+    assert all(not layer._muse_offload_ckpt for layer in layers)
+    assert layers[0].gradient_checkpointing is True
+    assert layers[-1]._muse_ckpt_attn_only is True and layers[-1].gradient_checkpointing is False
+
+    # 32k tokens: exceeds H100 HBM -> offloads boundary inputs to pinned host RAM instead of OOMing.
+    muse_glimmer_family._plan_selective_checkpointing(m, 32768, dev)
+    assert sum(layer._muse_offload_ckpt for layer in layers) >= 40
+    assert all(not layer._muse_ckpt_attn_only for layer in layers)
+    assert all(layer.gradient_checkpointing != layer._muse_offload_ckpt for layer in layers)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
