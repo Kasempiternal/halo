@@ -389,7 +389,7 @@ def _qk_norm_scale_rope_bwd_kernel(
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_gate_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     tl.multiple_of(off, 8)
     mask = off < n_elements
     a = tl.load(a_ptr + off, mask=mask).to(tl.float32)
@@ -399,7 +399,7 @@ def _sigmoid_gate_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elements, BLOCK: tl.constexp
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_gate_bwd_kernel(a_ptr, g_ptr, do_ptr, da_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     tl.multiple_of(off, 8)
     mask = off < n_elements
     a = tl.load(a_ptr + off, mask=mask).to(tl.float32)
@@ -412,7 +412,7 @@ def _sigmoid_gate_bwd_kernel(a_ptr, g_ptr, do_ptr, da_ptr, dg_ptr, n_elements, B
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _masked_scale_add_kernel(dx_ptr, dxl_ptr, mask_ptr, n_elements, inv_keep, BLOCK: tl.constexpr):
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     tl.multiple_of(off, 8)
     in_bounds = off < n_elements
     dx = tl.load(dx_ptr + off, mask=in_bounds, other=0.0).to(tl.float32)
@@ -900,6 +900,154 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
         return dx, None, d_lora_a, d_lora_b, None, None
 
 
+class _FusedSharedLoRA2Function(torch.autograd.Function):
+    """Two frozen-base LoRA projections sharing input ``x`` (like fused ``gate_up_proj``): runs dropout once, uses
+    cuBLAS ``addmm_`` to accumulate ``dx`` and ``dx_lora`` in-place, and runs one masked add."""
+
+    @staticmethod
+    def forward(ctx, x, w0, a0, b0, s0: float, w1, a1, b1, s1: float, dropout_p: float):
+        shape = x.shape
+        x2d = x.reshape(-1, shape[-1])
+        if dropout_p > 0.0:
+            x_drop, drop_mask = torch._fused_dropout(x2d, p=1.0 - dropout_p)
+        else:
+            x_drop = x2d
+            drop_mask = x.new_empty(0, dtype=torch.uint8)
+        m0 = torch.mm(x_drop, a0.t())
+        m1 = torch.mm(x_drop, a1.t())
+        o0 = torch.mm(x2d, w0.t())
+        o0.addmm_(m0, b0.t(), beta=1.0, alpha=s0)
+        o1 = torch.mm(x2d, w1.t())
+        o1.addmm_(m1, b1.t(), beta=1.0, alpha=s1)
+        ctx.save_for_backward(x_drop, drop_mask, w0, a0, b0, m0, w1, a1, b1, m1)
+        ctx.s0 = s0
+        ctx.s1 = s1
+        ctx.dropout_p = dropout_p
+        ctx.shape = shape
+        return o0.view(*shape[:-1], w0.shape[0]), o1.view(*shape[:-1], w1.shape[0])
+
+    @staticmethod
+    def backward(ctx, do0: torch.Tensor, do1: torch.Tensor):
+        x_drop, drop_mask, w0, a0, b0, m0, w1, a1, b1, m1 = ctx.saved_tensors
+        do0_2d = do0.reshape(-1, w0.shape[0])
+        do1_2d = do1.reshape(-1, w1.shape[0])
+
+        dm0 = torch.mm(do0_2d, b0)
+        dm0.mul_(ctx.s0)
+        dm1 = torch.mm(do1_2d, b1)
+        dm1.mul_(ctx.s1)
+
+        db0 = torch.mm(do0_2d.t(), m0).mul_(ctx.s0) if ctx.needs_input_grad[3] else None
+        da0 = torch.mm(dm0.t(), x_drop) if ctx.needs_input_grad[2] else None
+        db1 = torch.mm(do1_2d.t(), m1).mul_(ctx.s1) if ctx.needs_input_grad[7] else None
+        da1 = torch.mm(dm1.t(), x_drop) if ctx.needs_input_grad[6] else None
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(do0_2d, w0)
+            dx.addmm_(do1_2d, w1, beta=1.0, alpha=1.0)
+            if ctx.dropout_p > 0.0:
+                dx_lora = torch.mm(dm0, a0)
+                dx_lora.addmm_(dm1, a1, beta=1.0, alpha=1.0)
+                n = dx.numel()
+                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    dx,
+                    dx_lora,
+                    drop_mask,
+                    n,
+                    1.0 / (1.0 - ctx.dropout_p),
+                    BLOCK=_ELEMWISE_BLOCK,
+                    num_warps=4,
+                )
+            else:
+                dx.addmm_(dm0, a0, beta=1.0, alpha=1.0)
+                dx.addmm_(dm1, a1, beta=1.0, alpha=1.0)
+            dx = dx.view(ctx.shape)
+        return dx, None, da0, db0, None, None, da1, db1, None, None
+
+
+class _FusedSharedLoRA3Function(torch.autograd.Function):
+    """Three frozen-base LoRA projections sharing input ``x`` (like fused ``qkv_proj``): runs dropout once, uses
+    cuBLAS ``addmm_`` to accumulate ``dx`` and ``dx_lora`` in-place, and runs one masked add."""
+
+    @staticmethod
+    def forward(ctx, x, w0, a0, b0, s0: float, w1, a1, b1, s1: float, w2, a2, b2, s2: float, dropout_p: float):
+        shape = x.shape
+        x2d = x.reshape(-1, shape[-1])
+        if dropout_p > 0.0:
+            x_drop, drop_mask = torch._fused_dropout(x2d, p=1.0 - dropout_p)
+        else:
+            x_drop = x2d
+            drop_mask = x.new_empty(0, dtype=torch.uint8)
+        m0 = torch.mm(x_drop, a0.t())
+        m1 = torch.mm(x_drop, a1.t())
+        m2 = torch.mm(x_drop, a2.t())
+        o0 = torch.mm(x2d, w0.t())
+        o0.addmm_(m0, b0.t(), beta=1.0, alpha=s0)
+        o1 = torch.mm(x2d, w1.t())
+        o1.addmm_(m1, b1.t(), beta=1.0, alpha=s1)
+        o2 = torch.mm(x2d, w2.t())
+        o2.addmm_(m2, b2.t(), beta=1.0, alpha=s2)
+        ctx.save_for_backward(x_drop, drop_mask, w0, a0, b0, m0, w1, a1, b1, m1, w2, a2, b2, m2)
+        ctx.s0 = s0
+        ctx.s1 = s1
+        ctx.s2 = s2
+        ctx.dropout_p = dropout_p
+        ctx.shape = shape
+        return (
+            o0.view(*shape[:-1], w0.shape[0]),
+            o1.view(*shape[:-1], w1.shape[0]),
+            o2.view(*shape[:-1], w2.shape[0]),
+        )
+
+    @staticmethod
+    def backward(ctx, do0: torch.Tensor, do1: torch.Tensor, do2: torch.Tensor):
+        x_drop, drop_mask, w0, a0, b0, m0, w1, a1, b1, m1, w2, a2, b2, m2 = ctx.saved_tensors
+        do0_2d = do0.reshape(-1, w0.shape[0])
+        do1_2d = do1.reshape(-1, w1.shape[0])
+        do2_2d = do2.reshape(-1, w2.shape[0])
+
+        dm0 = torch.mm(do0_2d, b0)
+        dm0.mul_(ctx.s0)
+        dm1 = torch.mm(do1_2d, b1)
+        dm1.mul_(ctx.s1)
+        dm2 = torch.mm(do2_2d, b2)
+        dm2.mul_(ctx.s2)
+
+        db0 = torch.mm(do0_2d.t(), m0).mul_(ctx.s0) if ctx.needs_input_grad[3] else None
+        da0 = torch.mm(dm0.t(), x_drop) if ctx.needs_input_grad[2] else None
+        db1 = torch.mm(do1_2d.t(), m1).mul_(ctx.s1) if ctx.needs_input_grad[7] else None
+        da1 = torch.mm(dm1.t(), x_drop) if ctx.needs_input_grad[6] else None
+        db2 = torch.mm(do2_2d.t(), m2).mul_(ctx.s2) if ctx.needs_input_grad[11] else None
+        da2 = torch.mm(dm2.t(), x_drop) if ctx.needs_input_grad[10] else None
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(do0_2d, w0)
+            dx.addmm_(do1_2d, w1, beta=1.0, alpha=1.0)
+            dx.addmm_(do2_2d, w2, beta=1.0, alpha=1.0)
+            if ctx.dropout_p > 0.0:
+                dx_lora = torch.mm(dm0, a0)
+                dx_lora.addmm_(dm1, a1, beta=1.0, alpha=1.0)
+                dx_lora.addmm_(dm2, a2, beta=1.0, alpha=1.0)
+                n = dx.numel()
+                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    dx,
+                    dx_lora,
+                    drop_mask,
+                    n,
+                    1.0 / (1.0 - ctx.dropout_p),
+                    BLOCK=_ELEMWISE_BLOCK,
+                    num_warps=4,
+                )
+            else:
+                dx.addmm_(dm0, a0, beta=1.0, alpha=1.0)
+                dx.addmm_(dm1, a1, beta=1.0, alpha=1.0)
+                dx.addmm_(dm2, a2, beta=1.0, alpha=1.0)
+            dx = dx.view(ctx.shape)
+        return dx, None, da0, db0, None, None, da1, db1, None, None, da2, db2, None, None
+
+
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """``(x * rsqrt(mean(x^2) + eps)) * (1 + weight)`` in fp32 cast to ``x.dtype``."""
     if x.is_cuda and weight.is_cuda and x.shape[-1] <= _MAX_NORM_BLOCK:
@@ -991,6 +1139,50 @@ def fused_lora_linear(
         return _FusedLoRALinearFunction.apply(x, weight, lora_a, lora_b, scaling, dropout_p)
     x_in = F.dropout(x, p=dropout_p, training=True) if dropout_p > 0.0 else x
     return F.linear(x, weight) + F.linear(F.linear(x_in, lora_a), lora_b) * scaling
+
+
+def fused_shared_lora_2(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    a0: torch.Tensor,
+    b0: torch.Tensor,
+    s0: float,
+    w1: torch.Tensor,
+    a1: torch.Tensor,
+    b1: torch.Tensor,
+    s1: float,
+    dropout_p: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two frozen-base LoRA linears on shared input ``x`` with shared dropout and in-place ``dx``."""
+    if x.is_cuda and w0.is_cuda and w1.is_cuda and dropout_p < 1.0:
+        return _FusedSharedLoRA2Function.apply(x, w0, a0, b0, s0, w1, a1, b1, s1, dropout_p)
+    return fused_lora_linear(x, w0, a0, b0, s0, dropout_p), fused_lora_linear(x, w1, a1, b1, s1, dropout_p)
+
+
+def fused_shared_lora_3(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    a0: torch.Tensor,
+    b0: torch.Tensor,
+    s0: float,
+    w1: torch.Tensor,
+    a1: torch.Tensor,
+    b1: torch.Tensor,
+    s1: float,
+    w2: torch.Tensor,
+    a2: torch.Tensor,
+    b2: torch.Tensor,
+    s2: float,
+    dropout_p: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Three frozen-base LoRA linears on shared input ``x`` with shared dropout and in-place ``dx``."""
+    if x.is_cuda and w0.is_cuda and w1.is_cuda and w2.is_cuda and dropout_p < 1.0:
+        return _FusedSharedLoRA3Function.apply(x, w0, a0, b0, s0, w1, a1, b1, s1, w2, a2, b2, s2, dropout_p)
+    return (
+        fused_lora_linear(x, w0, a0, b0, s0, dropout_p),
+        fused_lora_linear(x, w1, a1, b1, s1, dropout_p),
+        fused_lora_linear(x, w2, a2, b2, s2, dropout_p),
+    )
 
 
 def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_size: int, head_dim: int) -> None:

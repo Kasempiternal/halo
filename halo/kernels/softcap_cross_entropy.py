@@ -148,15 +148,17 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
         n_valid = valid_idx.numel()
 
         if n_valid == 0:
-            zero = hidden.new_zeros((), dtype=torch.float32)
-            ctx.save_for_backward(valid_idx)
+            loss_zero = hidden.new_zeros((), dtype=torch.float32)
+            acc_zero = hidden.new_zeros((), dtype=torch.float32)
+            ctx.save_for_backward(valid_idx, hidden.new_empty(0), hidden.new_empty(0))
             ctx.h_shape = hidden.shape
+            ctx.w_shape = weight.shape
             ctx.h_dtype = hidden.dtype
             ctx.w_dtype = weight.dtype
-            ctx.has_dh = False
-            ctx.has_dw = False
-            ctx.mark_non_differentiable(zero)
-            return zero, zero
+            ctx.has_dh = ctx.needs_input_grad[0]
+            ctx.has_dw = ctx.needs_input_grad[1]
+            ctx.mark_non_differentiable(acc_zero)
+            return loss_zero, acc_zero
 
         h_valid = h_shift.index_select(0, valid_idx).contiguous()
         t_valid = t_shift.index_select(0, valid_idx).contiguous()
@@ -220,6 +222,7 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
         empty = hidden.new_empty(0)
         ctx.save_for_backward(valid_idx, dh_valid if needs_h else empty, dw if needs_w else empty)
         ctx.h_shape = hidden.shape
+        ctx.w_shape = weight.shape
         ctx.h_dtype = hidden.dtype
         ctx.w_dtype = weight.dtype
         ctx.has_dh = needs_h
@@ -241,7 +244,10 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
                 flat_idx = (valid_idx // shift_seq) * seq + (valid_idx % shift_seq)
                 grad_h.view(-1, hidden).index_copy_(0, flat_idx, scaled)
         if ctx.has_dw:
-            grad_w = (dw * grad_loss.float()).to(ctx.w_dtype)
+            if valid_idx.numel() > 0:
+                grad_w = (dw * grad_loss.float()).to(ctx.w_dtype)
+            else:
+                grad_w = torch.zeros(ctx.w_shape, device=valid_idx.device, dtype=ctx.w_dtype)
         return grad_h, grad_w, None, None, None, None
 
 

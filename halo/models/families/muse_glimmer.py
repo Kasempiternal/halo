@@ -17,6 +17,8 @@ from halo.kernels.muse_glimmer import (
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
+    fused_shared_lora_2,
+    fused_shared_lora_3,
     qk_norm_scale_rope,
     sigmoid_gate,
     warm_muse_glimmer_kernels,
@@ -37,6 +39,15 @@ UPSTREAM_DECODER_LAYER_FORWARD = muse_glimmer_modeling.MuseGlimmerTextDecoderLay
 UPSTREAM_FOR_CONDITIONAL_GEN_FORWARD = muse_glimmer_modeling.MuseGlimmerForConditionalGeneration.forward
 
 _SILU_COMBINE = GluCombine.silu()
+_OFFLOAD_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _get_offload_stream(device: torch.device) -> torch.cuda.Stream:
+    stream = _OFFLOAD_STREAMS.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _OFFLOAD_STREAMS[device] = stream
+    return stream
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -110,8 +121,13 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         self._muse_fused_silu = use_silu
     if not use_silu:
         return UPSTREAM_MLP_FORWARD(self, x)
-    gate = _call_linear(self.gate_proj, x)
-    up = _call_linear(self.up_proj, x)
+    g_spec = _extract_single_lora(self.gate_proj, x)
+    u_spec = _extract_single_lora(self.up_proj, x)
+    if g_spec is not None and u_spec is not None and g_spec[4] == u_spec[4]:
+        gate, up = fused_shared_lora_2(x, *g_spec[:4], *u_spec[:4], g_spec[4])
+    else:
+        gate = fused_lora_linear(x, *g_spec) if g_spec is not None else self.gate_proj(x)
+        up = fused_lora_linear(x, *u_spec) if u_spec is not None else self.up_proj(x)
     mid = _SILU_COMBINE(gate, up)
     del gate, up
     return _call_linear(self.down_proj, mid)
@@ -141,9 +157,31 @@ def _attention_forward(upstream):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        q_raw = _call_linear(self.q_proj, hidden_states).view(hidden_shape)
-        k_raw = _call_linear(self.k_proj, hidden_states).view(hidden_shape)
-        value_states = _call_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        q_spec = _extract_single_lora(self.q_proj, hidden_states)
+        k_spec = _extract_single_lora(self.k_proj, hidden_states)
+        v_spec = _extract_single_lora(self.v_proj, hidden_states)
+        if (
+            q_spec is not None
+            and k_spec is not None
+            and v_spec is not None
+            and q_spec[4] == k_spec[4] == v_spec[4]
+        ):
+            q_lin, k_lin, v_lin = fused_shared_lora_3(hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], q_spec[4])
+            q_raw = q_lin.view(hidden_shape)
+            k_raw = k_lin.view(hidden_shape)
+            value_states = v_lin.view(hidden_shape).transpose(1, 2)
+        else:
+            q_raw = (
+                fused_lora_linear(hidden_states, *q_spec) if q_spec is not None else self.q_proj(hidden_states)
+            ).view(hidden_shape)
+            k_raw = (
+                fused_lora_linear(hidden_states, *k_spec) if k_spec is not None else self.k_proj(hidden_states)
+            ).view(hidden_shape)
+            value_states = (
+                (fused_lora_linear(hidden_states, *v_spec) if v_spec is not None else self.v_proj(hidden_states))
+                .view(hidden_shape)
+                .transpose(1, 2)
+            )
 
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         eps = _rms_norm_eps(self.qk_norm)
@@ -201,6 +239,7 @@ def _decoder_layer_body(
     residual = hidden_states
     if (
         getattr(layer, "_muse_ckpt_attn_only", False)
+        and cache is None
         and layer.training
         and torch.is_grad_enabled()
         and hidden_states.requires_grad
@@ -261,7 +300,8 @@ def _decoder_layer_body(
 
 
 class _CpuOffloadCheckpoint(torch.autograd.Function):
-    """Bit-exact activation checkpoint that holds the layer boundary input in reusable pinned host RAM."""
+    """Bit-exact activation checkpoint holding layer boundary inputs in reusable pinned RAM with async copy-stream
+    D2H overlap and 1-layer-ahead backward H2D prefetch."""
 
     @staticmethod
     def forward(ctx, h_gpu: torch.Tensor, layer: nn.Module, pos_emb, attn_mask, pos_ids, cache, kwargs: dict):
@@ -271,39 +311,92 @@ class _CpuOffloadCheckpoint(torch.autograd.Function):
         ctx.pos_ids = pos_ids
         ctx.cache = cache
         ctx.kwargs = kwargs
-        ctx.device = h_gpu.device
+        device = h_gpu.device
+        ctx.device = device
         ctx.autocast_enabled = torch.is_autocast_enabled("cuda")
         ctx.autocast_dtype = torch.get_autocast_dtype("cuda")
         ctx.rng_cpu = torch.get_rng_state()
-        ctx.rng_cuda = torch.cuda.get_rng_state(h_gpu.device)
+        ctx.rng_cuda = torch.cuda.get_rng_state(device)
+        ctx._prefetched = None
 
         pool = getattr(layer, "_muse_offload_pool", None)
         buf = pool.pop() if pool else None
         if buf is None or buf.shape != h_gpu.shape or buf.dtype != h_gpu.dtype:
             buf = torch.empty(h_gpu.shape, dtype=h_gpu.dtype, pin_memory=True)
-        buf.copy_(h_gpu, non_blocking=True)
+
+        compute_stream = torch.cuda.current_stream(device)
+        copy_stream = _get_offload_stream(device)
+        fwd_evt = torch.cuda.Event()
+        fwd_evt.record(compute_stream)
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(fwd_evt)
+            buf.copy_(h_gpu, non_blocking=True)
+            d2h_evt = torch.cuda.Event()
+            d2h_evt.record(copy_stream)
+        h_gpu.record_stream(copy_stream)
+
         ctx.h_cpu = buf
+        ctx.d2h_evt = d2h_evt
+
+        # Link to the previous offloaded layer's context so backward can prefetch it while this layer recomputes.
+        chain = getattr(layer, "_muse_offload_chain", None)
+        if chain is not None:
+            ctx._prev_offload_ctx = chain[0]
+            chain[0] = ctx
+        else:
+            ctx._prev_offload_ctx = None
 
         with torch.no_grad():
             return _decoder_layer_body(layer, h_gpu, pos_emb, attn_mask, pos_ids, cache, kwargs)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        device = ctx.device
+        compute_stream = torch.cuda.current_stream(device)
+        copy_stream = _get_offload_stream(device)
+
         buf = ctx.h_cpu
-        h_gpu = buf.to(ctx.device, non_blocking=False).detach().requires_grad_(True)
         ctx.h_cpu = None
-        if getattr(ctx.layer, "_muse_offload_ckpt", False):
+        prefetched = ctx._prefetched
+        ctx._prefetched = None
+        if prefetched is not None:
+            h_gpu, h2d_evt = prefetched
+            compute_stream.wait_event(h2d_evt)
+        else:
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ctx.d2h_evt)
+                h_gpu = buf.to(device, non_blocking=True)
+                h2d_evt = torch.cuda.Event()
+                h2d_evt.record(copy_stream)
+            h_gpu.record_stream(compute_stream)
+            compute_stream.wait_event(h2d_evt)
+        h_gpu = h_gpu.detach().requires_grad_(True)
+
+        if buf is not None and getattr(ctx.layer, "_muse_offload_ckpt", False):
             pool = getattr(ctx.layer, "_muse_offload_pool", None)
             if pool is None:
                 ctx.layer._muse_offload_pool = [buf]
             else:
                 pool.append(buf)
         del buf
+
+        # Prefetch the preceding offloaded layer's input over PCIe while this layer runs recompute + backward.
+        prev_ctx = ctx._prev_offload_ctx
+        ctx._prev_offload_ctx = None
+        if prev_ctx is not None and prev_ctx.h_cpu is not None and prev_ctx._prefetched is None:
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(prev_ctx.d2h_evt)
+                prev_h = prev_ctx.h_cpu.to(device, non_blocking=True)
+                prev_evt = torch.cuda.Event()
+                prev_evt.record(copy_stream)
+            prev_h.record_stream(compute_stream)
+            prev_ctx._prefetched = (prev_h, prev_evt)
+
         cur_cpu = torch.get_rng_state()
-        cur_cuda = torch.cuda.get_rng_state(ctx.device)
+        cur_cuda = torch.cuda.get_rng_state(device)
         try:
             torch.set_rng_state(ctx.rng_cpu)
-            torch.cuda.set_rng_state(ctx.rng_cuda, ctx.device)
+            torch.cuda.set_rng_state(ctx.rng_cuda, device)
             with torch.enable_grad(), torch.amp.autocast("cuda", enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype):
                 out = _decoder_layer_body(
                     ctx.layer, h_gpu, ctx.pos_emb, ctx.attn_mask, ctx.pos_ids, ctx.cache, ctx.kwargs
@@ -311,7 +404,7 @@ class _CpuOffloadCheckpoint(torch.autograd.Function):
             torch.autograd.backward(out, grad_out)
         finally:
             torch.set_rng_state(cur_cpu)
-            torch.cuda.set_rng_state(cur_cuda, ctx.device)
+            torch.cuda.set_rng_state(cur_cuda, device)
         return h_gpu.grad, None, None, None, None, None, None
 
 
@@ -340,6 +433,7 @@ def _decoder_layer_forward(upstream):
 
         if (
             getattr(self, "_muse_offload_ckpt", False)
+            and cache is None
             and self.training
             and torch.is_grad_enabled()
             and hidden_states.requires_grad
@@ -403,6 +497,11 @@ def _plan_selective_checkpointing(model: nn.Module, tokens: int, device: torch.d
         param_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.is_cuda)
         model._muse_param_bytes = param_bytes
 
+    # Reset async-offload prefetch chain at the start of every forward pass so contexts never leak across steps.
+    offload_chain: list = [None]
+    for layer in layers:
+        layer._muse_offload_chain = offload_chain
+
     step_count = getattr(model, "_muse_gc_steps", 0)
     alloc_bytes = torch.cuda.memory_allocated(device)
     opt_allocated = alloc_bytes > param_bytes + (1 << 30)
@@ -413,7 +512,12 @@ def _plan_selective_checkpointing(model: nn.Module, tokens: int, device: torch.d
     model._muse_gc_plan_key = plan_key
 
     total_bytes = torch.cuda.get_device_properties(device).total_memory
-    opt_reserve = 0 if opt_allocated else (4 << 30)
+    trainable_bytes = getattr(model, "_muse_trainable_bytes", None)
+    if trainable_bytes is None:
+        trainable_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.is_cuda and p.requires_grad)
+        model._muse_trainable_bytes = trainable_bytes
+    # AdamWBF16 holds 2x bf16 moments + 1x bf16 grad = 3x trainable_bytes (plus ~256 MiB workspace).
+    opt_reserve = 0 if opt_allocated else max(1 << 30, 3 * trainable_bytes + (256 << 20))
     cfg = model.config.text_config
     h = int(cfg.hidden_size)
     inter = int(cfg.intermediate_size)
@@ -422,13 +526,13 @@ def _plan_selective_checkpointing(model: nn.Module, tokens: int, device: torch.d
     n_layers = len(layers)
 
     boundary_bytes = max(1, tokens * h * 2)
-    # MLP holds ~73% of layer GEMM FLOPs for ~230 KB/tok: uncheckpoint MLP first (Attention-only checkpointing),
-    # then uncheckpoint full layers from the end if all MLPs fit with headroom left.
-    mlp_layer_bytes = max(1, int(tokens * (14 * h + 7 * inter) * 1.15))
-    attn_layer_bytes = max(1, int(tokens * (16 * h + 13 * hq_d + 6 * hk_d) * 1.15))
-    # Peak transient scratch during one full checkpointed layer's backward recompute holds both Attention and MLP.
-    transient_bytes = (1 << 30) + mlp_layer_bytes + attn_layer_bytes
-    safety_floor = 4_500_000_000
+    # Shared-input Gate+Up and Q+K+V LoRA share one dropout buffer/mask instead of 2x / 3x:
+    # MLP saves ~200 KB/tok (9*h + 7*inter), Attention saves ~115 KB/tok (9*h + 13*hq_d + 6*hk_d).
+    mlp_layer_bytes = max(1, int(tokens * (9 * h + 7 * inter) * 1.08))
+    attn_layer_bytes = max(1, int(tokens * (9 * h + 13 * hq_d + 6 * hk_d) * 1.08))
+    # Peak transient scratch during one full checkpointed layer's backward recompute (+ 1 prefetched boundary).
+    transient_bytes = (1 << 30) + mlp_layer_bytes + attn_layer_bytes + boundary_bytes
+    safety_floor = 2_400_000_000
     budget = total_bytes - alloc_bytes - opt_reserve - n_layers * boundary_bytes - transient_bytes - safety_floor
 
     if budget < 0:

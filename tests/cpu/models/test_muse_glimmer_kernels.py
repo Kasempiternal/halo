@@ -7,11 +7,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
+    fused_shared_lora_2,
+    fused_shared_lora_3,
     qk_norm_scale_rope,
     sigmoid_gate,
     weightless_rms_norm,
@@ -245,6 +248,76 @@ def test_selective_checkpointing_plan_stages_and_offload(monkeypatch):
     assert sum(layer._muse_offload_ckpt for layer in layers) >= 40
     assert all(not layer._muse_ckpt_attn_only for layer in layers)
     assert all(layer.gradient_checkpointing != layer._muse_offload_ckpt for layer in layers)
+
+
+def test_shared_lora_groups_match_individual_projections():
+    torch.manual_seed(7)
+    x_ref = torch.randn(2, 5, 16, requires_grad=True)
+    x_grp = x_ref.detach().clone().requires_grad_(True)
+    specs = []
+    for out_dim in (12, 14, 10):
+        w = torch.randn(out_dim, 16)
+        a_ref = torch.randn(4, 16, requires_grad=True)
+        b_ref = torch.randn(out_dim, 4, requires_grad=True)
+        a_grp = a_ref.detach().clone().requires_grad_(True)
+        b_grp = b_ref.detach().clone().requires_grad_(True)
+        specs.append((w, a_ref, b_ref, a_grp, b_grp, 0.5))
+
+    o0_r = fused_lora_linear(x_ref, specs[0][0], specs[0][1], specs[0][2], specs[0][5], 0.0)
+    o1_r = fused_lora_linear(x_ref, specs[1][0], specs[1][1], specs[1][2], specs[1][5], 0.0)
+    o0_g, o1_g = fused_shared_lora_2(
+        x_grp, specs[0][0], specs[0][3], specs[0][4], specs[0][5], specs[1][0], specs[1][3], specs[1][4], specs[1][5]
+    )
+    assert torch.allclose(o0_r, o0_g, atol=1e-5)
+    assert torch.allclose(o1_r, o1_g, atol=1e-5)
+    (o0_r.sum() + 2.0 * o1_r.sum()).backward()
+    (o0_g.sum() + 2.0 * o1_g.sum()).backward()
+    assert torch.allclose(x_ref.grad, x_grp.grad, atol=1e-5)
+    for i in (0, 1):
+        assert torch.allclose(specs[i][1].grad, specs[i][3].grad, atol=1e-5)
+        assert torch.allclose(specs[i][2].grad, specs[i][4].grad, atol=1e-5)
+
+    x_ref3 = torch.randn(2, 5, 16, requires_grad=True)
+    x_grp3 = x_ref3.detach().clone().requires_grad_(True)
+    a3 = [s[1].detach().clone().requires_grad_(True) for s in specs]
+    b3 = [s[2].detach().clone().requires_grad_(True) for s in specs]
+    a3g = [s[1].detach().clone().requires_grad_(True) for s in specs]
+    b3g = [s[2].detach().clone().requires_grad_(True) for s in specs]
+    refs = [fused_lora_linear(x_ref3, specs[i][0], a3[i], b3[i], specs[i][5], 0.0) for i in range(3)]
+    grps = fused_shared_lora_3(
+        x_grp3,
+        specs[0][0],
+        a3g[0],
+        b3g[0],
+        specs[0][5],
+        specs[1][0],
+        a3g[1],
+        b3g[1],
+        specs[1][5],
+        specs[2][0],
+        a3g[2],
+        b3g[2],
+        specs[2][5],
+    )
+    for r, g in zip(refs, grps, strict=True):
+        assert torch.allclose(r, g, atol=1e-5)
+    sum(r.sum() for r in refs).backward()
+    sum(g.sum() for g in grps).backward()
+    assert torch.allclose(x_ref3.grad, x_grp3.grad, atol=1e-5)
+    for i in range(3):
+        assert torch.allclose(a3[i].grad, a3g[i].grad, atol=1e-5)
+        assert torch.allclose(b3[i].grad, b3g[i].grad, atol=1e-5)
+
+
+def test_softcap_ce_all_ignored_labels_keeps_loss_differentiable():
+    h = torch.randn(2, 4, 8, requires_grad=True)
+    w = torch.randn(16, 8, requires_grad=True)
+    labels = torch.full((2, 4), LABEL_IGNORE_INDEX, dtype=torch.long)
+    loss, acc = fused_masked_softcap_ce(h, w, labels, logit_scale=0.5, softcap=20.0)
+    assert loss.requires_grad
+    assert not acc.requires_grad
+    loss.backward()
+    assert torch.equal(h.grad, torch.zeros_like(h))
 
 
 if __name__ == "__main__":
