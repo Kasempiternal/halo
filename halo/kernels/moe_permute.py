@@ -28,21 +28,30 @@ def _gather_reduce_kernel(
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col0 = tl.program_id(1) * BLOCK_H
+    cols = col0 + tl.arange(0, BLOCK_H)
+    col_full = col0 + BLOCK_H <= hidden
     col_mask = cols < hidden
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
-        valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
-        if HAS_WEIGHT:
-            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+        if src_row < n_src:
+            if col_full:
+                vals = tl.load(src_ptr + src_row * hidden + cols).to(tl.float32)
+            else:
+                vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+            if HAS_WEIGHT:
+                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+            acc += vals
+    if col_full:
+        tl.store(out_ptr + row * hidden + cols, acc)
+    else:
+        tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
-# ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
-@triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
+# ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases. Keep
+# ``grad_out_stride`` specialized so Triton proves 16-byte alignment and emits 128-bit vector loads on Hopper+.
+@triton.jit(do_not_specialize=["weight_grad"])
 def _weighted_unpermute_bwd_kernel(
     grad_out_ptr,
     expert_out_ptr,
@@ -60,8 +69,17 @@ def _weighted_unpermute_bwd_kernel(
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     weight = tl.load(weight_ptr + row).to(tl.float32)
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK_H):
-        cols = start + tl.arange(0, BLOCK_H)
+    n_full = (hidden // BLOCK_H) * BLOCK_H
+    lane = tl.arange(0, BLOCK_H)
+    for start in range(0, n_full, BLOCK_H):
+        cols = start + lane
+        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
+        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight)
+        if weight_grad:
+            y = tl.load(expert_out_ptr + row * hidden + cols).to(tl.float32)
+            dot += grad * y
+    if n_full < hidden:
+        cols = n_full + lane
         mask = cols < hidden
         grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)

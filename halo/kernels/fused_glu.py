@@ -23,6 +23,7 @@ _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
 _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
+_SOFTCAPPED_SILU = 3  # Inkling 2: tanh(gate/gc)*gc * sigmoid(gate) * tanh(up/uc)*uc in fp32
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
@@ -87,6 +88,13 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
+def softcapped_silu_mul_eager(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    """Inkling 2 and Inkling-2-Mini: sigmoid sees raw gate; softcaps bound linear gate and up in fp32."""
+    input_dtype = gate.dtype
+    g, u = gate.float(), up.float()
+    return (torch.tanh(g / gate_cap) * gate_cap * torch.sigmoid(g) * (torch.tanh(u / up_cap) * up_cap)).to(input_dtype)
+
+
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
     on the Gemma 4 and Qwen/GLM expert widths."""
@@ -134,22 +142,49 @@ def _glu_fwd_kernel(
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col0 = tl.program_id(1) * BLOCK_M
+    cols = col0 + tl.arange(0, BLOCK_M)
+    col_full = col0 + BLOCK_M <= width
     col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
-        elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
-            out = activated * up
-        else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+    inv_alpha = 1.0 / alpha if ACTIVATION == 3 else 1.0
+    inv_limit = 1.0 / limit if ACTIVATION == 3 else 1.0
+    if row0 + ROWS <= n_rows and col_full:
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            gate = tl.load(gate_ptr + row * stride_gate + cols).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols).to(tl.float32)
+            if ACTIVATION == 0:
+                out = gate * tl.sigmoid(gate) * up
+            elif ACTIVATION == 1:
+                activated, _ = _gelu_tanh_terms(gate)
+                out = activated * up
+            elif ACTIVATION == 3:
+                tg = tanh(gate * inv_alpha)
+                tu = tanh(up * inv_limit)
+                out = (tg * alpha) * tl.sigmoid(gate) * (tu * limit)
+            else:
+                activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+                out = activated * up_g
+            tl.store(out_ptr + row * width + cols, out)
+    else:
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            mask = col_mask & (row < n_rows)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+            if ACTIVATION == 0:
+                out = gate * tl.sigmoid(gate) * up
+            elif ACTIVATION == 1:
+                activated, _ = _gelu_tanh_terms(gate)
+                out = activated * up
+            elif ACTIVATION == 3:
+                tg = tanh(gate * inv_alpha)
+                tu = tanh(up * inv_limit)
+                out = (tg * alpha) * tl.sigmoid(gate) * (tu * limit)
+            else:
+                activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+                out = activated * up_g
+            tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -174,35 +209,86 @@ def _glu_bwd_kernel(
     ROWS: tl.constexpr,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col0 = tl.program_id(1) * BLOCK_M
+    cols = col0 + tl.arange(0, BLOCK_M)
+    col_full = col0 + BLOCK_M <= width
     col_mask = cols < width
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            sigmoid = tl.sigmoid(gate)
-            activated = gate * sigmoid
-            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-            dup = dout * activated
-        elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
-            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-            dgate = dout * up * activation_grad
-            dup = dout * activated
-        else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            dglu = s + gate_a * alpha * s * (1.0 - s)
-            # As in torch, the bound itself is inside the clamp's pass-through interval.
-            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-            dgate = dout * up_g * dglu * gate_in
-            dup = dout * activated * up_in
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+    inv_alpha = 1.0 / alpha if ACTIVATION == 3 else 1.0
+    inv_limit = 1.0 / limit if ACTIVATION == 3 else 1.0
+    if row0 + ROWS <= n_rows and col_full:
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            gate = tl.load(gate_ptr + row * stride_gate + cols).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols).to(tl.float32)
+            dout = tl.load(dout_ptr + row * width + cols).to(tl.float32)
+            if ACTIVATION == 0:
+                sigmoid = tl.sigmoid(gate)
+                activated = gate * sigmoid
+                dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+                dup = dout * activated
+            elif ACTIVATION == 1:
+                activated, tanh_inner = _gelu_tanh_terms(gate)
+                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+                activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+                dgate = dout * up * activation_grad
+                dup = dout * activated
+            elif ACTIVATION == 3:
+                tg = tanh(gate * inv_alpha)
+                tu = tanh(up * inv_limit)
+                uc_u = tu * limit
+                s = tl.sigmoid(gate)
+                activated = (tg * alpha) * s
+                dgate = dout * uc_u * ((1.0 - tg * tg) * s + activated * (1.0 - s))
+                dup = dout * activated * (1.0 - tu * tu)
+            else:
+                activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+                    gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+                )
+                dglu = s + gate_a * alpha * s * (1.0 - s)
+                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+                dgate = dout * up_g * dglu * gate_in
+                dup = dout * activated * up_in
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate)
+            tl.store(dup_ptr + row * stride_dup + cols, dup)
+    else:
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            mask = col_mask & (row < n_rows)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+            dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+            if ACTIVATION == 0:
+                sigmoid = tl.sigmoid(gate)
+                activated = gate * sigmoid
+                dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+                dup = dout * activated
+            elif ACTIVATION == 1:
+                activated, tanh_inner = _gelu_tanh_terms(gate)
+                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+                activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+                dgate = dout * up * activation_grad
+                dup = dout * activated
+            elif ACTIVATION == 3:
+                tg = tanh(gate * inv_alpha)
+                tu = tanh(up * inv_limit)
+                uc_u = tu * limit
+                s = tl.sigmoid(gate)
+                activated = (tg * alpha) * s
+                dgate = dout * uc_u * ((1.0 - tg * tg) * s + activated * (1.0 - s))
+                dup = dout * activated * (1.0 - tu * tu)
+            else:
+                activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+                    gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+                )
+                dglu = s + gate_a * alpha * s * (1.0 - s)
+                # As in torch, the bound itself is inside the clamp's pass-through interval.
+                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+                dgate = dout * up_g * dglu * gate_in
+                dup = dout * activated * up_in
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -331,8 +417,15 @@ class GluCombine:
     def gptoss(cls, alpha: float, limit: float) -> GluCombine:
         return cls(_CLAMPED_SILU, alpha=float(alpha), limit=float(limit), up_plus_one=True)
 
+    @classmethod
+    def softcapped_silu(cls, gate_cap: float, up_cap: float) -> GluCombine:
+        """Inkling 2's softcapped SwiGLU: ``tanh(g/gate_cap)*gate_cap * sigmoid(g) * tanh(u/up_cap)*up_cap``."""
+        return cls(_SOFTCAPPED_SILU, alpha=float(gate_cap), limit=float(up_cap))
+
     @property
     def name(self) -> str:
+        if self.activation == _SOFTCAPPED_SILU:
+            return "softcapped_silu"
         if self.activation != _CLAMPED_SILU:
             return "silu" if self.activation == _SILU else "gelu_tanh"
         if self.up_plus_one:
@@ -350,6 +443,8 @@ class GluCombine:
         return self._eager(*gate_up.chunk(2, dim=-1))
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if self.activation == _SOFTCAPPED_SILU:
+            return softcapped_silu_mul_eager(gate, up, self.alpha, self.limit)
         if self.activation == _SILU:
             return silu_mul_eager(gate, up)
         if self.activation == _GELU_TANH:

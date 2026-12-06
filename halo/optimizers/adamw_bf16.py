@@ -57,9 +57,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100/H200 (sm_90) and B200/B300 (sm_100/103), where the multi-tensor launch is measured. Elsewhere each launch steps
+# one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -256,7 +256,7 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+def _launch_tables(updates: Sequence[_FusedUpdate], *, pin_memory: bool = False) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
@@ -282,8 +282,16 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
                 )
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    if pin_memory:
+        # Allocate straight from PyTorch's CachingHostAllocator to avoid a pageable allocation + copy per launch.
+        n_u = len(updates)
+        index = torch.empty((_INDEX_ROWS, n_u), dtype=torch.int64, pin_memory=True)
+        index.numpy()[:] = rows
+        hparams = torch.empty((8, n_u), dtype=torch.float32, pin_memory=True)
+        hparams.numpy()[:] = list(zip(*(update.hparams for update in updates), strict=True))
+    else:
+        index = torch.tensor(rows, dtype=torch.int64)
+        hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
     return index, hparams, num_programs
 
 
@@ -332,11 +340,12 @@ def _tensors_per_launch(device: torch.device) -> int:
 
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    use_pinned = device.type == "cuda" and torch.cuda.is_available()
+    # A pageable copy would synchronize the stream at the step's head; direct pinned fill skips the intermediate copy.
+    index, hparams, num_programs = _launch_tables(updates, pin_memory=use_pinned)
+    index = index.to(device, non_blocking=True)
+    hparams = hparams.to(device, non_blocking=True)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
@@ -388,7 +397,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_90/100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,

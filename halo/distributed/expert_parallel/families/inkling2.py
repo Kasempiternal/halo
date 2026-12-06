@@ -9,6 +9,8 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.inkling2 import fused_sigmoid_biased_topk
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -31,10 +33,33 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """Latch the packed Triton ``softcapped_silu`` combine matching ``Inkling2SoftcappedSwiGLU(gate, up)``."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        gate_cap = getattr(getattr(experts.act_fn, "gate_softcap", None), "softcap", None)
+        up_cap = getattr(getattr(experts.act_fn, "up_softcap", None), "softcap", None)
+        if isinstance(gate_cap, (int, float)) and isinstance(up_cap, (int, float)) and gate_cap > 0 and up_cap > 0:
+            self._fused_glu_mul = GluCombine.softcapped_silu(float(gate_cap), float(up_cap))
+        else:
+            self._fused_glu_mul = experts.act_fn.forward
+
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-kernel register sigmoid + selection-only bias + top-k + unbiased renorm on CUDA (E <= 256)."""
+        if (
+            router_logits.is_cuda
+            and self.n_group == 1
+            and self.norm_topk_prob
+            and self._forced_topk_indices is None
+            and router_logits.shape[-1] <= 256
+            and self.top_k <= 16
+            and self._transient_balancing_bias(router_logits) is None
+        ):
+            target = self._native_balancing_target()
+            if target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal():
+                bias = getattr(*target) if target is not None else None
+                return fused_sigmoid_biased_topk(
+                    router_logits, bias, self.top_k, self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS
+                )
+        return super().route_tokens_to_experts(router_logits)
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):
