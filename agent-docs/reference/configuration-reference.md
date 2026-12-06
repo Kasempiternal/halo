@@ -180,9 +180,11 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GEMMA4_FUSED_LAYER` | `1` | `0` disables the fused Gemma 4 decoder layer residual + multi-norm boundary kernels. |
 | `HALO_GEMMA4_FUSED_ROUTER` | `1` | `0` disables the fused Gemma 4 fp32 softmax + top-K + renorm + scale Triton router kernel. |
 | `HALO_MASKED_SOFTCAP_CE` | `1` | `0` disables the compacted masked-token fused softcap cross-entropy kernel and uses Liger FLCE instead. |
+| `HALO_QUACK_GROUPED_MM` | `1` | `0` disables the Hopper SM90 CuTe DSL (quack-kernels) WGMMA+TMA grouped GEMM dispatcher and uses `F.grouped_mm` everywhere. |
 | `HALO_SYNC_FREE_FLCE_BWD` | `1` | `0` disables the sync-free Liger FLCE backward wrapper. |
 | `HALO_TRITON_GRAD_NORM` | `1` | `0` disables the persistent single-launch Triton multi-tensor squared L2 gradient norm kernel. |
 | `HALO_WIDE_FLASH_ATTN` | `1` | `0` disables the custom Hopper SM90a TMA Split-D (`D=512`) FlashAttention kernel on wide-head global layers. |
+| `HALO_WIDE_FLASH_MIN_SCORE_MB` | `512` | Minimum materialized global score-matrix footprint (MiB) above which wide-head (`D=512`) attention routes to `wide_flash_attention` instead of `_matmul_global_attention`. |
 | `HALO_WIDE_FLASH_MIN_SEQ` | `1024` | Minimum sequence length above which wide-head (`D=512`) global attention routes to `wide_flash_attention`. |
 | `HF_HOME` / `HF_DATASETS_CACHE` | `~/.cache/huggingface` / `$HF_HOME/datasets` | Hugging Face caches; point both at the scratch volume. `HF_HOME` also anchors the two JIT kernel caches below, and one elected reader per filesystem creates the datasets cache before the dataset load. |
 | `TRITON_CACHE_DIR` / `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` | `$HF_HOME/triton_cache` / `$HF_HOME/flash_attn_cute_dsl_cache` (the temp dir without `HF_HOME`, or with a warning where that location is not writable, such as a shared cache mounted read-only; unset, leaving the library's own default, when the temp dir is not writable either) | JIT kernel caches, set at script start unless exported with a value, so a `--rm` container does not recompile every kernel on each launch. FLA's autotune picks live in the Triton cache, and different picks round differently ([Docker](../infrastructure/docker.md#baked-in-environment-variables)). |

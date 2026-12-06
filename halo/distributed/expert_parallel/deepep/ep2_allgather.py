@@ -132,13 +132,22 @@ def _unpack_ep2_routing_kernel(
 
 
 def pack_ep2_dispatch(
-    x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, n_max: int
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    n_max: int,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack ``(x, topk_idx, topk_weights)`` into a single ``[n_max, H + 4*topk]`` bf16 send buffer."""
+    """Pack ``(x, topk_idx, topk_weights)`` into ``out`` (or a fresh ``[n_max, H + 4*topk]`` bf16 buffer)."""
     n_local, hidden = x.shape
     topk = topk_idx.shape[1]
     packed_cols = hidden + 4 * topk
-    send_pack = torch.empty((n_max, packed_cols), device=x.device, dtype=x.dtype)
+    send_pack = (
+        out
+        if out is not None
+        else torch.empty((n_max, packed_cols), device=x.device, dtype=x.dtype)
+    )
     if x.is_cuda and x.dtype == torch.bfloat16 and (topk & (topk - 1)) == 0:
         x_c = x if x.stride(-1) == 1 else x.contiguous()
         idx_c = topk_idx if topk_idx.is_contiguous() else topk_idx.contiguous()
@@ -674,7 +683,7 @@ class SymmP2PAsyncDispatch:
     arena: _SymmP2PArena
     slot: int
     n_local: int
-    my_send_pack: torch.Tensor
+    recv_pack: torch.Tensor
     handle: EP2AllGatherHandle
     idx_dtype: torch.dtype
     expert_start: int
@@ -687,14 +696,12 @@ class SymmP2PAsyncDispatch:
         cap = self.arena.capacity
         n = self.n_local
         pb = self.arena.pack_bufs[self.slot]
-        recv_pack = torch.empty((2 * n, self.arena.packed_cols), device=self.arena.device, dtype=torch.bfloat16)
-        r = self.arena.rank
         p = self.arena.peer
-        recv_pack[r * n : (r + 1) * n].copy_(self.my_send_pack)
-        recv_pack[p * n : (p + 1) * n].copy_(pb[p * cap : p * cap + n])
-        recv_x = recv_pack[:, : self.arena.hidden]
+        # Local rank half was packed directly into recv_pack[rank*n:(rank+1)*n]; copy only peer half.
+        self.recv_pack[p * n : (p + 1) * n].copy_(pb[p * cap : p * cap + n])
+        recv_x = self.recv_pack[:, : self.arena.hidden]
         local_idx, recv_w = unpack_ep2_routing(
-            recv_pack,
+            self.recv_pack,
             self.arena.hidden,
             self.arena.topk,
             self.expert_start,
@@ -831,7 +838,10 @@ class EP2SymmP2PBackend(DeepEPBackend):
         slot = arena.next_pack_slot()
         cap = arena.capacity
         my_off = arena.rank * cap
-        send_pack = pack_ep2_dispatch(x, topk_idx, topk_weights, n_local)
+        r = arena.rank
+        recv_pack = torch.empty((2 * n_local, arena.packed_cols), device=device, dtype=torch.bfloat16)
+        my_half = recv_pack[r * n_local : (r + 1) * n_local]
+        pack_ep2_dispatch(x, topk_idx, topk_weights, n_local, out=my_half)
         cur = torch.cuda.current_stream(device)
         ready_ev = torch.cuda.Event()
         ready_ev.record(cur)
@@ -842,10 +852,10 @@ class EP2SymmP2PBackend(DeepEPBackend):
             hdl = arena.pack_hdls[slot]
             # Wait for peer to finish consuming this ping-pong slot, push only to peer over NVLink DMA, then signal.
             hdl.barrier(channel=slot)
-            arena.pack_peers[slot][my_off : my_off + n_local].copy_(send_pack)
+            arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
-        send_pack.record_stream(arena.p2p_stream)
+        recv_pack.record_stream(arena.p2p_stream)
 
         handle = EP2AllGatherHandle(
             n_local=n_local, n0=n0, n1=n1, n_max=n_max, equal_lens=True, topk=topk, packed=True
@@ -854,7 +864,7 @@ class EP2SymmP2PBackend(DeepEPBackend):
             arena=arena,
             slot=slot,
             n_local=n_local,
-            my_send_pack=send_pack,
+            recv_pack=recv_pack,
             handle=handle,
             idx_dtype=topk_idx.dtype,
             expert_start=self._expert_start,

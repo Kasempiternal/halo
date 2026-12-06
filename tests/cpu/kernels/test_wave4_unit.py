@@ -25,6 +25,7 @@ from halo.kernels.gemma4_fusions import (
 )
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce, fused_rmsnorm_masked_softcap_ce
+from halo.kernels.moe_quack_grouped import _shape_wins_on_quack, can_use_quack_grouped_mm
 from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap
 from halo.models.attention import sdpa_flex_sliding as flex_mod
 from halo.models.families import gemma4 as gemma4_family
@@ -264,6 +265,11 @@ def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch)
     monkeypatch.setenv("HALO_EP2_SYMM_P2P", "0")
     d_zs = disp_mod.DeepEPDispatcher(ep_cfg, 8, 16)
     assert isinstance(d_zs.backend, ep2_mod.EP2ZeroSyncBackend)
+
+    assert not can_use_quack_grouped_mm(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((4, 704, 2816), dtype=torch.bfloat16))
+    assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((4, 704, 2816), dtype=torch.bfloat16), transpose_a=False)
+    assert not _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 1408), dtype=torch.bfloat16), transpose_a=False)
+    assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((16, 2816), dtype=torch.bfloat16), transpose_a=True)
 
     orig_attn = modeling_gemma4.Gemma4TextAttention.forward
     orig_layer = modeling_gemma4.Gemma4TextDecoderLayer.forward

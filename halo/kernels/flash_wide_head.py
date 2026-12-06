@@ -306,28 +306,32 @@ def _d512_bwd_dq_tma_kernel(
     dtype_q = q_ptr.dtype.element_ty
 
     for kv_start in tl.range(0, full_end, BLOCK_N, num_stages=NUM_STAGES):
-        qk = tl.dot(q_desc.load([q_start, 0]), tl.trans(k_desc.load([kv_start, 0])))
-        qk += tl.dot(q_desc.load([q_start, D_CHUNK]), tl.trans(k_desc.load([kv_start, D_CHUNK])))
+        k0 = k_desc.load([kv_start, 0])
+        k1 = k_desc.load([kv_start, D_CHUNK])
+        qk = tl.dot(q_desc.load([q_start, 0]), tl.trans(k0))
+        qk += tl.dot(q_desc.load([q_start, D_CHUNK]), tl.trans(k1))
         p = tl.math.exp2(qk * qk_scale - lse_m[:, None])
 
         dp = tl.dot(do_desc.load([q_start, 0]), tl.trans(v_desc.load([kv_start, 0])))
         dp += tl.dot(do_desc.load([q_start, D_CHUNK]), tl.trans(v_desc.load([kv_start, D_CHUNK])))
         ds = (p * (dp - delta_m[:, None])).to(dtype_q)
-        dq0 += tl.dot(ds, k_desc.load([kv_start, 0]))
-        dq1 += tl.dot(ds, k_desc.load([kv_start, D_CHUNK]))
+        dq0 += tl.dot(ds, k0)
+        dq1 += tl.dot(ds, k1)
 
     for kv_start in tl.range(full_end, q_end, BLOCK_N, num_stages=1):
         offs_n = kv_start + offs_n_base
-        qk = tl.dot(q_desc.load([q_start, 0]), tl.trans(k_desc.load([kv_start, 0])))
-        qk += tl.dot(q_desc.load([q_start, D_CHUNK]), tl.trans(k_desc.load([kv_start, D_CHUNK])))
+        k0 = k_desc.load([kv_start, 0])
+        k1 = k_desc.load([kv_start, D_CHUNK])
+        qk = tl.dot(q_desc.load([q_start, 0]), tl.trans(k0))
+        qk += tl.dot(q_desc.load([q_start, D_CHUNK]), tl.trans(k1))
         causal_mask = (q_mask[:, None] & (offs_n[None, :] < doc_len)) & (offs_m[:, None] >= offs_n[None, :])
         p = tl.where(causal_mask, tl.math.exp2(qk * qk_scale - lse_m[:, None]), 0.0)
 
         dp = tl.dot(do_desc.load([q_start, 0]), tl.trans(v_desc.load([kv_start, 0])))
         dp += tl.dot(do_desc.load([q_start, D_CHUNK]), tl.trans(v_desc.load([kv_start, D_CHUNK])))
         ds = tl.where(causal_mask, p * (dp - delta_m[:, None]), 0.0).to(dtype_q)
-        dq0 += tl.dot(ds, k_desc.load([kv_start, 0]))
-        dq1 += tl.dot(ds, k_desc.load([kv_start, D_CHUNK]))
+        dq0 += tl.dot(ds, k0)
+        dq1 += tl.dot(ds, k1)
 
     out_dtype = dq_ptr.dtype.element_ty
     dq_desc.store([q_start, 0], (dq0 * sm_scale).to(out_dtype))
@@ -533,6 +537,12 @@ def _d512_bwd_dk_tma_kernel(
         strides=[stride_k_t, 1],
         block_shape=[BLOCK_N, D_CHUNK],
     )
+    v_desc = tl.make_tensor_descriptor(
+        v_ptr + doc_start * stride_v_t + kv_head * stride_v_h,
+        shape=[doc_len, 512],
+        strides=[stride_v_t, 1],
+        block_shape=[BLOCK_N, D_CHUNK],
+    )
     out_slot = kv_head * N_GROUPS + grp_idx
     dk_desc = tl.make_tensor_descriptor(
         dk_out_ptr + doc_start * stride_dk_t + out_slot * stride_dk_g,
@@ -548,8 +558,6 @@ def _d512_bwd_dk_tma_kernel(
 
     offs_n = kv_start + tl.arange(0, BLOCK_N)
     kv_mask = offs_n < doc_len
-    offs_d = tl.arange(0, D_CHUNK)
-    v_ptrs = v_ptr + (doc_start + offs_n[:, None].to(tl.int64)) * stride_v_t + kv_head * stride_v_h + offs_d[None, :]
 
     q_diag_start = (kv_start // BLOCK_M) * BLOCK_M
     kv_end = tl.minimum(kv_start + BLOCK_N, doc_len)
@@ -583,10 +591,8 @@ def _d512_bwd_dk_tma_kernel(
             delta_m = tl.load(delta_ptr + q_head * stride_delta_h + tok_q, mask=q_mask, other=0.0)
             causal_mask = (q_mask[:, None] & kv_mask[None, :]) & (offs_m[:, None] >= offs_n[None, :])
             p = tl.where(causal_mask, tl.math.exp2(qk * qk_scale - lse_m[:, None]), 0.0)
-            vT0 = tl.trans(tl.load(v_ptrs, mask=kv_mask[:, None], other=0.0))
-            dp = tl.dot(do_desc.load([q_start, 0]), vT0)
-            vT1 = tl.trans(tl.load(v_ptrs + D_CHUNK, mask=kv_mask[:, None], other=0.0))
-            dp += tl.dot(do_desc.load([q_start, D_CHUNK]), vT1)
+            dp = tl.dot(do_desc.load([q_start, 0]), tl.trans(v_desc.load([kv_start, 0])))
+            dp += tl.dot(do_desc.load([q_start, D_CHUNK]), tl.trans(v_desc.load([kv_start, D_CHUNK])))
             dsT = tl.trans(tl.where(causal_mask, p * (dp - delta_m[:, None]), 0.0).to(dtype_q))
             dk0 += tl.dot(dsT, q0)
             dk1 += tl.dot(dsT, q1)
@@ -601,10 +607,8 @@ def _d512_bwd_dk_tma_kernel(
             lse_m = tl.load(lse_ptr + q_head * stride_lse_h + tok_q, mask=q_mask, other=float("inf"))
             delta_m = tl.load(delta_ptr + q_head * stride_delta_h + tok_q, mask=q_mask, other=0.0)
             p = tl.math.exp2(qk * qk_scale - lse_m[:, None])
-            vT0 = tl.trans(tl.load(v_ptrs, mask=kv_mask[:, None], other=0.0))
-            dp = tl.dot(do_desc.load([q_start, 0]), vT0)
-            vT1 = tl.trans(tl.load(v_ptrs + D_CHUNK, mask=kv_mask[:, None], other=0.0))
-            dp += tl.dot(do_desc.load([q_start, D_CHUNK]), vT1)
+            dp = tl.dot(do_desc.load([q_start, 0]), tl.trans(v_desc.load([kv_start, 0])))
+            dp += tl.dot(do_desc.load([q_start, D_CHUNK]), tl.trans(v_desc.load([kv_start, D_CHUNK])))
             dsT = tl.trans((p * (dp - delta_m[:, None])).to(dtype_q))
             dk0 += tl.dot(dsT, q0)
             dk1 += tl.dot(dsT, q1)
@@ -817,7 +821,7 @@ class WideFlashAttentionFunction(torch.autograd.Function):
                 BLOCK_N=dq_bn,
                 D_CHUNK=_D_HALF,
                 NUM_STAGES=1,
-                num_warps=8,
+                num_warps=4,
                 num_stages=1,
             )
         else:

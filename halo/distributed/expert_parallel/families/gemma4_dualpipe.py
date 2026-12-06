@@ -25,6 +25,7 @@ from halo.kernels.moe_fused_grouped import (
     gather_rows_bounded,
 )
 from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.moe_quack_grouped import quack_grouped_mm
 from halo.kernels.moe_route_sort import sort_routing_static_cap_raw
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 
@@ -115,11 +116,16 @@ def _gelu_tanh_mul_bwd_recompute(
 
 
 def _grouped_mm_cpu_or_cuda(
-    a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, *, transpose_a: bool = False
+    a: torch.Tensor,
+    b: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    transpose_a: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``F.grouped_mm`` on CUDA; exact per-group matmul reference on CPU for unit testing."""
+    """Hopper SM90 CuTe DSL / ``F.grouped_mm`` on CUDA; exact per-group matmul reference on CPU for unit testing."""
     if a.is_cuda:
-        return F.grouped_mm(a.transpose(-2, -1) if transpose_a else a, b, offs=offs)
+        return quack_grouped_mm(a, b, offs, transpose_a=transpose_a, cu_seqlens=cu_seqlens)
     n_groups = offs.shape[0]
     offs_list = [0, *offs.tolist()]
     if transpose_a:
@@ -170,6 +176,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             local_idx, recv_w, experts_per_rank
         )
         offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
+        cu_seqlens = F.pad(offs_i32, (1, 0)) if offs_i32.is_cuda else offs_i32
         n_valid_ptr = offs_i32[-1:]
         n_cap = sorted_token_idx.shape[0]
         width = exp_down_w.shape[1]
@@ -180,7 +187,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             moe_local_out = torch.zeros((recv_x.shape[0], recv_x.shape[1]), device=recv_x.device, dtype=out_dtype)
         else:
             sorted_tokens = gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
-            gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens, exp_gate_up_w, offs_i32)
+            gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens, exp_gate_up_w, offs_i32, cu_seqlens=cu_seqlens)
             del sorted_tokens
             act_out = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
             if gate_up.is_cuda:
@@ -201,7 +208,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 n_v = int(n_valid_ptr.item())
                 if n_v > 0:
                     act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
-            expert_out = _grouped_mm_cpu_or_cuda(act_out, exp_down_w, offs_i32)
+            expert_out = _grouped_mm_cpu_or_cuda(act_out, exp_down_w, offs_i32, cu_seqlens=cu_seqlens)
             del act_out
             moe_local_out = gather_reduce_rows(expert_out, inv_map, sorted_weights_dtype)
             del expert_out
@@ -226,6 +233,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             sorted_token_idx,
             inv_map,
             offs_i32,
+            cu_seqlens,
             dest,
         )
         ctx.backend = backend
@@ -254,6 +262,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             sorted_token_idx,
             inv_map,
             offs,
+            cu_seqlens,
             dest,
         ) = ctx.saved_tensors
         need_dense_in, need_moe_in, need_w, need_mg, need_mu, need_md, need_egu, need_edn = ctx.needs_input_grad[:8]
@@ -311,7 +320,9 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             )
 
         grad_out_sorted = gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
-        d_act_raw = _grouped_mm_cpu_or_cuda(grad_out_sorted, exp_down_w.transpose(-2, -1), offs)
+        d_act_raw = _grouped_mm_cpu_or_cuda(
+            grad_out_sorted, exp_down_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
+        )
 
         d_gate_up = torch.empty_like(gate_up)
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
@@ -361,7 +372,9 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         del d_act_raw
 
         if need_moe_in:
-            grad_sorted_tokens = _grouped_mm_cpu_or_cuda(d_gate_up, exp_gate_up_w.transpose(-2, -1), offs)
+            grad_sorted_tokens = _grouped_mm_cpu_or_cuda(
+                d_gate_up, exp_gate_up_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
+            )
             grad_recv_x = gather_reduce_rows(grad_sorted_tokens, inv_map)
             del grad_sorted_tokens
         else:
@@ -376,7 +389,9 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         dbwd = backend.dispatch_backward_async(grad_recv_x, grad_recv_w, ep_handle) if (need_moe_in or need_w) else None
 
         d_exp_down_w = (
-            _grouped_mm_cpu_or_cuda(act_weighted, grad_out_sorted, offs, transpose_a=True) if need_edn else None
+            _grouped_mm_cpu_or_cuda(act_weighted, grad_out_sorted, offs, transpose_a=True, cu_seqlens=cu_seqlens)
+            if need_edn
+            else None
         )
         del act_weighted, grad_out_sorted
 
@@ -384,7 +399,9 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             if ctx.inv_grad_divisor != 1.0:
                 d_gate_up.mul_(ctx.inv_grad_divisor)
             sorted_tokens = gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
-            d_exp_gu_w = _grouped_mm_cpu_or_cuda(sorted_tokens, d_gate_up, offs, transpose_a=True)
+            d_exp_gu_w = _grouped_mm_cpu_or_cuda(
+                sorted_tokens, d_gate_up, offs, transpose_a=True, cu_seqlens=cu_seqlens
+            )
             del sorted_tokens
         else:
             d_exp_gu_w = None

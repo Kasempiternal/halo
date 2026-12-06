@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.families.gemma4_dualpipe import (
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.env import env_flag
 from halo.kernels.moe_permute import atomic_free_index_1d
+from halo.kernels.moe_quack_grouped import warm_quack_grouped_mm_kernels
 from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import text_config
@@ -64,9 +65,7 @@ def patch_gemma4_router_scale_gather() -> bool:
 
 
 def warm_gemma4_ep_kernels(model: nn.Module) -> None:
-    """Rank-local load-time warmup for Gemma 4 DualPipe MLP backward kernel."""
-    if not env_flag("HALO_GEMMA4_DUALPIPE", True):
-        return
+    """Rank-local load-time warmup for Gemma 4 DualPipe MLP backward and SM90 CuTe DSL grouped GEMMs."""
     layer_cls = getattr(modeling_gemma4, "Gemma4TextDecoderLayer", None)
     if layer_cls is None:
         return
@@ -78,8 +77,14 @@ def warm_gemma4_ep_kernels(model: nn.Module) -> None:
         return
     dtype = param.dtype if param.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     cfg = text_config(getattr(model, "config", sample_layer.config))
-    intermediate_size = getattr(cfg, "intermediate_size", sample_layer.mlp.intermediate_size)
-    warm_gemma4_dualpipe_kernels(intermediate_size, param.device, dtype)
+    if env_flag("HALO_GEMMA4_DUALPIPE", True):
+        intermediate_size = getattr(cfg, "intermediate_size", sample_layer.mlp.intermediate_size)
+        warm_gemma4_dualpipe_kernels(intermediate_size, param.device, dtype)
+    experts = getattr(sample_layer, "experts", None)
+    down_proj = getattr(experts, "down_proj", None)
+    if isinstance(down_proj, torch.Tensor) and down_proj.ndim == 3:
+        num_experts, width, hidden = down_proj.shape
+        warm_quack_grouped_mm_kernels(num_experts, hidden, width, param.device, dtype)
 
 
 class EPGemma4MoELayer(EPMoELayerBase):

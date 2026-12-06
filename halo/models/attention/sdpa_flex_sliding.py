@@ -546,6 +546,12 @@ def _wide_flash_min_seq() -> int:
     return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 1024)
 
 
+def _wide_flash_min_score_bytes() -> int:
+    if env_str("HALO_WIDE_FLASH_MIN_SCORE_MB") is None and env_str("HALO_WIDE_FLASH_MIN_SEQ") is not None:
+        return 0
+    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SCORE_MB", 512) * 1024 * 1024
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -584,6 +590,7 @@ def flex_sliding_attention(
         and query.shape[-1] == WIDE_FLASH_HEAD_DIM
         and query.shape[-2] == key.shape[-2]
         and query.shape[-2] >= _wide_flash_min_seq()
+        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE >= _wide_flash_min_score_bytes()
         and query.dtype in (torch.bfloat16, torch.float16)
         and (is_causal is None or is_causal)
     ):
@@ -607,6 +614,7 @@ def flex_sliding_attention(
         and (is_causal is None or is_causal)
         and sliding_window is not None
         and sliding_window > 0
+        and query.shape[-2] > sliding_window
         and query.shape[-1] == value.shape[-1]
         and query.shape[-1] <= FLASH_MAX_HEAD_DIM
         and query.dtype in (torch.bfloat16, torch.float16)

@@ -57,10 +57,10 @@ def _multi_tensor_l2_sq_kernel(
         # 64-bit block base pointer supports >8 GiB arena spans while 32-bit lane offsets keep 128-bit vector loads.
         blk_ptr = base_ptr + (t_off + blk_off)
         if blk_off + BLOCK_SIZE <= n_elem:
-            x = tl.load(blk_ptr + lane_offs).to(tl.float32)
+            x = tl.load(blk_ptr + lane_offs, eviction_policy="evict_first").to(tl.float32)
         else:
             rem = (n_elem - blk_off).to(tl.int32)
-            x = tl.load(blk_ptr + lane_offs, mask=lane_offs < rem, other=0.0).to(tl.float32)
+            x = tl.load(blk_ptr + lane_offs, mask=lane_offs < rem, other=0.0, eviction_policy="evict_first").to(tl.float32)
         acc = tl.fma(x, x, acc)
         blk += step
 

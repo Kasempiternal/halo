@@ -53,27 +53,15 @@ def _rmsnorm_rope_bshd_fwd_kernel(
     eps,
     HALF_D: tl.constexpr,
 ):
-    """Reads ``[B, S, H, D]`` and writes ``[B, H, S, D]`` (or BSHD view) with exact bf16 intermediate rounding."""
+    """Reads ``[B, S, H, D]`` looping heads per token to load ``w/cos/sin`` once; exact bf16 intermediate rounding."""
     tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
     b = tok // seq_len
     s = tok % seq_len
     if b >= batch_size:
         return
     j = tl.arange(0, HALF_D)
-    x_base = x_ptr + b * stride_xb + s * stride_xs + head * stride_xh
-    x0 = tl.load(x_base + j).to(tl.float32)
-    x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
     w0 = tl.load(w_ptr + j).to(tl.float32)
     w1 = tl.load(w_ptr + HALF_D + j).to(tl.float32)
-
-    rstd = tl.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / (2.0 * HALF_D) + eps)
-    tl.store(rstd_ptr + tok * n_heads + head, rstd)
-
-    out_dtype = y_ptr.dtype.element_ty
-    u0 = ((x0 * rstd) * w0).to(out_dtype).to(tl.float32)
-    u1 = ((x1 * rstd) * w1).to(out_dtype).to(tl.float32)
-
     c_base = cos_ptr + b * stride_cb + s * stride_cs
     s_base = sin_ptr + b * stride_cb + s * stride_cs
     c0 = tl.load(c_base + j).to(tl.float32)
@@ -81,15 +69,29 @@ def _rmsnorm_rope_bshd_fwd_kernel(
     s0 = tl.load(s_base + j).to(tl.float32)
     s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
 
-    y0 = (u0 * c0).to(out_dtype).to(tl.float32) + (-u1 * s0).to(out_dtype).to(tl.float32)
-    y1 = (u1 * c1).to(out_dtype).to(tl.float32) + (u0 * s1).to(out_dtype).to(tl.float32)
+    out_dtype = y_ptr.dtype.element_ty
+    x_tok = x_ptr + b * stride_xb + s * stride_xs
+    y_tok = y_ptr + b * stride_yb + s * stride_ys
+    rstd_tok = rstd_ptr + tok * n_heads
 
-    y_base = y_ptr + b * stride_yb + head * stride_yh + s * stride_ys
-    tl.store(y_base + j, y0)
-    tl.store(y_base + HALF_D + j, y1)
+    for head in range(n_heads):
+        x_base = x_tok + head * stride_xh
+        x0 = tl.load(x_base + j).to(tl.float32)
+        x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
+        rstd = tl.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / (2.0 * HALF_D) + eps)
+        tl.store(rstd_tok + head, rstd)
+
+        u0 = ((x0 * rstd) * w0).to(out_dtype).to(tl.float32)
+        u1 = ((x1 * rstd) * w1).to(out_dtype).to(tl.float32)
+        y0 = (u0 * c0).to(out_dtype).to(tl.float32) + (-u1 * s0).to(out_dtype).to(tl.float32)
+        y1 = (u1 * c1).to(out_dtype).to(tl.float32) + (u0 * s1).to(out_dtype).to(tl.float32)
+
+        y_base = y_tok + head * stride_yh
+        tl.store(y_base + j, y0)
+        tl.store(y_base + HALF_D + j, y1)
 
 
-@triton.jit(do_not_specialize=["seq_len", "n_heads", "total_rows"])
+@triton.jit(do_not_specialize=["seq_len", "n_heads", "total_toks", "grid_size"])
 def _rmsnorm_rope_bshd_bwd_kernel(
     x_ptr,
     w_ptr,
@@ -101,7 +103,8 @@ def _rmsnorm_rope_bshd_bwd_kernel(
     dw_partial_ptr,
     seq_len,
     n_heads,
-    total_rows,
+    total_toks,
+    grid_size,
     stride_xb,
     stride_xs,
     stride_xh,
@@ -116,11 +119,10 @@ def _rmsnorm_rope_bshd_bwd_kernel(
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
     HALF_D: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
 ):
-    """Fused strided ``dy`` backward computing ``dx [B, S, H, D]`` and deterministic ``dw_partial``."""
-    block_id = tl.program_id(0).to(tl.int64)
-    row0 = block_id * BLOCK_ROWS
+    """Persistent token-strided backward looping heads to load ``w/cos/sin`` once and minimize ``dw_partial`` rows."""
+    pid = tl.program_id(0).to(tl.int64)
+    step = grid_size.to(tl.int64)
     j = tl.arange(0, HALF_D)
     w0 = tl.load(w_ptr + j).to(tl.float32)
     w1 = tl.load(w_ptr + HALF_D + j).to(tl.float32)
@@ -128,33 +130,33 @@ def _rmsnorm_rope_bshd_bwd_kernel(
     acc_w0 = tl.zeros((HALF_D,), dtype=tl.float32)
     acc_w1 = tl.zeros((HALF_D,), dtype=tl.float32)
 
-    for r in range(BLOCK_ROWS):
-        row = row0 + r
-        if row < total_rows:
-            tok = row // n_heads
-            head = row % n_heads
-            b = tok // seq_len
-            s = tok % seq_len
+    tok = pid
+    while tok < total_toks:
+        b = tok // seq_len
+        s = tok % seq_len
+        c_base = cos_ptr + b * stride_cb + s * stride_cs
+        s_base = sin_ptr + b * stride_cb + s * stride_cs
+        c0 = tl.load(c_base + j).to(tl.float32)
+        c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
+        s0 = tl.load(s_base + j).to(tl.float32)
+        s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
 
-            dy_base = dy_ptr + b * stride_dyb + head * stride_dyh + s * stride_dys
+        x_tok = x_ptr + b * stride_xb + s * stride_xs
+        dy_tok = dy_ptr + b * stride_dyb + s * stride_dys
+        dx_tok = dx_ptr + b * stride_dxb + s * stride_dxs
+        rstd_tok = rstd_ptr + tok * n_heads
+
+        for head in range(n_heads):
+            dy_base = dy_tok + head * stride_dyh
             dy0 = tl.load(dy_base + j).to(tl.float32)
             dy1 = tl.load(dy_base + HALF_D + j).to(tl.float32)
-
-            c_base = cos_ptr + b * stride_cb + s * stride_cs
-            s_base = sin_ptr + b * stride_cb + s * stride_cs
-            c0 = tl.load(c_base + j).to(tl.float32)
-            c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
-            s0 = tl.load(s_base + j).to(tl.float32)
-            s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
-
             g0 = dy0 * c0 + dy1 * s1
             g1 = dy1 * c1 - dy0 * s0
 
-            x_base = x_ptr + b * stride_xb + s * stride_xs + head * stride_xh
+            x_base = x_tok + head * stride_xh
             x0 = tl.load(x_base + j).to(tl.float32)
             x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
-            rstd = tl.load(rstd_ptr + row)
-
+            rstd = tl.load(rstd_tok + head)
             u0 = x0 * rstd
             u1 = x1 * rstd
 
@@ -166,14 +168,13 @@ def _rmsnorm_rope_bshd_bwd_kernel(
                 gw0 = g0 * w0
                 gw1 = g1 * w1
                 dot = (tl.sum(gw0 * u0, axis=0) + tl.sum(gw1 * u1, axis=0)) / (2.0 * HALF_D)
-                dx0 = (gw0 - u0 * dot) * rstd
-                dx1 = (gw1 - u1 * dot) * rstd
-                dx_base = dx_ptr + b * stride_dxb + s * stride_dxs + head * stride_dxh
-                tl.store(dx_base + j, dx0)
-                tl.store(dx_base + HALF_D + j, dx1)
+                dx_base = dx_tok + head * stride_dxh
+                tl.store(dx_base + j, (gw0 - u0 * dot) * rstd)
+                tl.store(dx_base + HALF_D + j, (gw1 - u1 * dot) * rstd)
+        tok += step
 
     if COMPUTE_DW:
-        dw_base = dw_partial_ptr + block_id * (2 * HALF_D)
+        dw_base = dw_partial_ptr + pid * (2 * HALF_D)
         tl.store(dw_base + j, acc_w0)
         tl.store(dw_base + HALF_D + j, acc_w1)
 
@@ -204,34 +205,15 @@ def _keqv_norm_rope_bshd_fwd_kernel(
     eps,
     HALF_D: tl.constexpr,
 ):
-    """Reads ``k_raw`` once, computes ``rstd`` once, writes both ``k_out`` (norm+RoPE) and ``v_out`` (weightless norm)."""
+    """Loops heads per token to load ``w/cos/sin`` once, computing both ``k_out`` (norm+RoPE) and ``v_out``."""
     tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
     b = tok // seq_len
     s = tok % seq_len
     if b >= batch_size:
         return
     j = tl.arange(0, HALF_D)
-    x_base = k_raw_ptr + b * stride_xb + s * stride_xs + head * stride_xh
-    x0 = tl.load(x_base + j).to(tl.float32)
-    x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
     w0 = tl.load(w_k_ptr + j).to(tl.float32)
     w1 = tl.load(w_k_ptr + HALF_D + j).to(tl.float32)
-
-    rstd = tl.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / (2.0 * HALF_D) + eps)
-    tl.store(rstd_ptr + tok * n_heads + head, rstd)
-
-    xn0 = x0 * rstd
-    xn1 = x1 * rstd
-
-    v_base = v_out_ptr + b * stride_vb + head * stride_vh + s * stride_vs
-    tl.store(v_base + j, xn0)
-    tl.store(v_base + HALF_D + j, xn1)
-
-    out_dtype = k_out_ptr.dtype.element_ty
-    u0 = (xn0 * w0).to(out_dtype).to(tl.float32)
-    u1 = (xn1 * w1).to(out_dtype).to(tl.float32)
-
     c_base = cos_ptr + b * stride_cb + s * stride_cs
     s_base = sin_ptr + b * stride_cb + s * stride_cs
     c0 = tl.load(c_base + j).to(tl.float32)
@@ -239,15 +221,35 @@ def _keqv_norm_rope_bshd_fwd_kernel(
     s0 = tl.load(s_base + j).to(tl.float32)
     s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
 
-    k0 = (u0 * c0).to(out_dtype).to(tl.float32) + (-u1 * s0).to(out_dtype).to(tl.float32)
-    k1 = (u1 * c1).to(out_dtype).to(tl.float32) + (u0 * s1).to(out_dtype).to(tl.float32)
+    out_dtype = k_out_ptr.dtype.element_ty
+    x_tok = k_raw_ptr + b * stride_xb + s * stride_xs
+    k_tok = k_out_ptr + b * stride_kb + s * stride_ks
+    v_tok = v_out_ptr + b * stride_vb + s * stride_vs
+    rstd_tok = rstd_ptr + tok * n_heads
 
-    k_base = k_out_ptr + b * stride_kb + head * stride_kh + s * stride_ks
-    tl.store(k_base + j, k0)
-    tl.store(k_base + HALF_D + j, k1)
+    for head in range(n_heads):
+        x_base = x_tok + head * stride_xh
+        x0 = tl.load(x_base + j).to(tl.float32)
+        x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
+        rstd = tl.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / (2.0 * HALF_D) + eps)
+        tl.store(rstd_tok + head, rstd)
+
+        xn0 = x0 * rstd
+        xn1 = x1 * rstd
+        v_base = v_tok + head * stride_vh
+        tl.store(v_base + j, xn0)
+        tl.store(v_base + HALF_D + j, xn1)
+
+        u0 = (xn0 * w0).to(out_dtype).to(tl.float32)
+        u1 = (xn1 * w1).to(out_dtype).to(tl.float32)
+        k0 = (u0 * c0).to(out_dtype).to(tl.float32) + (-u1 * s0).to(out_dtype).to(tl.float32)
+        k1 = (u1 * c1).to(out_dtype).to(tl.float32) + (u0 * s1).to(out_dtype).to(tl.float32)
+        k_base = k_tok + head * stride_kh
+        tl.store(k_base + j, k0)
+        tl.store(k_base + HALF_D + j, k1)
 
 
-@triton.jit(do_not_specialize=["seq_len", "n_heads", "total_rows"])
+@triton.jit(do_not_specialize=["seq_len", "n_heads", "total_toks", "grid_size"])
 def _keqv_norm_rope_bshd_bwd_kernel(
     k_raw_ptr,
     w_k_ptr,
@@ -260,7 +262,8 @@ def _keqv_norm_rope_bshd_bwd_kernel(
     dw_k_partial_ptr,
     seq_len,
     n_heads,
-    total_rows,
+    total_toks,
+    grid_size,
     stride_xb,
     stride_xs,
     stride_xh,
@@ -280,11 +283,10 @@ def _keqv_norm_rope_bshd_bwd_kernel(
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
     HALF_D: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
 ):
-    """Combines ``dk`` and ``dv`` in one pass to produce ``dk_raw`` and ``dw_k_partial``."""
-    block_id = tl.program_id(0).to(tl.int64)
-    row0 = block_id * BLOCK_ROWS
+    """Persistent token-strided backward combining ``dk`` and ``dv`` across heads in one pass."""
+    pid = tl.program_id(0).to(tl.int64)
+    step = grid_size.to(tl.int64)
     j = tl.arange(0, HALF_D)
     w0 = tl.load(w_k_ptr + j).to(tl.float32)
     w1 = tl.load(w_k_ptr + HALF_D + j).to(tl.float32)
@@ -292,18 +294,29 @@ def _keqv_norm_rope_bshd_bwd_kernel(
     acc_w0 = tl.zeros((HALF_D,), dtype=tl.float32)
     acc_w1 = tl.zeros((HALF_D,), dtype=tl.float32)
 
-    for r in range(BLOCK_ROWS):
-        row = row0 + r
-        if row < total_rows:
-            tok = row // n_heads
-            head = row % n_heads
-            b = tok // seq_len
-            s = tok % seq_len
+    tok = pid
+    while tok < total_toks:
+        b = tok // seq_len
+        s = tok % seq_len
+        if HAS_DK:
+            c_base = cos_ptr + b * stride_cb + s * stride_cs
+            s_base = sin_ptr + b * stride_cb + s * stride_cs
+            c0 = tl.load(c_base + j).to(tl.float32)
+            c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
+            s0 = tl.load(s_base + j).to(tl.float32)
+            s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
 
-            x_base = k_raw_ptr + b * stride_xb + s * stride_xs + head * stride_xh
+        x_tok = k_raw_ptr + b * stride_xb + s * stride_xs
+        dk_tok = dk_ptr + b * stride_dkb + s * stride_dks
+        dv_tok = dv_ptr + b * stride_dvb + s * stride_dvs
+        dx_tok = dk_raw_ptr + b * stride_dxb + s * stride_dxs
+        rstd_tok = rstd_ptr + tok * n_heads
+
+        for head in range(n_heads):
+            x_base = x_tok + head * stride_xh
             x0 = tl.load(x_base + j).to(tl.float32)
             x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
-            rstd = tl.load(rstd_ptr + row)
+            rstd = tl.load(rstd_tok + head)
             u0 = x0 * rstd
             u1 = x1 * rstd
 
@@ -311,15 +324,9 @@ def _keqv_norm_rope_bshd_bwd_kernel(
             g1 = tl.zeros((HALF_D,), dtype=tl.float32)
 
             if HAS_DK:
-                dk_base = dk_ptr + b * stride_dkb + head * stride_dkh + s * stride_dks
+                dk_base = dk_tok + head * stride_dkh
                 dk0 = tl.load(dk_base + j).to(tl.float32)
                 dk1 = tl.load(dk_base + HALF_D + j).to(tl.float32)
-                c_base = cos_ptr + b * stride_cb + s * stride_cs
-                s_base = sin_ptr + b * stride_cb + s * stride_cs
-                c0 = tl.load(c_base + j).to(tl.float32)
-                c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
-                s0 = tl.load(s_base + j).to(tl.float32)
-                s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
                 gk0 = dk0 * c0 + dk1 * s1
                 gk1 = dk1 * c1 - dk0 * s0
                 if COMPUTE_DW:
@@ -330,20 +337,19 @@ def _keqv_norm_rope_bshd_bwd_kernel(
                     g1 += gk1 * w1
 
             if HAS_DV and COMPUTE_DX:
-                dv_base = dv_ptr + b * stride_dvb + head * stride_dvh + s * stride_dvs
+                dv_base = dv_tok + head * stride_dvh
                 g0 += tl.load(dv_base + j).to(tl.float32)
                 g1 += tl.load(dv_base + HALF_D + j).to(tl.float32)
 
             if COMPUTE_DX:
                 dot = (tl.sum(g0 * u0, axis=0) + tl.sum(g1 * u1, axis=0)) / (2.0 * HALF_D)
-                dx0 = (g0 - u0 * dot) * rstd
-                dx1 = (g1 - u1 * dot) * rstd
-                dx_base = dk_raw_ptr + b * stride_dxb + s * stride_dxs + head * stride_dxh
-                tl.store(dx_base + j, dx0)
-                tl.store(dx_base + HALF_D + j, dx1)
+                dx_base = dx_tok + head * stride_dxh
+                tl.store(dx_base + j, (g0 - u0 * dot) * rstd)
+                tl.store(dx_base + HALF_D + j, (g1 - u1 * dot) * rstd)
+        tok += step
 
     if COMPUTE_DW:
-        dw_base = dw_k_partial_ptr + block_id * (2 * HALF_D)
+        dw_base = dw_k_partial_ptr + pid * (2 * HALF_D)
         tl.store(dw_base + j, acc_w0)
         tl.store(dw_base + HALF_D + j, acc_w1)
 
@@ -443,7 +449,7 @@ class _RMSNormRoPEBSHDFunction(torch.autograd.Function):
         stride_cs = cos_t.stride(-2)
         half_d = dim // 2
         warps = 2 if half_d <= 128 else 4
-        _rmsnorm_rope_bshd_fwd_kernel[(batch * seq, heads)](
+        _rmsnorm_rope_bshd_fwd_kernel[(batch * seq,)](
             x4d,
             w1d,
             cos_t,
@@ -480,12 +486,11 @@ class _RMSNormRoPEBSHDFunction(torch.autograd.Function):
         if not need_dx and not need_dw:
             return None, None, None, None, None, None
 
-        total_rows = batch * seq * heads
-        block_rows = _dw_block_rows(total_rows) if need_dw else 1
-        n_blocks = triton.cdiv(total_rows, block_rows)
+        total_toks = batch * seq
+        grid_size = min(total_toks, 264) if need_dw else min(total_toks, 1056)
         dx = torch.empty_like(x4d) if need_dx else x4d
         dw_partial = (
-            torch.empty((n_blocks, dim), device=x4d.device, dtype=torch.float32)
+            torch.empty((grid_size, dim), device=x4d.device, dtype=torch.float32)
             if need_dw
             else w1d.new_empty(0, dtype=torch.float32)
         )
@@ -493,7 +498,7 @@ class _RMSNormRoPEBSHDFunction(torch.autograd.Function):
         stride_cs = cos_t.stride(-2)
         half_d = dim // 2
         warps = 2 if half_d <= 128 else 4
-        _rmsnorm_rope_bshd_bwd_kernel[(n_blocks,)](
+        _rmsnorm_rope_bshd_bwd_kernel[(grid_size,)](
             x4d,
             w1d,
             cos_t,
@@ -504,7 +509,8 @@ class _RMSNormRoPEBSHDFunction(torch.autograd.Function):
             dw_partial,
             seq,
             heads,
-            total_rows,
+            total_toks,
+            grid_size,
             x4d.stride(0),
             x4d.stride(1),
             x4d.stride(2),
@@ -519,7 +525,6 @@ class _RMSNormRoPEBSHDFunction(torch.autograd.Function):
             COMPUTE_DX=need_dx,
             COMPUTE_DW=need_dw,
             HALF_D=half_d,
-            BLOCK_ROWS=block_rows,
             num_warps=warps,
         )
         dw = dw_partial.sum(dim=0).to(ctx.weight_dtype) if need_dw else None
@@ -553,7 +558,7 @@ class _KEqVNormRoPEBSHDFunction(torch.autograd.Function):
         stride_cs = cos_t.stride(-2)
         half_d = dim // 2
         warps = 2 if half_d <= 128 else 4
-        _keqv_norm_rope_bshd_fwd_kernel[(batch * seq, heads)](
+        _keqv_norm_rope_bshd_fwd_kernel[(batch * seq,)](
             x4d,
             w1d,
             cos_t,
@@ -598,12 +603,11 @@ class _KEqVNormRoPEBSHDFunction(torch.autograd.Function):
 
         dk4d = (dk if dk.stride(-1) == 1 else dk.contiguous()) if has_dk else x4d
         dv4d = (dv if dv.stride(-1) == 1 else dv.contiguous()) if has_dv else x4d
-        total_rows = batch * seq * heads
-        block_rows = _dw_block_rows(total_rows) if need_dw else 1
-        n_blocks = triton.cdiv(total_rows, block_rows)
+        total_toks = batch * seq
+        grid_size = min(total_toks, 264) if need_dw else min(total_toks, 1056)
         dk_raw = torch.empty_like(x4d) if need_dx else x4d
         dw_partial = (
-            torch.empty((n_blocks, dim), device=x4d.device, dtype=torch.float32)
+            torch.empty((grid_size, dim), device=x4d.device, dtype=torch.float32)
             if need_dw
             else w1d.new_empty(0, dtype=torch.float32)
         )
@@ -611,7 +615,7 @@ class _KEqVNormRoPEBSHDFunction(torch.autograd.Function):
         stride_cs = cos_t.stride(-2)
         half_d = dim // 2
         warps = 2 if half_d <= 128 else 4
-        _keqv_norm_rope_bshd_bwd_kernel[(n_blocks,)](
+        _keqv_norm_rope_bshd_bwd_kernel[(grid_size,)](
             x4d,
             w1d,
             cos_t,
@@ -623,7 +627,8 @@ class _KEqVNormRoPEBSHDFunction(torch.autograd.Function):
             dw_partial,
             seq,
             heads,
-            total_rows,
+            total_toks,
+            grid_size,
             x4d.stride(0),
             x4d.stride(1),
             x4d.stride(2),
@@ -643,7 +648,6 @@ class _KEqVNormRoPEBSHDFunction(torch.autograd.Function):
             COMPUTE_DX=need_dx,
             COMPUTE_DW=need_dw,
             HALF_D=half_d,
-            BLOCK_ROWS=block_rows,
             num_warps=warps,
         )
         dw = (
