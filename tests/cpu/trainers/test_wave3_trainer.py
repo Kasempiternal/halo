@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -67,7 +68,9 @@ def test_triton_grad_norm_kill_switch(monkeypatch):
     called: list[str] = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
-    monkeypatch.setattr(gc_mod, "_triton_bf16_norm_sq", lambda shards, d: called.append("triton") or torch.tensor(9.0))
+    monkeypatch.setattr(
+        gc_mod, "multi_tensor_l2_norm_sq", lambda shards, *, device: called.append("triton") or torch.tensor(9.0)
+    )
     monkeypatch.setattr(torch, "_foreach_norm", lambda shards, dtype=None: [torch.tensor(2.0)])
     monkeypatch.setattr(
         torch.linalg,
@@ -83,3 +86,7 @@ def test_triton_grad_norm_kill_switch(monkeypatch):
     monkeypatch.setenv("HALO_TRITON_GRAD_NORM", "0")
     assert float(gc_mod.local_grad_norm_sq([fake_shard], device=dev)) == 4.0
     assert called == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

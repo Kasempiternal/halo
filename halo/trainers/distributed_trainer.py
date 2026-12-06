@@ -463,7 +463,8 @@ class DistributedTrainerMixin(
             and not self._ep_config.sweep_reduces_across_replicas
         ):
             expert_divisor = self._ep_config.stage_world_size // self._ep_config.expert_tp_size
-            if expert_divisor > 1:
+            # Power-of-two divisors defer directly into AdamWBF16.step() with zero extra HBM pass on d_gate_up.
+            if expert_divisor > 1 and (expert_divisor & (expert_divisor - 1)) != 0:
                 for ep_layer in ep_layers:
                     if hasattr(ep_layer, "_expert_grad_prescaled_divisor"):
                         ep_layer._expert_grad_prescaled_divisor = expert_divisor

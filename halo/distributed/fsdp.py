@@ -296,7 +296,7 @@ _TEXT_ONLY_INPUT_KEYS = frozenset(
     }
 )
 _MODALITY_STATE: dict[str, object] | None = None
-_MODALITY_BUFFERS: dict[int, list] = {}
+_modality_buffers: dict[int, list] = {}
 
 
 def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window: bool) -> None:
@@ -312,7 +312,7 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
     local_has_mm = 0 if local_text_only else 1
     if dist.get_backend() == "nccl" and torch.cuda.is_available():
         dev_idx = torch.cuda.current_device()
-        bufs = _MODALITY_BUFFERS.get(dev_idx)
+        bufs = _modality_buffers.get(dev_idx)
         if bufs is None:
             dev = torch.device("cuda", dev_idx)
             bufs = [
@@ -323,7 +323,7 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
                 torch.cuda.Event(),
                 False,
             ]
-            _MODALITY_BUFFERS[dev_idx] = bufs
+            _modality_buffers[dev_idx] = bufs
         dev_buf, host_pin, d2h_stream, allreduce_ev, d2h_ev, pending_d2h = bufs
         if pending_d2h:
             d2h_ev.synchronize()
@@ -534,11 +534,15 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
-        for prev_head, next_head in zip(unit_heads, unit_heads[1:], strict=False):
-            if isinstance(prev_head, FSDPModule) and isinstance(next_head, FSDPModule):
-                prev_head.set_modules_to_forward_prefetch([next_head])
-        if unit_heads and isinstance(embed_backbone, FSDPModule) and isinstance(unit_heads[0], FSDPModule):
-            embed_backbone.set_modules_to_forward_prefetch([unit_heads[0]])
+        for idx, prev_head in enumerate(unit_heads[:-1]):
+            if isinstance(prev_head, FSDPModule):
+                ahead = [m for m in unit_heads[idx + 1 : idx + 3] if isinstance(m, FSDPModule)]
+                if ahead:
+                    prev_head.set_modules_to_forward_prefetch(ahead)
+        if unit_heads and isinstance(embed_backbone, FSDPModule):
+            ahead = [m for m in unit_heads[:2] if isinstance(m, FSDPModule)]
+            if ahead:
+                embed_backbone.set_modules_to_forward_prefetch(ahead)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "

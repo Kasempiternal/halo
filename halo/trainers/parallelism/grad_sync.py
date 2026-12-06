@@ -195,13 +195,31 @@ class GradientSyncMixin:
                 if hasattr(self, "_prescaled_expert_param_ids")
                 else set()
             )
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for param in expert_params:
-                if param.grad is not None and id(param) not in prescaled:
-                    param.grad.div_(expert_divisor)
+            unscaled_params = [p for p in expert_params if p.grad is not None and id(p) not in prescaled]
+            self._deferred_expert_divisor = None
+            if unscaled_params and expert_divisor != 1:
+                if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
+                    inv_div = 1.0 / expert_divisor
+                    opt = getattr(self, "optimizer", None)
+                    opt = getattr(opt, "optimizer", opt)
+                    if (
+                        not prescaled
+                        and opt is not None
+                        and hasattr(opt, "defer_param_grad_scale")
+                        and all(p.grad.is_cuda for p in unscaled_params)
+                    ):
+                        expert_with_grad_ids = frozenset(id(p) for p in unscaled_params)
+                        stepped_ids = {id(p) for group in opt.param_groups for p in group["params"]}
+                        if expert_with_grad_ids <= stepped_ids:
+                            # Power-of-two scale is an exact IEEE-754 exponent shift; folding into AdamWBF16.step()
+                            # saves a full HBM read+write of all expert gradients while staying bit-identical.
+                            opt.defer_param_grad_scale(expert_with_grad_ids, inv_div)
+                            self._deferred_expert_divisor = (self.state, self.state.global_step, float(expert_divisor))
+                            return
+                    torch._foreach_mul_([p.grad for p in unscaled_params], inv_div)
+                else:
+                    for param in unscaled_params:
+                        param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
