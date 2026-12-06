@@ -1,0 +1,282 @@
+"""CPU unit tests for Wave 4 kernels, EP=2 zero-sync/SymmP2P transport, DualPipe FFN, CE, and Gemma 4 patches."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers.models.gemma4 import modeling_gemma4
+
+from halo.distributed.expert_parallel.deepep import capacity as cap_mod
+from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
+from halo.distributed.expert_parallel.deepep import ep2_allgather as ep2_mod
+from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.gemma4_fusions import (
+    fused_gemma4_router_topk,
+    fused_keqv_norm_rope_bshd,
+    fused_post_attn_residual_3way_norm,
+    fused_post_ffn_dual_norm_residual_scalar,
+    fused_rmsnorm_rope_bshd,
+    fused_weightless_rmsnorm_bshd,
+)
+from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
+from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce, fused_rmsnorm_masked_softcap_ce
+from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap
+from halo.models.attention import sdpa_flex_sliding as flex_mod
+from halo.models.families import gemma4 as gemma4_family
+from halo.optimizers.adamw_bf16 import AdamWBF16
+
+
+def test_grad_norm_cpu_fallback_and_deferred_param_scale():
+    t0 = torch.empty(0, dtype=torch.bfloat16)
+    t1 = torch.tensor([3.0, 4.0], dtype=torch.bfloat16)
+    t2 = torch.tensor([12.0], dtype=torch.float32)
+    sq = multi_tensor_l2_norm_sq([t0, t1, t2], device=torch.device("cpu"))
+    assert torch.isclose(sq, torch.tensor(169.0), atol=1e-4)
+
+    torch.manual_seed(0)
+    p1 = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p2 = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p1_ref = nn.Parameter(p1.detach().clone())
+    p2_ref = nn.Parameter(p2.detach().clone())
+
+    opt = AdamWBF16(
+        [{"params": [p1, p2], "param_names": ["p1", "p2"]}],
+        lr=1e-2,
+        weight_decay=0.0,
+        use_triton=False,
+    )
+    opt_ref = AdamWBF16(
+        [{"params": [p1_ref, p2_ref], "param_names": ["p1", "p2"]}],
+        lr=1e-2,
+        weight_decay=0.0,
+        use_triton=False,
+    )
+
+    g1 = torch.randn_like(p1)
+    g2 = torch.randn_like(p2)
+    p1.grad, p2.grad = g1.clone(), g2.clone()
+    p1_ref.grad, p2_ref.grad = g1.clone(), (g2 * 0.5).to(torch.bfloat16)
+
+    opt.defer_param_grad_scale([id(p2)], 0.5)
+    opt.step()
+    opt_ref.step()
+    torch.testing.assert_close(p1, p1_ref)
+    torch.testing.assert_close(p2, p2_ref)
+
+
+def test_sort_routing_static_cap_matches_host_count_sort():
+    torch.manual_seed(7)
+    experts = torch.tensor([[0, -1, 2, 1], [-1, 3, 0, -1], [2, 2, -1, 1]], dtype=torch.long)
+    weights = torch.randn(3, 4, dtype=torch.float32, requires_grad=True)
+    weights_ref = weights.detach().clone().requires_grad_(True)
+
+    valid = (experts >= 0) & (experts < 4)
+    counts = tuple(int((experts == e).sum().item()) for e in range(4))
+    tok_ref, w_ref, exp_ref, offs_ref, inv_ref = sort_routing_by_expert(experts, weights_ref, 4, counts)
+    tok_sc, w_sc, exp_sc, offs_sc, inv_sc = sort_routing_static_cap(experts, weights, 4)
+
+    n_valid = int(valid.sum().item())
+    assert int(offs_sc[-1].item()) == n_valid
+    assert torch.equal(offs_sc, offs_ref)
+    assert torch.equal(tok_sc[:n_valid], tok_ref)
+    assert torch.equal(exp_sc[:n_valid], exp_ref)
+    assert torch.equal(w_sc[:n_valid], w_ref)
+    assert torch.equal(w_sc[n_valid:], torch.zeros(12 - n_valid))
+    assert torch.equal(torch.where(inv_sc == 12, n_valid, inv_sc), inv_ref)
+
+
+def test_ep2_zerosync_pack_unpack_and_len_cache(monkeypatch):
+    ep2_mod.clear_ep2_len_cache()
+    x0 = torch.randn(5, 16, dtype=torch.bfloat16)
+    x1 = torch.randn(5, 16, dtype=torch.bfloat16)
+    idx0 = torch.randint(0, 8, (5, 4), dtype=torch.long)
+    idx1 = torch.randint(0, 8, (5, 4), dtype=torch.long)
+    w0 = torch.rand(5, 4, dtype=torch.float32)
+    w1 = torch.rand(5, 4, dtype=torch.float32)
+
+    p0 = ep2_mod.pack_ep2_dispatch(x0, idx0, w0, 5)
+    p1 = ep2_mod.pack_ep2_dispatch(x1, idx1, w1, 5)
+    recv_pack = torch.cat([p0, p1], dim=0)
+    assert torch.equal(recv_pack[:5, :16], x0)
+    assert torch.equal(recv_pack[5:, :16], x1)
+
+    loc_idx, recv_w = ep2_mod.unpack_ep2_routing(recv_pack, 16, 4, 4, 8, idx_dtype=torch.long)
+    full_idx = torch.cat([idx0, idx1], dim=0)
+    expected_loc = torch.where((full_idx >= 4) & (full_idx < 8), full_idx - 4, -1)
+    assert torch.equal(loc_idx, expected_loc)
+    torch.testing.assert_close(recv_w, torch.cat([w0, w1], dim=0))
+
+    gather_calls = []
+
+    def fake_ag(out, inp, group=None, async_op=False):
+        gather_calls.append(int(inp.item()))
+        out.copy_(torch.tensor([int(inp.item()), int(inp.item())], dtype=out.dtype))
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(ep2_mod.dist, "all_gather_into_tensor", fake_ag)
+    cfg = SimpleNamespace(dispatch_ep_group="g", experts_per_rank=4, expert_start_idx=0, expert_end_idx=4)
+    be = ep2_mod.EP2ZeroSyncBackend(SimpleNamespace(), cfg)
+    cap_mod.capacity_scope.bump()
+    assert be._resolve_lens(16, torch.device("cpu")) == (16, 16, 16, True)
+    assert be._resolve_lens(16, torch.device("cpu")) == (16, 16, 16, True)
+    assert len(gather_calls) == 1
+    cap_mod.capacity_scope.bump()
+    assert be._resolve_lens(16, torch.device("cpu")) == (16, 16, 16, True)
+    assert len(gather_calls) == 2
+    monkeypatch.setattr(ep2_mod, "EP_CAPACITY_DEDUP", False)
+    assert be._resolve_lens(16, torch.device("cpu")) == (16, 16, 16, True)
+    assert len(gather_calls) == 3
+    ep2_mod.clear_ep2_len_cache()
+
+
+def test_gemma4_dualpipe_cpu_forward_backward_parity():
+    torch.manual_seed(11)
+    n, h, m_dense, m_exp, e_local, topk = 6, 16, 24, 12, 4, 2
+    combine = GluCombine.gelu_tanh()
+
+    class _LocalEPBackend:
+        supports_zero_sync_static_cap = True
+
+        def dispatch_forward_async(self, x, topk_idx, topk_weights):
+            hdl = ep2_mod.EP2AllGatherHandle(n, n, n, n, True, topk, True)
+            return SimpleNamespace(wait=lambda: (x, topk_idx, topk_weights, hdl, None))
+
+        def combine_forward_async(self, x, handle):
+            return SimpleNamespace(wait=lambda: x)
+
+        def combine_backward_async(self, g, handle):
+            return SimpleNamespace(wait=lambda: g)
+
+        def dispatch_backward_async(self, gx, gw, handle):
+            return SimpleNamespace(wait=lambda: (gx, gw))
+
+    dense_in = torch.randn(n, h, dtype=torch.float32, requires_grad=True)
+    moe_in = torch.randn(n, h, dtype=torch.float32, requires_grad=True)
+    top_k_w = torch.softmax(torch.randn(n, topk, dtype=torch.float32), dim=-1).detach().requires_grad_(True)
+    top_k_idx = torch.randint(0, e_local, (n, topk), dtype=torch.long)
+    mg = torch.randn(m_dense, h, requires_grad=True)
+    mu = torch.randn(m_dense, h, requires_grad=True)
+    md = torch.randn(h, m_dense, requires_grad=True)
+    egu = torch.randn(e_local, h, 2 * m_exp, requires_grad=True)
+    edn = torch.randn(e_local, m_exp, h, requires_grad=True)
+
+    mlp_out, moe_out = Gemma4DualPipeFFNFunction.apply(
+        dense_in, moe_in, top_k_w, mg, mu, md, egu, edn, top_k_idx, _LocalEPBackend(), e_local, combine, 0.5
+    )
+    go_mlp = torch.randn_like(mlp_out)
+    go_moe = torch.randn_like(moe_out)
+    (mlp_out * go_mlp + moe_out * go_moe).sum().backward()
+
+    # Exact eager reference
+    di_r = dense_in.detach().clone().requires_grad_(True)
+    mi_r = moe_in.detach().clone().requires_grad_(True)
+    w_r = top_k_w.detach().clone().requires_grad_(True)
+    mg_r, mu_r, md_r = mg.detach().clone().requires_grad_(True), mu.detach().clone().requires_grad_(True), md.detach().clone().requires_grad_(True)
+    egu_r, edn_r = egu.detach().clone().requires_grad_(True), edn.detach().clone().requires_grad_(True)
+
+    mlp_ref = F.linear(F.gelu(F.linear(di_r, mg_r), approximate="tanh") * F.linear(di_r, mu_r), md_r)
+    moe_ref = torch.zeros_like(mi_r)
+    for t in range(n):
+        for k in range(topk):
+            e = int(top_k_idx[t, k].item())
+            gu = mi_r[t] @ egu_r[e]
+            act = F.gelu(gu[:m_exp], approximate="tanh") * gu[m_exp:]
+            moe_ref[t] = moe_ref[t] + w_r[t, k] * (act @ edn_r[e])
+    (mlp_ref * go_mlp + moe_ref * go_moe).sum().backward()
+
+    torch.testing.assert_close(mlp_out, mlp_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(moe_out, moe_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dense_in.grad, di_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(moe_in.grad, mi_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(top_k_w.grad, w_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(mg.grad, mg_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(mu.grad, mu_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(md.grad, md_r.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(egu.grad, egu_r.grad * 0.5, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(edn.grad, edn_r.grad * 0.5, atol=1e-4, rtol=1e-4)
+
+
+def test_masked_softcap_ce_and_gemma4_fusions_cpu_parity():
+    torch.manual_seed(3)
+    h = torch.randn(2, 8, 32, requires_grad=True)
+    nw = torch.ones(32, requires_grad=True)
+    w = torch.randn(64, 32, requires_grad=True)
+    labels = torch.randint(0, 64, (2, 8))
+    labels[:, :4] = -100
+
+    loss_n, acc_n = fused_rmsnorm_masked_softcap_ce(h, nw, w, labels, softcap=30.0)
+    loss_n.backward()
+    assert torch.isfinite(loss_n) and 0.0 <= float(acc_n) <= 1.0
+    assert h.grad[:, :3].abs().max().item() == 0.0
+
+    h2 = h.detach().clone().requires_grad_(True)
+    w2 = w.detach().clone().requires_grad_(True)
+    loss_s, acc_s = fused_masked_softcap_ce(h2, w2, labels, softcap=30.0)
+    loss_s.backward()
+    assert torch.isfinite(loss_s) and 0.0 <= float(acc_s) <= 1.0
+
+    # Track C CPU fallbacks
+    x4 = torch.randn(1, 4, 2, 16)
+    cos = torch.ones(1, 4, 16)
+    sin = torch.zeros(1, 4, 16)
+    wk = torch.ones(16)
+    y = fused_rmsnorm_rope_bshd(x4, wk, cos, sin)
+    ko, vo = fused_keqv_norm_rope_bshd(x4, wk, cos, sin)
+    vw = fused_weightless_rmsnorm_bshd(x4)
+    assert y.shape == (1, 2, 4, 16) and ko.shape == (1, 2, 4, 16) and vo.shape == vw.shape
+
+    a = torch.randn(1, 4, 32)
+    r = torch.randn(1, 4, 32)
+    ones = torch.ones(32)
+    rm, hm1, hm2, hr = fused_post_attn_residual_3way_norm(a, r, ones, ones, ones, ones, 32**-0.5)
+    out = fused_post_ffn_dual_norm_residual_scalar(hm1, hm2, rm, ones, ones, ones, torch.ones(1))
+    assert out.shape == (1, 4, 32)
+    tw, ti = fused_gemma4_router_topk(torch.randn(4, 16), torch.ones(16), top_k=4)
+    assert tw.shape == (4, 4) and ti.shape == (4, 4)
+
+
+def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch):
+    monkeypatch.delenv("HALO_FLASH_SLIDING", raising=False)
+    assert flex_mod._resolve_flash_sliding_varlen_fn() is None
+
+    ep_cfg = SimpleNamespace(
+        dispatch_ep_group="g",
+        ep_size=2,
+        spans_domains=False,
+        ep_buffer_backend="elastic",
+        experts_per_rank=4,
+        expert_start_idx=0,
+        expert_end_idx=4,
+    )
+    monkeypatch.setenv("HALO_EP2_ALLGATHER", "1")
+    monkeypatch.setenv("HALO_EP2_SYMM_P2P", "1")
+    d_symm = disp_mod.DeepEPDispatcher(ep_cfg, 8, 16)
+    assert isinstance(d_symm.backend, ep2_mod.EP2SymmP2PBackend)
+
+    monkeypatch.setenv("HALO_EP2_SYMM_P2P", "0")
+    d_zs = disp_mod.DeepEPDispatcher(ep_cfg, 8, 16)
+    assert isinstance(d_zs.backend, ep2_mod.EP2ZeroSyncBackend)
+
+    orig_attn = modeling_gemma4.Gemma4TextAttention.forward
+    orig_layer = modeling_gemma4.Gemma4TextDecoderLayer.forward
+    orig_router = modeling_gemma4.Gemma4TextRouter.forward
+    try:
+        gemma4_family.apply_gemma4_patches()
+        assert getattr(modeling_gemma4.Gemma4TextAttention.forward, gemma4_family._PATCHED_ATTN_ATTR, False)
+        assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, gemma4_family._PATCHED_LAYER_ATTR, False)
+        assert getattr(modeling_gemma4.Gemma4TextRouter.forward, gemma4_family._PATCHED_ROUTER_ATTR, False)
+        # Verify GradientCheckpointingLayer wrapper was re-applied by patch_layer_forward.
+        assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, "__wrapped__", None) is not None
+    finally:
+        modeling_gemma4.Gemma4TextAttention.forward = orig_attn
+        modeling_gemma4.Gemma4TextDecoderLayer.forward = orig_layer
+        modeling_gemma4.Gemma4TextRouter.forward = orig_router
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.distributed.expert_parallel.families.gemma4_dualpipe import (
+    Gemma4DualPipeFFNFunction,
+    can_use_gemma4_dualpipe,
+    warm_gemma4_dualpipe_kernels,
+)
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.env import env_flag
-from halo.kernels.gemma4_rope import patch_gemma4_rope
 from halo.kernels.moe_permute import atomic_free_index_1d
+from halo.models.families.gemma4 import apply_gemma4_patches
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import text_config
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.moe.family_specs import GEMMA4
 
 _PATCHED_ROUTER_ATTR = "_halo_atomic_free_scale_gather"
+
+
+def _has_hooks(*modules: nn.Module | None) -> bool:
+    return any(mod is not None and (mod._forward_hooks or mod._forward_pre_hooks) for mod in modules)
 
 
 def patch_gemma4_router_scale_gather() -> bool:
@@ -25,7 +39,9 @@ def patch_gemma4_router_scale_gather() -> bool:
         return False
     if getattr(router_cls.forward, _PATCHED_ROUTER_ATTR, False):
         return True
+    orig_forward = router_cls.forward
 
+    @functools.wraps(orig_forward)
     def forward(self, hidden_states: torch.Tensor):
         hidden_states = self.norm(hidden_states)
         hidden_states = hidden_states * self.scale * self.scalar_root_size
@@ -43,8 +59,27 @@ def patch_gemma4_router_scale_gather() -> bool:
         return router_probabilities, top_k_weights, top_k_index
 
     setattr(forward, _PATCHED_ROUTER_ATTR, True)
-    router_cls.forward = forward
+    patch_layer_forward(router_cls, forward)
     return True
+
+
+def warm_gemma4_ep_kernels(model: nn.Module) -> None:
+    """Rank-local load-time warmup for Gemma 4 DualPipe MLP backward kernel."""
+    if not env_flag("HALO_GEMMA4_DUALPIPE", True):
+        return
+    layer_cls = getattr(modeling_gemma4, "Gemma4TextDecoderLayer", None)
+    if layer_cls is None:
+        return
+    sample_layer = next((m for m in model.modules() if isinstance(m, layer_cls)), None)
+    if sample_layer is None:
+        return
+    param = next((p for p in sample_layer.parameters() if p.is_cuda), None)
+    if param is None:
+        return
+    dtype = param.dtype if param.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    cfg = text_config(getattr(model, "config", sample_layer.config))
+    intermediate_size = getattr(cfg, "intermediate_size", sample_layer.mlp.intermediate_size)
+    warm_gemma4_dualpipe_kernels(intermediate_size, param.device, dtype)
 
 
 class EPGemma4MoELayer(EPMoELayerBase):
@@ -64,8 +99,51 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
-        patch_gemma4_router_scale_gather()
-        patch_gemma4_rope()
+        apply_gemma4_patches()
+        register_kernel_warmup(warm_gemma4_ep_kernels)
+
+    def run_dualpipe_ffn(
+        self,
+        layer: nn.Module,
+        h_mlp_flat: torch.Tensor,
+        h_moe_flat: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        top_k_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run 4-collective DualPipe overlap for Dense MLP + EP=2 MoE when eligible; else return ``None``."""
+        if not can_use_gemma4_dualpipe(layer, h_mlp_flat, h_moe_flat):
+            return None
+        if _has_hooks(layer.mlp, layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj, self):
+            return None
+        hidden_dim = h_moe_flat.shape[-1]
+        self._warm_expert_kernels(h_moe_flat.device, h_moe_flat.dtype, hidden_dim, top_k_index.shape[1])
+        self._record_expert_load(top_k_index)
+        h_moe_flat = self._rank_uniform_dispatch_input(h_moe_flat, top_k_weights)
+        divisor = max(1, getattr(self, "_expert_grad_prescaled_divisor", 1))
+        if (
+            divisor > 1
+            and torch.is_grad_enabled()
+            and (self.gate_up_proj.requires_grad or self.down_proj.requires_grad)
+        ):
+            self._prescaled_step_used = True
+            inv_grad_divisor = 1.0 / divisor
+        else:
+            inv_grad_divisor = 1.0
+        return Gemma4DualPipeFFNFunction.apply(
+            h_mlp_flat,
+            h_moe_flat,
+            top_k_weights,
+            layer.mlp.gate_proj.weight,
+            layer.mlp.up_proj.weight,
+            layer.mlp.down_proj.weight,
+            self.gate_up_proj,
+            self.down_proj,
+            top_k_index,
+            self.dispatcher.backend,
+            self.experts_per_rank,
+            self._fused_glu_mul,
+            inv_grad_divisor,
+        )
 
     def forward(  # type: ignore[override]
         self,
