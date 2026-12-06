@@ -401,9 +401,25 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one coalesced Triton pass on CUDA."""
+        """Zero-pad the feature dim to the wire width in one coalesced Triton pass on CUDA, reusing a pre-padded
+        zero-filled backing buffer from ``_gather_reduce`` when available."""
         if not self._needs_pad:
             return t
+        consume = getattr(self._d, "consume_zero_padded", None)
+        if callable(consume):
+            reused = consume(t, self._padded_hidden)
+            if reused is not None:
+                return reused
+        attached = getattr(t, "_halo_zero_padded_buf", None)
+        if (
+            attached is not None
+            and attached.is_contiguous()
+            and attached.dtype == t.dtype
+            and attached.device == t.device
+            and attached.data_ptr() == t.data_ptr()
+            and attached.shape == (*t.shape[:-1], self._padded_hidden)
+        ):
+            return attached
         return pad_hidden_width(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:

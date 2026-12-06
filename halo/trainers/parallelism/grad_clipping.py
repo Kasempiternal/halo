@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -48,10 +49,21 @@ def local_grad_shards(params) -> list[torch.Tensor]:
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
-    if not shards:
-        return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+    return multi_tensor_l2_norm_sq(shards, device=device)
+
+
+def _same_process_group_ranks(group_a, group_b) -> bool:
+    """True when ``group_a`` and ``group_b`` span the exact same set of global ranks (so SUM all-reduces merge)."""
+    if group_a is group_b:
+        return True
+    if not dist.is_initialized():
+        return False
+    try:
+        ranks_a = dist.get_process_group_ranks(group_a) if group_a is not None else list(range(dist.get_world_size()))
+        ranks_b = dist.get_process_group_ranks(group_b) if group_b is not None else list(range(dist.get_world_size()))
+    except (RuntimeError, ValueError, TypeError):
+        return False
+    return sorted(ranks_a) == sorted(ranks_b)
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -166,36 +178,69 @@ class GradientClippingMixin:
             name: local_grad_norm_sq(shards, device=device)
             for name, shards in self._bucket_grad_shards(params).items()
         }
+        # Account for a power-of-two expert gradient divisor deferred to AdamWBF16.step() this optimizer step.
+        deferred_div = getattr(self, "_deferred_expert_divisor", None)
+        state = getattr(self, "state", None)
+        if deferred_div is not None and state is not None and deferred_div[0] is state and deferred_div[1] == state.global_step:
+            inv_d = 1.0 / deferred_div[2]
+            norm_sq["expert"] = norm_sq["expert"] * (inv_d * inv_d)
+
         total_norm_sq = norm_sq["other"]
+        fsdp_group = None
+        has_fsdp_full = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+            has_fsdp_full = True
+            top_model = self._top_level_model()
             expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            cached_group = getattr(self, "_cached_fsdp_norm_group", None)
+            if cached_group is not None and cached_group[0] is top_model and cached_group[1] is expert_ids:
+                fsdp_group = cached_group[2]
+            else:
+                # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+                # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+                sharded = next(
+                    (p for p in top_model.parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+                    None,
+                )
+                fsdp_group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                self._cached_fsdp_norm_group = (top_model, expert_ids, fsdp_group)
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
-        if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
-            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-            if ep_cfg.dispatch_ep_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+        can_merge_fsdp_ep = (
+            has_fsdp_full
+            and ep_cfg is not None
+            and not (ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None)
+            and ep_cfg.dispatch_ep_group is not None
+        )
+        if can_merge_fsdp_ep:
+            cached_merge = getattr(self, "_cached_same_fsdp_ep_group", None)
+            if cached_merge is not None and cached_merge[0] is fsdp_group and cached_merge[1] is ep_cfg.dispatch_ep_group:
+                can_merge_fsdp_ep = cached_merge[2]
+            else:
+                can_merge_fsdp_ep = _same_process_group_ranks(fsdp_group, ep_cfg.dispatch_ep_group)
+                self._cached_same_fsdp_ep_group = (fsdp_group, ep_cfg.dispatch_ep_group, can_merge_fsdp_ep)
+
+        if can_merge_fsdp_ep:
+            # FSDP shard group and EP dispatch group tile the same ranks: one SUM all-reduce instead of two.
+            merged = norm_sq["fsdp_full"] + norm_sq["expert"]
+            dist.all_reduce(merged, op=dist.ReduceOp.SUM, group=fsdp_group)
+            total_norm_sq = total_norm_sq + merged
+        else:
+            if has_fsdp_full:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            if ep_cfg is not None:
+                expert_norm_sq = norm_sq["expert"]
+                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+                if ep_cfg.dispatch_ep_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)

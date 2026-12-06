@@ -91,7 +91,9 @@ class GroupedLoaderMixin:
             batch_size=self.args.per_device_train_batch_size,
             shuffle=True,
         )
-        return self._prepare_dataloader(dataloader, num_processes=1, process_index=0)
+        # Keep train batches on host until _prepare_inputs when packed micro-batches derive row spans on CPU.
+        put_on_device = not getattr(self, "_packs_microbatches", False)
+        return self._prepare_dataloader(dataloader, num_processes=1, process_index=0, put_on_device=put_on_device)
 
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         def build(dataset):

@@ -405,9 +405,39 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    is_multimodal = config_declares_multimodality(getattr(model, "config", None))
+    if is_multimodal:
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
+
+    # Under ZeRO-2 (reshard_after_forward=False), weights stay gathered across forward and backward anyway, so
+    # explicit 2-ahead forward prefetching hides sequential all-gather latency behind compute at zero extra peak RAM.
+    if layers is not None and not reshard_after_forward and not is_multimodal:
+        all_single_call = all(layer_calls.get(id(layer), 1) == 1 for layer in trunk)
+        if all_single_call:
+            trunk_units = units if head is None else units[:-1]
+            chain: list[FSDPModule] = []
+            seen_states: set[int] = set()
+            for candidate in (embed_backbone, *(layers[unit[0]] for unit in trunk_units)):
+                if isinstance(candidate, FSDPModule) and hasattr(candidate, "set_modules_to_forward_prefetch"):
+                    sid = id(candidate._get_fsdp_state())
+                    if sid not in seen_states:
+                        seen_states.add(sid)
+                        chain.append(candidate)
+            for idx, mod in enumerate(chain):
+                targets = chain[idx + 1 : idx + 3]
+                if targets:
+                    mod.set_modules_to_forward_prefetch(targets)
+            if (
+                model is not embed_backbone
+                and isinstance(model, FSDPModule)
+                and hasattr(model, "set_modules_to_forward_prefetch")
+                and chain
+            ):
+                root_sid = id(model._get_fsdp_state())
+                root_targets = [m for m in chain[:2] if id(m._get_fsdp_state()) != root_sid]
+                if root_targets:
+                    model.set_modules_to_forward_prefetch(root_targets)
     return sharded
 
 

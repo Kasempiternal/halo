@@ -86,7 +86,7 @@ def _chunk_cumsum_fwd_kernel(
     tl.store(dA_cs_ptr + out_off, dA_cs, mask=in_chunk)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_state_fwd_kernel(
     x_ptr,
     B_ptr,
@@ -194,7 +194,7 @@ def _chunk_state_fwd_kernel(
     tl.store(st_ptrs, acc, mask=mask_p[:, None] & mask_n[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _state_passing_fwd_kernel(
     states_ptr,
     dA_cs_ptr,
@@ -281,7 +281,7 @@ def _state_passing_fwd_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _bmm_chunk_fwd_kernel(
     C_ptr,
     B_ptr,
@@ -366,7 +366,7 @@ def _bmm_chunk_fwd_kernel(
     tl.store(cb_ptrs, acc, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_fwd_kernel(
     CB_ptr,
     x_ptr,
@@ -542,7 +542,7 @@ def _chunk_scan_fwd_kernel(
 # ============================================================================================================
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_bwd_dstates_kernel(
     dout_ptr,
     C_ptr,
@@ -649,7 +649,7 @@ def _chunk_scan_bwd_dstates_kernel(
     tl.store(ds_ptrs, acc, mask=mask_p[:, None] & mask_n[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _state_passing_bwd_kernel(
     states_ptr,
     dstates_in_ptr,
@@ -749,7 +749,7 @@ def _state_passing_bwd_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_bwd_dx_ddt_ddAcs_kernel(
     dout_ptr,
     x_ptr,
@@ -964,7 +964,7 @@ def _chunk_scan_bwd_dx_ddt_ddAcs_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_bwd_dCB_kernel(
     dout_ptr,
     x_ptr,
@@ -973,7 +973,8 @@ def _chunk_scan_bwd_dCB_kernel(
     dA_cs_ptr,
     seq_idx_ptr,
     dCB_ptr,
-    ddA_cs_ptr,
+    ddA_row_ptr,
+    ddA_col_ptr,
     seq_len,
     nchunks,
     chunk_size,
@@ -1004,6 +1005,7 @@ def _chunk_scan_bwd_dCB_kernel(
     stride_dCB_g,
     stride_dCB_m,
     stride_dCB_n,
+    stride_slot,
     HAS_SEQ_IDX: tl.constexpr,
     USE_BF16_TC: tl.constexpr,
     DOT_PREC: tl.constexpr,
@@ -1018,10 +1020,6 @@ def _chunk_scan_bwd_dCB_kernel(
     pid_m = pid_mn // num_n
     pid_n = pid_mn % num_n
 
-    # Strictly causal: zero upper-triangular tiles are skipped
-    if pid_n * BN >= (pid_m + 1) * BM:
-        return
-
     pid_g = pid_bcg % ngroups
     pid_bc = pid_bcg // ngroups
     pid_c = pid_bc % nchunks
@@ -1029,6 +1027,27 @@ def _chunk_scan_bwd_dCB_kernel(
 
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
+    h_start = pid_g * nheads_per_group
+
+    # Strictly causal: skip upper-triangular dCB math while zeroing owned ddA_cs partial slots (no atomics/memset).
+    if pid_n * BN >= (pid_m + 1) * BM:
+        z_m = tl.zeros((BM,), dtype=tl.float32)
+        z_n = tl.zeros((BN,), dtype=tl.float32)
+        for h_off in range(0, nheads_per_group):
+            h = h_start + h_off
+            dt_base = pid_b * stride_dt_b + h * stride_dt_h + pid_c * stride_dt_c
+            tl.store(
+                ddA_row_ptr + pid_n * stride_slot + dt_base + offs_m * stride_dt_q,
+                z_m,
+                mask=offs_m < chunk_size,
+            )
+            tl.store(
+                ddA_col_ptr + pid_m * stride_slot + dt_base + offs_n * stride_dt_q,
+                z_n,
+                mask=offs_n < chunk_size,
+            )
+        return
+
     t_m = pid_c * chunk_size + offs_m
     t_n = pid_c * chunk_size + offs_n
     mask_m = (offs_m < chunk_size) & (t_m < seq_len)
@@ -1055,7 +1074,6 @@ def _chunk_scan_bwd_dCB_kernel(
     ).to(tl.float32)
 
     acc_cb = tl.zeros((BM, BN), dtype=tl.float32)
-    h_start = pid_g * nheads_per_group
 
     for h_off in range(0, nheads_per_group):
         h = h_start + h_off
@@ -1090,10 +1108,18 @@ def _chunk_scan_bwd_dCB_kernel(
         dcb_h = dot_h * scale
         acc_cb = acc_cb + dcb_h
 
-        # Zero-cancellation Y_diag derivative w.r.t. dA_cs: exact same w_strict enters (+m, -n)
+        # Zero-cancellation, atomic-free Y_diag derivative w.r.t. dA_cs: deterministic partial slots per tile.
         w_strict = tl.where(strict_causal, dcb_h * cb_tile, 0.0)
-        tl.atomic_add(ddA_cs_ptr + dt_base + offs_m * stride_dt_q, tl.sum(w_strict, axis=1), mask=mask_m)
-        tl.atomic_add(ddA_cs_ptr + dt_base + offs_n * stride_dt_q, -tl.sum(w_strict, axis=0), mask=mask_n)
+        tl.store(
+            ddA_row_ptr + pid_n * stride_slot + dt_base + offs_m * stride_dt_q,
+            tl.sum(w_strict, axis=1),
+            mask=offs_m < chunk_size,
+        )
+        tl.store(
+            ddA_col_ptr + pid_m * stride_slot + dt_base + offs_n * stride_dt_q,
+            -tl.sum(w_strict, axis=0),
+            mask=offs_n < chunk_size,
+        )
 
     dcb_ptrs = (
         dCB_ptr
@@ -1106,7 +1132,7 @@ def _chunk_scan_bwd_dCB_kernel(
     tl.store(dcb_ptrs, acc_cb, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_bwd_dC_kernel(
     dCB_ptr,
     B_ptr,
@@ -1116,7 +1142,7 @@ def _chunk_scan_bwd_dC_kernel(
     dA_cs_ptr,
     seq_idx_ptr,
     dC_ptr,
-    ddA_cs_ptr,
+    ddA_off_ptr,
     seq_len,
     nchunks,
     chunk_size,
@@ -1156,6 +1182,7 @@ def _chunk_scan_bwd_dC_kernel(
     stride_dC_l,
     stride_dC_g,
     stride_dC_n,
+    stride_slot,
     HAS_SEQ_IDX: tl.constexpr,
     USE_BF16_TC: tl.constexpr,
     DOT_PREC: tl.constexpr,
@@ -1255,8 +1282,12 @@ def _chunk_scan_bwd_dC_kernel(
             else:
                 dC_off_h = tl.dot(do_tile, S_tile.to(tl.float32), acc=dC_off_h, input_precision=DOT_PREC)
         acc = acc + dC_off_h
-        ddA_off = tl.sum(tl.where(mask_n[None, :], C_cur * dC_off_h, 0.0), axis=1)
-        tl.atomic_add(ddA_cs_ptr + dA_base + offs_m * stride_dA_q, ddA_off, mask=mask_m)
+        ddA_off = tl.sum(tl.where(mask_m[:, None] & mask_n[None, :], C_cur * dC_off_h, 0.0), axis=1)
+        tl.store(
+            ddA_off_ptr + pid_n * stride_slot + dA_base + offs_m * stride_dA_q,
+            ddA_off,
+            mask=offs_m < chunk_size,
+        )
 
     dC_ptrs = (
         dC_ptr + pid_b * stride_dC_b + t_m[:, None] * stride_dC_l + pid_g * stride_dC_g + offs_n[None, :] * stride_dC_n
@@ -1264,7 +1295,7 @@ def _chunk_scan_bwd_dC_kernel(
     tl.store(dC_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nchunks"])
 def _chunk_scan_bwd_dB_kernel(
     dCB_ptr,
     C_ptr,
@@ -1994,10 +2025,24 @@ def _mamba2_ssd_bwd(
     dD = dD_partial.sum(dim=(0, 1, 3)).to(D.dtype) if D is not None else None
     ddA_last_extra = ddA_cs_pass_partial.sum(dim=-1) + ddA_last_partial.sum(dim=-1)
 
-    # B4. dCB [B, C, G, Q, Q] + zero-cancellation Y_diag contribution to ddA_cs
+    # B4. dCB [B, C, G, Q, Q] + atomic-free deterministic Y_diag contribution to ddA_cs
     dCB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=CB.dtype)
     BM_cb, BN_cb, BP_cb = 64, 64, 64
-    grid_dcb = (batch * nchunks * ngroups, triton.cdiv(chunk_size, BM_cb) * triton.cdiv(chunk_size, BN_cb))
+    num_m_cb = triton.cdiv(chunk_size, BM_cb)
+    num_n_cb = triton.cdiv(chunk_size, BN_cb)
+    BM_bc, BN_bc, BS_bc, BP_bc = 64, 64, 64, 64
+    num_n_dc = triton.cdiv(dstate, BN_bc)
+    ddA_partials = torch.empty(
+        (num_n_cb + num_m_cb + num_n_dc, batch, nheads, nchunks, chunk_size),
+        device=device,
+        dtype=torch.float32,
+    )
+    stride_ddA_slot = ddA_partials.stride(0)
+    ddA_row_partials = ddA_partials[0]
+    ddA_col_partials = ddA_partials[num_n_cb]
+    ddA_off_partials = ddA_partials[num_n_cb + num_m_cb]
+
+    grid_dcb = (batch * nchunks * ngroups, num_m_cb * num_n_cb)
     _chunk_scan_bwd_dCB_kernel[grid_dcb](
         dout,
         x,
@@ -2006,7 +2051,8 @@ def _mamba2_ssd_bwd(
         dA_cs,
         si,
         dCB,
-        ddA_cs,
+        ddA_row_partials,
+        ddA_col_partials,
         seq_len,
         nchunks,
         chunk_size,
@@ -2037,6 +2083,7 @@ def _mamba2_ssd_bwd(
         dCB.stride(2),
         dCB.stride(3),
         dCB.stride(4),
+        stride_ddA_slot,
         HAS_SEQ_IDX=has_seq_idx,
         USE_BF16_TC=use_bf16_tc,
         DOT_PREC=dot_prec,
@@ -2047,10 +2094,9 @@ def _mamba2_ssd_bwd(
         num_stages=3,
     )
 
-    # B5a. dC [B, L, G, N] + exact Y_off contribution to ddA_cs
+    # B5a. dC [B, L, G, N] + atomic-free deterministic Y_off contribution to ddA_cs
     dC = torch.empty((batch, seq_len, ngroups, dstate), device=device, dtype=C.dtype)
-    BM_bc, BN_bc, BS_bc, BP_bc = 64, 64, 64, 64
-    grid_bc = (batch * nchunks * ngroups, triton.cdiv(chunk_size, BM_bc) * triton.cdiv(dstate, BN_bc))
+    grid_bc = (batch * nchunks * ngroups, triton.cdiv(chunk_size, BM_bc) * num_n_dc)
     _chunk_scan_bwd_dC_kernel[grid_bc](
         dCB,
         B,
@@ -2060,7 +2106,7 @@ def _mamba2_ssd_bwd(
         dA_cs,
         si,
         dC,
-        ddA_cs,
+        ddA_off_partials,
         seq_len,
         nchunks,
         chunk_size,
@@ -2100,6 +2146,7 @@ def _mamba2_ssd_bwd(
         dC.stride(1),
         dC.stride(2),
         dC.stride(3),
+        stride_ddA_slot,
         HAS_SEQ_IDX=has_seq_idx,
         USE_BF16_TC=use_bf16_tc,
         DOT_PREC=dot_prec,
@@ -2110,6 +2157,8 @@ def _mamba2_ssd_bwd(
         num_warps=4,
         num_stages=3,
     )
+    ddA_cs.add_(ddA_partials.sum(dim=0))
+    del ddA_partials, ddA_row_partials, ddA_col_partials, ddA_off_partials
 
     # Stage B5b: gradient with respect to B of shape (B, L, G, N)
     dB = torch.empty((batch, seq_len, ngroups, dstate), device=device, dtype=B.dtype)
@@ -2357,16 +2406,16 @@ def mamba2_ssd_scan(
     """Fused Triton Mamba-2 SSD chunk scan.
 
     ``precision_mode``:
-      - ``"auto"``: IEEE fp32 when ``hidden_states`` is fp32, BF16 TensorCores (with fp32 accumulators) for bf16/fp16.
+      - ``"auto"``: BF16 TensorCores (with fp32 accumulators) for bf16; IEEE fp32 for fp16/fp32 (never truncates fp16).
       - ``"bf16"``: BF16 TensorCore contractions with fp32 accumulators.
       - ``"tf32"``: TF32 TensorCore contractions with fp32 accumulators.
       - ``"ieee"``: Exact IEEE fp32 contractions.
     """
     if precision_mode == "auto":
-        if hidden_states.dtype == torch.float32:
-            use_bf16_tc, dot_prec = False, "ieee"
-        else:
+        if hidden_states.dtype == torch.bfloat16:
             use_bf16_tc, dot_prec = True, "ieee"
+        else:
+            use_bf16_tc, dot_prec = False, "ieee"
     elif precision_mode == "bf16":
         use_bf16_tc, dot_prec = True, "ieee"
     elif precision_mode == "tf32":

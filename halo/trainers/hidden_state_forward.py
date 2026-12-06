@@ -2,6 +2,7 @@
 redirection that keeps the wrapper's forward hooks firing, the EP capacity scope and the verified head transform."""
 
 import inspect
+import weakref
 from dataclasses import dataclass
 
 import torch
@@ -71,10 +72,26 @@ class HiddenStateForwardMixin:
         bump_forward_generation()
         return self._get_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
 
+    def _resolved_hidden_backbone(self, unwrapped_model) -> torch.nn.Module:
+        """Cached :func:`hidden_state_backbone` keyed weakly by ``unwrapped_model``, avoiding recursive wrapper walks
+        every step."""
+        backbones = getattr(self, "_hidden_backbones", None)
+        if backbones is None:
+            backbones = self._hidden_backbones = weakref.WeakKeyDictionary()
+        try:
+            backbone = backbones.get(unwrapped_model)
+        except TypeError:
+            return hidden_state_backbone(unwrapped_model)
+        if backbone is None:
+            backbone = hidden_state_backbone(unwrapped_model)
+            if backbone is not None:
+                backbones[unwrapped_model] = backbone
+        return backbone
+
     def _get_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
         """Forward the backbone, drop the final position (the causal next-token shift), keep the last
         ``logits_to_keep``."""
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._resolved_hidden_backbone(unwrapped_model)
         hidden = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
         return hidden[:, :-1, :][:, -logits_to_keep:, :]  # (B, logits_to_keep, H)
 

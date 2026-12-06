@@ -11,9 +11,12 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
+from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.nemotron_h import fused_relu2
+from halo.kernels.nemotron_h import fused_relu2, fused_sigmoid_biased_topk
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.module_tree import backbone_with_layers
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -37,8 +40,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
-    # Nemotron-H carries a wide shared expert (3712 on Lightning) that overlaps cleanly with DeepEP dispatch.
+    # Nemotron-H carries a wide shared expert (3712 on Lightning) that overlaps cleanly with DeepEP compute/combine.
     _PREFER_SHARED_OVERLAP = True
+    _ACCEPTS_BEFORE_COMBINE = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -84,12 +88,51 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-launch fused sigmoid + selection-bias + top-k + renorm for plain single-group routing."""
+        if (
+            router_logits.is_cuda
+            and router_logits.ndim == 2
+            and self.n_group == 1
+            and self._forced_topk_indices is None
+            and self.num_experts <= 512
+            and self.top_k <= min(16, self.num_experts)
+        ):
+            target = self._native_balancing_target()
+            if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+                return super().route_tokens_to_experts(router_logits)
+            native_bias = getattr(*target) if target is not None else None
+            transient_bias = self._transient_balancing_bias(router_logits)
+            if native_bias is not None and transient_bias is not None:
+                bias = native_bias.float() + transient_bias.float()
+            else:
+                bias = native_bias if native_bias is not None else transient_bias
+            return fused_sigmoid_biased_topk(
+                router_logits,
+                bias,
+                self.top_k,
+                self.norm_topk_prob,
+                self.routed_scaling_factor,
+                self._TOPK_WEIGHT_NORM_EPS,
+            )
+        return super().route_tokens_to_experts(router_logits)
+
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        _before_combine: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         if not self._has_latent_proj:
-            return super()._dispatch_compute_combine(flat, experts, weights, input_dtype)
-        routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
+            return super()._dispatch_compute_combine(
+                flat, experts, weights, input_dtype, _before_combine=_before_combine
+            )
+        routed = super()._dispatch_compute_combine(
+            self.fc1_latent_proj(flat), experts, weights, input_dtype, _before_combine=_before_combine
+        )
         return self.fc2_latent_proj(routed)
 
     def replicated_named_params(self) -> list:
@@ -171,8 +214,18 @@ def _local_param_bytes(param: nn.Parameter) -> int:
 def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None:
     if in_backward_pass():
         return
-    # Cache checkpointed blocks and their kinds once GC is enabled so we avoid walking 1,500+ submodules every step.
-    cached_gc: tuple[list[nn.Module], list[str]] | None = getattr(module, "_nemotron_gc_cache", None)
+    # Respect model.gradient_checkpointing_disable() even when all blocks were previously left uncheckpointed.
+    if getattr(module, "gradient_checkpointing", True) is False:
+        cached_prev = getattr(module, "_nemotron_gc_cache", None)
+        if cached_prev is not None:
+            for b in cached_prev[0]:
+                b.gradient_checkpointing = False
+            module._nemotron_gc_cache = None
+        module._nemotron_last_ckpt_flags = None
+        return
+
+    # Cache checkpointed blocks, kinds, and uniform MoE top_k once GC is enabled to avoid walking 1,500+ submodules.
+    cached_gc: tuple[list[nn.Module], list[str], int] | None = getattr(module, "_nemotron_gc_cache", None)
     if cached_gc is None:
         blocks = [m for m in module.modules() if _is_nemotron_block(m)]
         if not blocks:
@@ -181,14 +234,30 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
         if not gc_blocks:
             return
         kinds = [_block_kind(b) for b in gc_blocks]
-        cached_gc = (gc_blocks, kinds)
+        top_ks = {
+            int(b.mixer.top_k)
+            for b in gc_blocks
+            if isinstance(getattr(b, "mixer", None), EPMoELayerBase) and hasattr(b.mixer, "top_k")
+        }
+        moe_top_k = next(iter(top_ks)) if len(top_ks) == 1 else 0
+        cached_gc = (gc_blocks, kinds, moe_top_k)
         module._nemotron_gc_cache = cached_gc
+        module._nemotron_last_ckpt_flags = None
     else:
-        gc_blocks, kinds = cached_gc
+        gc_blocks, kinds, moe_top_k = cached_gc
+        last_flags: list[bool] | None = getattr(module, "_nemotron_last_ckpt_flags", None)
+        if last_flags is not None and any(
+            was_on and not getattr(b, "gradient_checkpointing", False)
+            for b, was_on in zip(gc_blocks, last_flags, strict=True)
+        ):
+            module._nemotron_gc_cache = None
+            module._nemotron_last_ckpt_flags = None
+            return
 
     if not (module.training and torch.is_grad_enabled()):
         for b in gc_blocks:
             b.gradient_checkpointing = True
+        module._nemotron_last_ckpt_flags = [True] * len(gc_blocks)
         return
 
     # Skip if activation offloading is active on any checkpointed block.
@@ -198,10 +267,11 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
             return
 
     tokens = _extract_tokens(args, kwargs)
-    param = next((p for p in gc_blocks[0].parameters() if p.is_cuda), None)
+    param = next((p for b in gc_blocks for p in b.parameters() if p.is_cuda), None)
     if param is None or tokens <= 0:
         for b in gc_blocks:
             b.gradient_checkpointing = True
+        module._nemotron_last_ckpt_flags = [True] * len(gc_blocks)
         return
 
     device = param.device
@@ -209,35 +279,65 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
     alloc_bytes = torch.cuda.memory_allocated(device)
 
     # Estimate static GPU memory (weights + live or step-1 optimizer states + gradients) using local FSDP2 shard sizes.
-    param_bytes: tuple[int, int] | None = getattr(module, "_nemotron_param_bytes", None)
+    param_bytes: tuple[int, int, int] | None = getattr(module, "_nemotron_param_bytes", None)
     if param_bytes is None:
         root_ref = getattr(module, "_nemotron_root_ref", None)
         root = root_ref() if callable(root_ref) else None
         param_owner = root if root is not None else module
-        weight_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda)
-        trainable_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda and p.requires_grad)
-        param_bytes = (weight_bytes, trainable_bytes)
+        weight_bytes = 0
+        trainable_bytes = 0
+        fp32_grad_floor = 0
+        for p in param_owner.parameters():
+            if not p.is_cuda:
+                continue
+            nbytes = _local_param_bytes(p)
+            weight_bytes += nbytes
+            if p.requires_grad:
+                trainable_bytes += nbytes
+                # FSDP2 fp32 reduce-scatter holds an fp32 grad shard for sharded DTensors; fp32 params already count 4B.
+                local = getattr(p, "_local_tensor", p)
+                fp32_grad_floor += 4 * local.numel() if hasattr(p, "_local_tensor") else nbytes
+        param_bytes = (weight_bytes, trainable_bytes, fp32_grad_floor)
         module._nemotron_param_bytes = param_bytes
-    weight_bytes, trainable_bytes = param_bytes
-    has_grad = any(p.grad is not None for p in gc_blocks[0].parameters())
+    weight_bytes, trainable_bytes, grad_floor = param_bytes
+    has_grad = any(p.grad is not None for b in gc_blocks for p in b.parameters())
     if alloc_bytes > weight_bytes + int(1.5 * trainable_bytes):
-        static_bytes = alloc_bytes if has_grad else alloc_bytes + trainable_bytes
+        static_bytes = alloc_bytes if has_grad else alloc_bytes + grad_floor
     else:
-        static_bytes = max(alloc_bytes, weight_bytes) + (2 if has_grad else 3) * trainable_bytes
+        static_bytes = max(alloc_bytes, weight_bytes) + 2 * trainable_bytes + (0 if has_grad else grad_floor)
     module._nemotron_last_static_bytes = static_bytes
 
-    # Rank-uniform decision across all EP/DP ranks so every rank checkpoints the exact same layers.
-    if dist.is_initialized() and dist.get_world_size() > 1:
+    # Rank-uniform decision over this stage's DP scope (avoids cross-stage PP deadlocks); under single-group EP also
+    # pre-seed DeepEP's capacity scope to avoid a duplicate blocking MAX all-reduce on the first MoE layer.
+    ep_config: EPConfig | None = getattr(module, "_nemotron_ep_config", None)
+    group = ep_config.dp_scope_group if ep_config is not None else None
+    if dist.is_initialized() and dist.get_world_size(group=group) > 1:
         stats = torch.tensor([tokens, static_bytes], device=device, dtype=torch.int64)
-        dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+        dist.all_reduce(stats, op=dist.ReduceOp.MAX, group=group)
         tokens, static_bytes = int(stats[0].item()), int(stats[1].item())
+        if (
+            EP_CAPACITY_DEDUP
+            and ep_config is not None
+            and ep_config.num_ep_groups == 1
+            and ep_config.expert_tp_size == 1
+            and ep_config.dispatch_ep_group is not None
+            and moe_top_k > 0
+        ):
+            capacity_scope.store(
+                ep_config.dispatch_ep_group,
+                id(ep_config.dispatch_ep_group),
+                moe_top_k,
+                ep_dispatch_capacity(tokens),
+            )
 
     unckpt = plan_nemotron_selective_checkpointing(kinds, tokens, static_bytes, total_hbm)
-    for idx, b in enumerate(gc_blocks):
-        b.gradient_checkpointing = idx not in unckpt
+    flags = [idx not in unckpt for idx in range(len(gc_blocks))]
+    for b, flag in zip(gc_blocks, flags, strict=True):
+        b.gradient_checkpointing = flag
+    module._nemotron_last_ckpt_flags = flags
 
 
-def register_nemotron_selective_checkpointing(model: nn.Module) -> None:
+def register_nemotron_selective_checkpointing(model: nn.Module, *, ep_config: EPConfig | None = None) -> None:
     """Install the rank-synchronized selective-GC pre-hook on a Nemotron-H EP backbone. Idempotent.
 
     Hooks the layer-bearing backbone rather than the outer CausalLM wrapper so both standard forwards and hidden-state
@@ -246,6 +346,8 @@ def register_nemotron_selective_checkpointing(model: nn.Module) -> None:
         return
     target = backbone_with_layers(model) or model
     target._nemotron_root_ref = weakref.ref(model)
+    if ep_config is not None:
+        target._nemotron_ep_config = ep_config
     if _selective_gc_pre_hook in target._forward_pre_hooks.values():
         return
     target.register_forward_pre_hook(_selective_gc_pre_hook, with_kwargs=True)

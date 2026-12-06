@@ -16,7 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.mamba2_ssd import mamba2_ssd_scan
-from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated
+from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated, fused_sigmoid_biased_topk
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
@@ -194,10 +194,16 @@ def _document_chunk_scan(
     """CUDA bf16/fp16 uses fused Triton Mamba-2 SSD with native ``seq_idx`` isolation; fp32/CPU keeps grouped body."""
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and chunk_size >= 16
         and _is_plain_cuda(hidden_states)
+        and _is_plain_cuda(dt)
+        and _is_plain_cuda(A)
         and _is_plain_cuda(B)
         and _is_plain_cuda(C)
-        and chunk_size >= 16
+        and (D is None or _is_plain_cuda(D))
+        and (dt_bias is None or _is_plain_cuda(dt_bias))
+        and (initial_states is None or _is_plain_cuda(initial_states))
+        and (seq_idx is None or _is_plain_cuda(seq_idx))
     ):
         if seq_idx is not None and (initial_states is not None or return_final_states):
             layout = _row_layout(seq_idx)
@@ -394,16 +400,17 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
     if chunk_size < 16:
         return
 
+    warm_len = 2 * chunk_size
     with torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
         for has_si in (False, True):
-            x = torch.zeros((1, chunk_size, nheads, headdim), device=device, dtype=torch.bfloat16, requires_grad=True)
-            dt = torch.zeros((1, chunk_size, nheads), device=device, dtype=torch.bfloat16, requires_grad=True)
+            x = torch.zeros((1, warm_len, nheads, headdim), device=device, dtype=torch.bfloat16, requires_grad=True)
+            dt = torch.zeros((1, warm_len, nheads), device=device, dtype=torch.bfloat16, requires_grad=True)
             A = -torch.ones((nheads,), device=device, dtype=torch.float32, requires_grad=True)
-            B = torch.zeros((1, chunk_size, ngroups, dstate), device=device, dtype=torch.bfloat16, requires_grad=True)
-            C = torch.zeros((1, chunk_size, ngroups, dstate), device=device, dtype=torch.bfloat16, requires_grad=True)
+            B = torch.zeros((1, warm_len, ngroups, dstate), device=device, dtype=torch.bfloat16, requires_grad=True)
+            C = torch.zeros((1, warm_len, ngroups, dstate), device=device, dtype=torch.bfloat16, requires_grad=True)
             D = torch.ones((nheads,), device=device, dtype=torch.bfloat16, requires_grad=True)
             bias = torch.zeros((nheads,), device=device, dtype=torch.bfloat16, requires_grad=True)
-            si = torch.zeros((1, chunk_size), device=device, dtype=torch.int32) if has_si else None
+            si = torch.zeros((1, warm_len), device=device, dtype=torch.int32) if has_si else None
             out = mamba2_ssd_scan(
                 x, dt, A, B, C, chunk_size=chunk_size, D=D, dt_bias=bias, dt_softplus=True, seq_idx=si
             )
@@ -418,6 +425,17 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
 
         xr = torch.zeros((16, 64), device=device, dtype=torch.bfloat16, requires_grad=True)
         torch.autograd.grad(fused_relu2(xr).sum(), [xr])
+
+        n_experts = getattr(text_cfg, "n_routed_experts", 0) or 0
+        top_k = getattr(text_cfg, "num_experts_per_tok", 0) or 0
+        n_group = getattr(text_cfg, "n_group", 1) or 1
+        norm_topk = bool(getattr(text_cfg, "norm_topk_prob", True))
+        if n_group == 1 and 0 < n_experts <= 512 and 0 < top_k <= min(16, n_experts):
+            xl = torch.zeros((16, n_experts), device=device, dtype=torch.float32, requires_grad=True)
+            for b_dtype in (torch.float32, torch.bfloat16):
+                xb = torch.zeros((n_experts,), device=device, dtype=b_dtype)
+                _, xw = fused_sigmoid_biased_topk(xl, xb, top_k, norm_topk, 1.0)
+                torch.autograd.grad(xw.sum(), [xl])
 
 
 def apply_nemotron_h_patches() -> None:

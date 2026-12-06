@@ -188,9 +188,28 @@ class GradientSyncMixin:
             else:
                 expert_all = cached[2]
             expert_grads = [p.grad for p in expert_all if p.requires_grad and p.grad is not None]
+            self._deferred_expert_divisor = None
             if expert_grads and expert_divisor != 1:
                 if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
-                    torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
+                    inv_div = 1.0 / expert_divisor
+                    opt = getattr(self, "optimizer", None)
+                    opt = getattr(opt, "optimizer", opt)
+                    if (
+                        opt is not None
+                        and hasattr(opt, "defer_param_grad_scale")
+                        and all(g.is_cuda for g in expert_grads)
+                    ):
+                        expert_with_grad_ids = frozenset(
+                            id(p) for p in expert_all if p.requires_grad and p.grad is not None
+                        )
+                        stepped_ids = {id(p) for group in opt.param_groups for p in group["params"]}
+                        if expert_with_grad_ids <= stepped_ids:
+                            # Power-of-two scale is an exact exponent shift, so folding into AdamWBF16.step() matches
+                            # in-place _foreach_mul_ bit-for-bit while saving a full HBM read+write of expert grads.
+                            opt.defer_param_grad_scale(expert_with_grad_ids, inv_div)
+                            self._deferred_expert_divisor = (self.state, self.state.global_step, float(expert_divisor))
+                            return
+                    torch._foreach_mul_(expert_grads, inv_div)
                 else:
                     for grad in expert_grads:
                         grad.div_(expert_divisor)

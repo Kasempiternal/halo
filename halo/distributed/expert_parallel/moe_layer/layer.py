@@ -56,6 +56,8 @@ class EPMoELayerBase(
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
     # Whether this family opts into side-stream overlap of its shared expert with DeepEP dispatch at ep_size > 1.
     _PREFER_SHARED_OVERLAP: ClassVar[bool] = False
+    # True when ``_dispatch_compute_combine`` accepts the internal ``_before_combine`` launch callback.
+    _ACCEPTS_BEFORE_COMBINE: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -286,8 +288,10 @@ class EPMoELayerBase(
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
     ) -> torch.Tensor:
-        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
+        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``. Under shared overlap, ``input_ready_evt``
+        is recorded up front and ``shared_fn()`` is queued on the side stream between ``_compute_experts`` and
+        ``combine`` so dispatch launches with zero host delay, FWD overlaps with expert compute + combine, and BWD
+        autograd runs ``combine_backward`` (higher ``seq_nr``) concurrently with ``shared_backward``."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
@@ -297,10 +301,32 @@ class EPMoELayerBase(
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
-            side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            evt = getattr(self, "_shared_input_evt", None)
+            if evt is None:
+                evt = self._shared_input_evt = torch.cuda.Event()
+            evt.record(current)
+            flat.record_stream(side)
+            shared_holder: list[torch.Tensor] = []
+
+            def _launch_shared() -> None:
+                side.wait_event(evt)
+                with torch.cuda.stream(side):
+                    shared_holder.append(shared_fn())
+
+            uses_base = (
+                type(self)._dispatch_compute_combine is EPMoELayerBase._dispatch_compute_combine
+                or self._ACCEPTS_BEFORE_COMBINE
+            )
+            if uses_base:
+                routed = self._dispatch_compute_combine(
+                    flat, experts, weights, input_dtype, _before_combine=_launch_shared
+                ).view(*orig_shape)
+            else:
+                _launch_shared()
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            if not shared_holder:
+                _launch_shared()
+            shared = shared_holder[0]
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
             return routed + shared
@@ -309,7 +335,13 @@ class EPMoELayerBase(
         return routed + shared_fn()
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        _before_combine: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
@@ -340,6 +372,9 @@ class EPMoELayerBase(
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
+
+        if _before_combine is not None:
+            _before_combine()
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)

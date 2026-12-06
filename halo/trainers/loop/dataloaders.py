@@ -303,7 +303,12 @@ class DataParallelLoaderMixin:
         return sampler
 
     def _prepare_dataloader(
-        self, dataloader: DataLoader, *, num_processes: int | None = None, process_index: int | None = None
+        self,
+        dataloader: DataLoader,
+        *,
+        num_processes: int | None = None,
+        process_index: int | None = None,
+        put_on_device: bool = True,
     ) -> DataLoader:
         """accelerate's dispatching loader slices rank 0's batches by GLOBAL rank, handing siblings and pipeline peers
         different rows, so a loader sharded fewer ways than the world never dispatches."""
@@ -329,7 +334,7 @@ class DataParallelLoaderMixin:
             num_processes=data_parallel_size,
             process_index=data_parallel_rank,
             split_batches=self.accelerator.split_batches,
-            put_on_device=True,
+            put_on_device=put_on_device,
             rng_types=self.accelerator.rng_types.copy(),
             dispatch_batches=dispatch_batches,
             even_batches=self.accelerator.even_batches,

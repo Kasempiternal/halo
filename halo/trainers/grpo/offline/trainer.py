@@ -13,6 +13,7 @@
 checkpoints them; CP owns token shards of the same rows, and every micro-batch divides by its share of the optimizer
 step's denominator."""
 
+import contextlib
 import logging
 from collections.abc import Callable
 from typing import Any, Union
@@ -55,7 +56,12 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
-from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
+from halo.trainers.grpo.logprob_scoring import (
+    LogprobScoringMixin,
+    host_row_spans,
+    row_spans_on_device,
+    validate_row_spans,
+)
 from halo.trainers.grpo.objective.advantages import GROUP_ADVANTAGE_METHODS
 from halo.trainers.grpo.objective.offline_loss import (
     LOSS_TYPES,
@@ -318,12 +324,53 @@ class OfflineGRPOTrainer(
         except ValueError:
             return
         self._packs_microbatches = True
-        self._packed_token_align = 256
+        moe_balancing = getattr(self.args, "moe_balancing", None)
+        self._packed_token_align = 256 if moe_balancing in (None, "none") else 1
         if is_global_main_process():
             logger.info(
                 f"Offline GRPO: packing {self.args.per_device_train_batch_size}-row micro-batches into document-"
                 f"isolated varlen sequences ({attn_impl}, align_to={self._packed_token_align})"
             )
+
+    def _prepare_inputs(self, inputs: dict[str, torch.Tensor | Any]) -> dict[str, torch.Tensor | Any]:
+        """Compute host row spans while attention masks are still on CPU, without mutating batch keys."""
+        cpu_table = None
+        if (
+            isinstance(inputs, dict)
+            and not self.parallelism_config.is_cp_mode
+            and self._use_chunked_grpo_logprobs
+            and "prompt_attention_mask" in inputs
+            and "completion_attention_mask" in inputs
+        ):
+            prompt_mask = inputs["prompt_attention_mask"]
+            comp_mask = inputs["completion_attention_mask"]
+            if (
+                torch.is_tensor(prompt_mask)
+                and torch.is_tensor(comp_mask)
+                and prompt_mask.device.type == "cpu"
+                and comp_mask.device.type == "cpu"
+                and prompt_mask.ndim == 2
+                and comp_mask.ndim == 2
+            ):
+                cpu_table = row_spans_on_device(torch.cat([prompt_mask, comp_mask], dim=1), comp_mask.size(1))
+        if isinstance(inputs, dict) and self.accelerator.device.type == "cuda":
+            device = self.accelerator.device
+            inputs = {
+                k: v.to(device, non_blocking=True)
+                if torch.is_tensor(v) and v.device.type == "cpu" and v.is_pinned()
+                else v
+                for k, v in inputs.items()
+            }
+        prepared = super()._prepare_inputs(inputs)
+        if cpu_table is not None and isinstance(prepared, dict):
+            pm = prepared.get("prompt_attention_mask")
+            cm = prepared.get("completion_attention_mask")
+            self._stashed_cpu_row_spans = (
+                (id(pm), id(cm), cpu_table) if torch.is_tensor(pm) and torch.is_tensor(cm) else None
+            )
+        else:
+            self._stashed_cpu_row_spans = None
+        return prepared
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -377,17 +424,26 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        stashed = getattr(self, "_stashed_cpu_row_spans", None)
+        self._stashed_cpu_row_spans = None
+        spans_ctx = contextlib.nullcontext()
+        if stashed is not None:
+            pm_id, cm_id, table = stashed
+            if id(inputs["prompt_attention_mask"]) == pm_id and id(completion_mask) == cm_id:
+                validate_row_spans(table)
+                spans_ctx = self._scoring_with_row_spans(host_row_spans(table))
+        with spans_ctx:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
-        ref_logps = None
-        if self.beta != 0.0:
-            if self._precompute_reference:
-                ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
-                if ref_logps is None:
-                    raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
-            else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
+            ref_logps = None
+            if self.beta != 0.0:
+                if self._precompute_reference:
+                    ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
+                    if ref_logps is None:
+                        raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
+                else:
+                    with torch.no_grad(), self._reference_policy() as reference:
+                        ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]

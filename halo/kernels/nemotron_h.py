@@ -1,5 +1,5 @@
-"""Fused Triton kernels for Nemotron-H: grouped gated RMSNorm (``NemotronHRMSNormGated``, supporting zero-copy strided
-``gate`` slices) and single-pass vectorized ``relu2`` (``relu(x)^2``) for MoE routed and shared experts."""
+"""Fused Triton kernels for Nemotron-H: grouped gated RMSNorm, single-pass vectorized ``relu2``, and fused
+sigmoid-biased top-k routing (forward and backward) for MoE routers."""
 
 from __future__ import annotations
 
@@ -321,3 +321,203 @@ def fused_relu2(x: torch.Tensor) -> torch.Tensor:
     if not x.is_cuda:
         return torch.relu(x).square()
     return _FusedReLU2Function.apply(x)
+
+
+# ============================================================================================================
+# Fused sigmoid + selection-bias + top-k + renormalization + scaling for single-group MoE routers (E <= 512)
+# ============================================================================================================
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _sigmoid_biased_topk_fwd_kernel(
+    logits_ptr,
+    bias_ptr,
+    idx_ptr,
+    sig_out_ptr,
+    w_ptr,
+    n_tokens,
+    stride_l,
+    scaling,
+    norm_eps,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    NORM_TOPK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= n_tokens:
+        return
+    offs_e = tl.arange(0, BLOCK_E)
+    mask_e = offs_e < NUM_EXPERTS
+    logits = tl.load(logits_ptr + row * stride_l + offs_e, mask=mask_e, other=0.0).to(tl.float32)
+    sig = tl.where(mask_e, tl.sigmoid(logits), 0.0)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_e, mask=mask_e, other=0.0).to(tl.float32)
+        sel = tl.where(mask_e, sig + bias, -float("inf"))
+    else:
+        sel = tl.where(mask_e, sig, -float("inf"))
+
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_k = offs_k < TOP_K
+    picked_idx = tl.zeros((BLOCK_K,), dtype=tl.int64)
+    picked_sig = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    sum_sig = 0.0
+    for k in tl.static_range(TOP_K):
+        max_idx = tl.argmax(sel, axis=0)
+        is_picked = offs_e == max_idx
+        s_val = tl.sum(tl.where(is_picked, sig, 0.0), axis=0)
+        sel = tl.where(is_picked, -float("inf"), sel)
+        picked_idx = tl.where(offs_k == k, max_idx.to(tl.int64), picked_idx)
+        picked_sig = tl.where(offs_k == k, s_val, picked_sig)
+        sum_sig += s_val
+
+    inv_denom = scaling / (sum_sig + norm_eps) if NORM_TOPK else scaling
+    tl.store(idx_ptr + row * TOP_K + offs_k, picked_idx, mask=mask_k)
+    tl.store(sig_out_ptr + row * TOP_K + offs_k, picked_sig, mask=mask_k)
+    tl.store(w_ptr + row * TOP_K + offs_k, picked_sig * inv_denom, mask=mask_k)
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _sigmoid_biased_topk_bwd_kernel(
+    dw_ptr,
+    idx_ptr,
+    sig_ptr,
+    dlogits_ptr,
+    n_tokens,
+    stride_dw,
+    stride_dl,
+    scaling,
+    norm_eps,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NORM_TOPK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= n_tokens:
+        return
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_k = offs_k < TOP_K
+    dw_vec = tl.load(dw_ptr + row * stride_dw + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    u_vec = tl.load(sig_ptr + row * TOP_K + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    denom = tl.sum(tl.where(mask_k, u_vec, 0.0), axis=0) + norm_eps
+    dot_gu = tl.sum(tl.where(mask_k, dw_vec * u_vec, 0.0), axis=0)
+    inv_denom = scaling / denom
+    mean_gu = dot_gu / denom
+
+    offs_e = tl.arange(0, BLOCK_E)
+    mask_e = offs_e < NUM_EXPERTS
+    row_dz = tl.zeros((BLOCK_E,), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        ik = tl.load(idx_ptr + row * TOP_K + k)
+        uk = tl.load(sig_ptr + row * TOP_K + k).to(tl.float32)
+        dwk = tl.load(dw_ptr + row * stride_dw + k).to(tl.float32)
+        duk = inv_denom * (dwk - mean_gu) if NORM_TOPK else (scaling * dwk)
+        dzk = duk * (uk * (1.0 - uk))
+        row_dz = tl.where(offs_e == ik, dzk, row_dz)
+    tl.store(dlogits_ptr + row * stride_dl + offs_e, row_dz, mask=mask_e)
+
+
+class _FusedSigmoidBiasedTopKFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        bias: torch.Tensor | None,
+        top_k: int,
+        norm_topk_prob: bool,
+        scaling: float,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits_2d = logits.contiguous() if logits.stride(-1) != 1 else logits
+        n_tokens, num_experts = logits_2d.shape
+        device = logits_2d.device
+        idx = torch.empty((n_tokens, top_k), device=device, dtype=torch.int64)
+        sig_picked = torch.empty((n_tokens, top_k), device=device, dtype=torch.float32)
+        weights = torch.empty((n_tokens, top_k), device=device, dtype=torch.float32)
+        has_bias = bias is not None
+        bias_c = bias.contiguous() if has_bias else logits_2d
+        if n_tokens > 0:
+            block_e = max(16, triton.next_power_of_2(num_experts))
+            block_k = max(16, triton.next_power_of_2(top_k))
+            _sigmoid_biased_topk_fwd_kernel[(n_tokens,)](
+                logits_2d,
+                bias_c,
+                idx,
+                sig_picked,
+                weights,
+                n_tokens,
+                logits_2d.stride(0),
+                float(scaling),
+                float(norm_eps),
+                NUM_EXPERTS=num_experts,
+                TOP_K=top_k,
+                BLOCK_E=block_e,
+                BLOCK_K=block_k,
+                HAS_BIAS=has_bias,
+                NORM_TOPK=norm_topk_prob,
+                num_warps=4 if block_e <= 512 else 8,
+            )
+        ctx.mark_non_differentiable(idx)
+        ctx.num_experts = num_experts
+        ctx.top_k = top_k
+        ctx.norm_topk_prob = norm_topk_prob
+        ctx.scaling = float(scaling)
+        ctx.norm_eps = float(norm_eps)
+        ctx.logits_dtype = logits.dtype
+        ctx.save_for_backward(idx, sig_picked)
+        return idx, weights
+
+    @staticmethod
+    def backward(ctx, _grad_idx, grad_weights: torch.Tensor):
+        idx, sig_picked = ctx.saved_tensors
+        n_tokens = idx.shape[0]
+        num_experts = ctx.num_experts
+        top_k = ctx.top_k
+        dlogits = torch.empty((n_tokens, num_experts), device=idx.device, dtype=ctx.logits_dtype)
+        if n_tokens > 0:
+            dw = grad_weights if grad_weights.stride(-1) == 1 else grad_weights.contiguous()
+            block_e = max(16, triton.next_power_of_2(num_experts))
+            block_k = max(16, triton.next_power_of_2(top_k))
+            _sigmoid_biased_topk_bwd_kernel[(n_tokens,)](
+                dw,
+                idx,
+                sig_picked,
+                dlogits,
+                n_tokens,
+                dw.stride(0),
+                dlogits.stride(0),
+                ctx.scaling,
+                ctx.norm_eps,
+                NUM_EXPERTS=num_experts,
+                TOP_K=top_k,
+                BLOCK_E=block_e,
+                BLOCK_K=block_k,
+                NORM_TOPK=ctx.norm_topk_prob,
+                num_warps=4 if block_e <= 512 else 8,
+            )
+        return dlogits, None, None, None, None, None
+
+
+def fused_sigmoid_biased_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor | None,
+    top_k: int,
+    norm_topk_prob: bool,
+    scaling: float,
+    norm_eps: float = 1e-20,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch fp32 sigmoid + selection-only bias + top-k + optional renorm + scaling (``n_group == 1``)."""
+    num_experts = logits.shape[-1]
+    if not logits.is_cuda or num_experts > 512 or top_k > 16 or top_k > num_experts:
+        scores = logits.float().sigmoid()
+        sel = scores if bias is None else scores + bias.float()
+        idx = torch.topk(sel, k=top_k, dim=-1, sorted=False)[1]
+        weights = scores.gather(1, idx)
+        if norm_topk_prob:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + norm_eps)
+        return idx, weights * scaling
+    return _FusedSigmoidBiasedTopKFunction.apply(logits, bias, top_k, norm_topk_prob, scaling, norm_eps)

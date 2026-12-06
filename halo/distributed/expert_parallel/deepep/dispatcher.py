@@ -48,10 +48,37 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _matches_zero_padded(t: torch.Tensor, buf: torch.Tensor, padded_hidden: int) -> bool:
+    return (
+        buf.is_contiguous()
+        and buf.dtype == t.dtype
+        and buf.device == t.device
+        and buf.data_ptr() == t.data_ptr()
+        and t.ndim >= 1
+        and t.stride(-1) == 1
+        and (t.ndim == 1 or t.stride(-2) == padded_hidden)
+        and buf.shape == (*t.shape[:-1], padded_hidden)
+    )
+
+
+def _wire_ready(t: torch.Tensor, dispatcher) -> torch.Tensor:
+    """Avoid an extra ``.contiguous()`` copy when ``t`` is a pre-padded ``[:, :hidden]`` view for elastic DeepEP."""
+    backend = getattr(dispatcher, "backend", None)
+    if backend is not None and getattr(backend, "_needs_pad", False):
+        padded_hidden = backend._padded_hidden
+        entry = getattr(dispatcher, "_zero_padded_buf", None)
+        if entry is not None and entry[0]._version == entry[1] and _matches_zero_padded(t, entry[0], padded_hidden):
+            return t
+        attached = getattr(t, "_halo_zero_padded_buf", None)
+        if attached is not None and _matches_zero_padded(t, attached, padded_hidden):
+            return t
+    return t.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        _wire_ready(grad_recv_x, ctx.dispatcher), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,7 +121,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = _wire_ready(x, dispatcher)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
@@ -163,6 +190,7 @@ class DeepEPDispatcher:
         self._noop = self.ep_size <= 1
         self._live = False
         self.backend: DeepEPBackend | None = None
+        self._zero_padded_buf: tuple[torch.Tensor, int] | None = None
 
         if self._noop:
             if is_global_main_process():
@@ -174,6 +202,22 @@ class DeepEPDispatcher:
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
+
+    def stash_zero_padded(self, buf: torch.Tensor) -> None:
+        """Hold one pre-padded ``[N, padded_hidden]`` buffer produced by ``_gather_reduce`` until the matching wire
+        call consumes or replaces it (survives C++ autograd wrapper round-trips across backward nodes)."""
+        self._zero_padded_buf = (buf, buf._version)
+
+    def consume_zero_padded(self, t: torch.Tensor, padded_hidden: int) -> torch.Tensor | None:
+        """Return and release the stashed zero-padded buffer if it backs ``t`` unmodified; always clears the slot."""
+        entry = self._zero_padded_buf
+        self._zero_padded_buf = None
+        if entry is not None and entry[0]._version == entry[1] and _matches_zero_padded(t, entry[0], padded_hidden):
+            return entry[0]
+        attached = getattr(t, "_halo_zero_padded_buf", None)
+        if attached is not None and _matches_zero_padded(t, attached, padded_hidden):
+            return attached
+        return None
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →

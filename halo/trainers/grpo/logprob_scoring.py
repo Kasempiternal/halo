@@ -5,7 +5,7 @@ import inspect
 import logging
 import weakref
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import ClassVar
@@ -25,9 +25,9 @@ from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
-from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
+from halo.models.introspection.module_tree import embedding_module, find_module_path
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.balancing import iter_balancing_routers
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR, iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import SegmentMarkers, segment_markers_for
 from halo.runtime.collectives import barrier
@@ -393,6 +393,39 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
         return logps, entropies, torch.cat(term_values) if term is not None else None
 
+    def _effective_packed_token_align(self, unwrapped_model) -> int:
+        """Disable isolated tail padding when any router counts expert load or captures/replays routing, so dummy tail
+        tokens never pollute balancing histograms or replay indices."""
+        align_to = self._packed_token_align
+        if align_to <= 1:
+            return 1
+        ep_cache = getattr(self, "_packed_align_ep_layers", None)
+        if ep_cache is None:
+            ep_cache = self._packed_align_ep_layers = weakref.WeakKeyDictionary()
+        try:
+            routers = ep_cache.get(unwrapped_model)
+        except TypeError:
+            routers = None
+        if routers is None:
+            routers = tuple(
+                m
+                for m in unwrapped_model.modules()
+                if hasattr(m, "_capture_routing")
+                or hasattr(m, BALANCING_BIASES_ATTR)
+                or hasattr(m, "expert_load_counter")
+            )
+            with suppress(TypeError):
+                ep_cache[unwrapped_model] = routers
+        for m in routers:
+            if (
+                getattr(m, "_capture_routing", False)
+                or getattr(m, "_forced_topk_indices", None) is not None
+                or getattr(m, BALANCING_BIASES_ATTR, None) is not None
+                or getattr(m, "expert_load_counter", None) is not None
+            ):
+                return 1
+        return align_to
+
     def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
         """All rows handed in as one flattened varlen backbone call (their ``batch_size`` chunking ignored: the caller
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
@@ -403,11 +436,23 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         markers = segment_markers_for(unwrapped_model.config)
         if not markers.cu_seq_lens and is_flash_attn_implementation(effective_attn_implementation(unwrapped_model.config)):
             markers = SegmentMarkers(seq_idx=markers.seq_idx, cu_seq_lens=True)
-        rows = build_packed_rows(input_ids, spans, widths, markers, align_to=self._packed_token_align)
+        align_to = self._effective_packed_token_align(unwrapped_model)
+        rows = build_packed_rows(input_ids, spans, widths, markers, align_to=align_to)
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        head_inputs = head.head_inputs(hidden)
+        n_real = targets.size(0)
+        if align_to > 1 and targets.dim() == 1 and not compute_entropy and n_real > 0:
+            pad = (-n_real) % align_to
+            if pad:
+                # Zero-padded rows are sliced off before the loss, so their upstream gradient is identically zero and
+                # they contribute nothing to grad_hidden, grad_weight or grad_bias while quantizing head GEMM shapes.
+                head_inputs = tuple(F.pad(x, (0, 0, 0, pad)) for x in head_inputs)
+                targets = F.pad(targets, (0, pad), value=0)
+        logps, entropies = head.logprobs(head_inputs, targets, self.temperature, compute_entropy)
+        if logps.size(0) != n_real:
+            logps = logps[:n_real]
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
@@ -416,7 +461,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._resolved_hidden_backbone(unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,
@@ -497,16 +542,29 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return self._resolve_output_embedding(unwrapped_model).projector()
 
     def _resolve_output_embedding(self, unwrapped_model) -> OutputEmbedding:
-        """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
-        ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
-        drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
+        """Resolved once per model, keyed weakly on ``unwrapped_model`` (and its unwrapped base) to avoid walking the
+        module tree on every step. Raises on a PEFT layer on the head that ``HeadProjector`` does not reproduce."""
         embeddings = getattr(self, "_output_embeddings", None)
         if embeddings is None:
             embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
+        try:
+            cached = embeddings.get(unwrapped_model)
+        except TypeError:
+            cached = None
+        if cached is not None:
+            return cached
+        base = base_transformers_model(unwrapped_model)
+        try:
+            resolved = embeddings.get(base)
+        except TypeError:
+            resolved = None
+        if resolved is None:
+            resolved = resolve_output_embedding(base, self._head_transform(base))
+            with suppress(TypeError):
+                embeddings[base] = resolved
+        with suppress(TypeError):
+            embeddings[unwrapped_model] = resolved
+        return resolved
 
 
 def _tp_gathered_output_head(model) -> torch.nn.Module | None:

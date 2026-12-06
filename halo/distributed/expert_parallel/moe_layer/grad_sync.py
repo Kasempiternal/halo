@@ -47,7 +47,10 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
 
 def _finish_pending_reduce(pending: _PendingReduce) -> None:
     pending.work.wait()
-    pending.buf.div_(pending.divisor)
+    if pending.divisor > 0 and (pending.divisor & (pending.divisor - 1)) == 0:
+        pending.buf.mul_(1.0 / pending.divisor)
+    else:
+        pending.buf.div_(pending.divisor)
     if pending.buf is not pending.flat:
         pending.flat.copy_(pending.buf)
     if len(pending.params) == 1:
@@ -131,9 +134,25 @@ class EPGradSyncMixin:
     ep_config: EPConfig
     _grad_sync_hooks: list
 
+    def _clear_dp_average_grad_hooks(self) -> None:
+        """Remove every post-accumulate grad hook currently registered on this layer."""
+        for handle in self._grad_sync_hooks:
+            handle.remove()
+        self._grad_sync_hooks.clear()
+
     def reattach_dp_average_grad_hooks(self) -> int:
-        """Hook the trainable router/replicated params again for PEFT ``modules_to_save``, which trains a copy the
-        construction hooks never saw; returns how many."""
+        """Remove existing hooks and re-hook trainable router/replicated params idempotently (e.g., for PEFT
+        ``modules_to_save``, which trains a copy the construction hooks never saw); returns how many."""
+        peers = getattr(self, "_grad_sync_bucket_peers", ())
+        if peers:
+            # Detach the whole multi-layer bucket so no peer waits in a coalescer whose parameter was re-hooked.
+            for peer in peers:
+                peer._grad_sync_bucket_peers = ()
+                peer._clear_dp_average_grad_hooks()
+                if peer is not self:
+                    peer._hook_dp_averaged_params()
+        else:
+            self._clear_dp_average_grad_hooks()
         return self._hook_dp_averaged_params()
 
     def synced_trainable_param_ids(self) -> set:
@@ -180,3 +199,62 @@ class EPGradSyncMixin:
         router = self._live_router_module()
         router_params = list(router.named_parameters()) if router is not None else []
         return router_params + self.replicated_named_params()
+
+
+def coalesce_ep_layer_grad_hooks(model: torch.nn.Module, layers_per_bucket: int = 5) -> int:
+    """Re-bucket consecutive same-group EP layers' replicated post-accumulate grad hooks into multi-layer
+    ``_LayerGradCoalescer`` buckets, amortizing NCCL all-reduce latency across ``layers_per_bucket`` layers while
+    keeping per-layer init hooks intact for standalone unit tests. Returns the number of multi-layer buckets built."""
+    if layers_per_bucket <= 1:
+        return 0
+    eligible = [
+        module
+        for module in model.modules()
+        if isinstance(module, EPGradSyncMixin)
+        and module.ep_config.uses_backward_grad_hooks
+        and module.ep_config.has_grad_sync_peers
+    ]
+    if len(eligible) <= 1:
+        return 0
+
+    runs: list[list[EPGradSyncMixin]] = []
+    prev_key = None
+    for layer in eligible:
+        cfg = layer.ep_config
+        key = (cfg.stage_world_size, id(cfg.dp_scope_group), cfg.fp32_grad_reduce)
+        if runs and key == prev_key:
+            runs[-1].append(layer)
+        else:
+            runs.append([layer])
+            prev_key = key
+
+    buckets_built = 0
+    for run in runs:
+        for start in range(0, len(run), layers_per_bucket):
+            chunk = run[start : start + layers_per_bucket]
+            if len(chunk) <= 1:
+                continue
+            by_dtype: dict[torch.dtype, list[tuple[EPGradSyncMixin, torch.nn.Parameter]]] = defaultdict(list)
+            for layer in chunk:
+                for _, param in layer._dp_averaged_named_params():
+                    if param.requires_grad:
+                        by_dtype[param.dtype].append((layer, param))
+            if not by_dtype:
+                continue
+            peers = tuple(chunk)
+            for layer in chunk:
+                layer._clear_dp_average_grad_hooks()
+                layer._grad_sync_bucket_peers = peers
+            cfg = chunk[0].ep_config
+            divisor, group, fp32 = cfg.stage_world_size, cfg.dp_scope_group, cfg.fp32_grad_reduce
+            for owned_params in by_dtype.values():
+                params = [param for _, param in owned_params]
+                coalescer = _LayerGradCoalescer(params, divisor, group, fp32)
+                for idx, (owner, param) in enumerate(owned_params):
+                    def _make_hook(c: _LayerGradCoalescer, i: int):
+                        def _hook(_p):
+                            c.on_grad(i, _inflight_router_reduces)
+                        return _hook
+                    owner._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(_make_hook(coalescer, idx)))
+            buckets_built += 1
+    return buckets_built
