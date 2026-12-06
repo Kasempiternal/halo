@@ -21,6 +21,7 @@ from transformers.loss import loss_utils
 
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -247,6 +248,26 @@ def _fused_causal_lm_loss(
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
     fused_hidden_states = transform.scale_hidden(hidden_states)
+    if (
+        fused_hidden_states.is_cuda
+        and model.lm_head.weight.is_cuda
+        and env_flag("HALO_MASKED_SOFTCAP_CE", True)
+        and not kwargs.get("label_smoothing", 0.0)
+        and kwargs.get("reduction", "mean") == "mean"
+        and kwargs.get("z_loss_weight", 0.0) == 0.0
+        and kwargs.get("lse_square_scale", 0.0) == 0.0
+    ):
+        loss, token_accuracy = fused_masked_softcap_ce(
+            fused_hidden_states,
+            model.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            logit_scale=transform.logit_scale,
+            softcap=transform.softcap,
+            ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+        )
+        return loss, token_accuracy
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     vocab_size, hidden_size = model.lm_head.weight.shape
