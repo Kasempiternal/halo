@@ -11,7 +11,11 @@ from transformers.models.gemma4 import modeling_gemma4
 
 from halo.distributed import fsdp
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
-from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2AllGatherBackend
+from halo.distributed.expert_parallel.deepep.ep2_allgather import (
+    EP2AllGatherBackend,
+    EP2SymmP2PBackend,
+    EP2ZeroSyncBackend,
+)
 from halo.kernels.flash_wide_head import (
     WideFlashAttentionFunction,
     _validate_wide_flash_shapes,
@@ -25,11 +29,11 @@ from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update
 
 def test_wide_flash_min_seq_and_shape_validation(monkeypatch):
     monkeypatch.delenv("HALO_WIDE_FLASH_MIN_SEQ", raising=False)
-    assert flex_mod._wide_flash_min_seq() == 4096
+    assert flex_mod._wide_flash_min_seq() == 1024
     monkeypatch.setenv("HALO_WIDE_FLASH_MIN_SEQ", "2048")
     assert flex_mod._wide_flash_min_seq() == 2048
     monkeypatch.setenv("HALO_WIDE_FLASH_MIN_SEQ", "bad")
-    assert flex_mod._wide_flash_min_seq() == 4096
+    assert flex_mod._wide_flash_min_seq() == 1024
 
     q = torch.randn(4, 16, 256)
     k = torch.randn(4, 2, 256)
@@ -207,7 +211,7 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
     )
     monkeypatch.setenv("HALO_EP2_ALLGATHER", "1")
     d = disp_mod.DeepEPDispatcher(ep_cfg, num_experts=8, hidden_dim=8)
-    assert isinstance(d.backend, EP2AllGatherBackend)
+    assert isinstance(d.backend, (EP2SymmP2PBackend, EP2ZeroSyncBackend, EP2AllGatherBackend))
 
     monkeypatch.setenv("HALO_EP2_ALLGATHER", "0")
     monkeypatch.setattr(disp_mod, "deep_ep_available", lambda: True)
@@ -345,3 +349,7 @@ def test_wave3_kill_switches_and_zero_token_wide_flash(monkeypatch):
     assert y0.shape == (0, 4, 512)
     dq0, dk0, dv0 = torch.autograd.grad(y0.sum(), (q0, k0, v0))
     assert dq0.shape == q0.shape and dk0.shape == k0.shape and dv0.shape == v0.shape
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

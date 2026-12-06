@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
@@ -87,3 +88,7 @@ def test_fused_grouped_moe_empty_dispatch_and_eligibility_guards():
     assert not dummy._can_use_fused_grouped_moe(torch.device("cpu"), torch.bfloat16)
     dummy.fp32_experts = True
     assert not dummy._can_use_fused_grouped_moe(torch.device("cuda", 0), torch.bfloat16)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

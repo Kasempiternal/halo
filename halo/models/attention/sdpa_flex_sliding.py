@@ -12,7 +12,7 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.flash_wide_head import WIDE_FLASH_HEAD_DIM, warm_wide_flash_kernels, wide_flash_attention
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
@@ -174,10 +174,15 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
     return documents
 
 
-@functools.lru_cache(maxsize=1)
-def _cached_flash_sliding_varlen_fn() -> tuple | None:
-    """Resolve the fastest installed Flash varlen kernel for sliding-window GQA on CUDA, or ``None`` if unavailable."""
-    candidates = ("flash_attention_3", "flash_attention_2") if is_hopper_gpu() else ("flash_attention_2",)
+@functools.lru_cache(maxsize=4)
+def _cached_flash_sliding_varlen_fn(preferred: str = "auto") -> tuple | None:
+    """Resolve the requested Flash varlen kernel for sliding-window GQA on CUDA, or ``None`` if unavailable."""
+    if preferred == "fa2":
+        candidates: tuple[str, ...] = ("flash_attention_2",)
+    elif preferred == "fa3":
+        candidates = ("flash_attention_3",)
+    else:
+        candidates = ("flash_attention_3", "flash_attention_2") if is_hopper_gpu() else ("flash_attention_2",)
     for impl in candidates:
         try:
             fn = flash_kernel(impl, varlen=True)
@@ -185,14 +190,26 @@ def _cached_flash_sliding_varlen_fn() -> tuple | None:
         except (ImportError, Exception):
             continue
         if "window_size" in params and "softmax_scale" in params:
-            return fn, "deterministic" in params
+            try:
+                dense_fn = flash_kernel(impl, varlen=False)
+                dense_params = inspect.signature(dense_fn).parameters
+                if not ("window_size" in dense_params and "softmax_scale" in dense_params):
+                    dense_fn = None
+            except (ImportError, Exception):
+                dense_fn = None
+            return fn, dense_fn, "deterministic" in params
     return None
 
 
 def _resolve_flash_sliding_varlen_fn() -> tuple | None:
-    if not env_flag("HALO_FLASH_SLIDING", True):
+    raw = (env_str("HALO_FLASH_SLIDING") or "").strip().lower()
+    if raw in ("fa2", "2"):
+        return _cached_flash_sliding_varlen_fn("fa2")
+    if raw in ("fa3", "3"):
+        return _cached_flash_sliding_varlen_fn("fa3")
+    if not env_flag("HALO_FLASH_SLIDING", False):
         return None
-    return _cached_flash_sliding_varlen_fn()
+    return _cached_flash_sliding_varlen_fn("auto")
 
 
 def sliding_causal_documents(attention_mask: torch.Tensor, sliding_window: int) -> tuple[torch.Tensor, int] | None:
@@ -236,15 +253,36 @@ def _flash_sliding_attention(
     sliding_window: int,
     resolved: tuple,
 ) -> torch.Tensor:
-    """Native-GQA varlen FlashAttention sliding window; returns ``[B, S, H, D]``."""
-    fn, has_deterministic = resolved
+    """Native-GQA FlashAttention sliding window (dense when uniform single-doc rows, else varlen); returns ``[B, S, H, D]``."""
+    if len(resolved) == 3:
+        fn, dense_fn, has_deterministic = resolved
+    else:
+        fn, has_deterministic = resolved
+        dense_fn = None
     batch, heads, seq, dim = query.shape
     cu_seqlens, max_len = documents
     query, key, value = to_autocast_dtype(query, key, value)
+    extra = {"deterministic": torch.are_deterministic_algorithms_enabled()} if has_deterministic else {}
+    if dense_fn is not None and cu_seqlens.numel() == batch + 1 and max_len == seq:
+        qd = query.transpose(1, 2).contiguous()
+        kd = key.transpose(1, 2).contiguous()
+        vd = value.transpose(1, 2).contiguous()
+        with torch.autocast(query.device.type, enabled=False):
+            out = dense_fn(
+                qd,
+                kd,
+                vd,
+                softmax_scale=scaling,
+                causal=True,
+                window_size=(sliding_window - 1, 0),
+                **extra,
+            )
+        if isinstance(out, tuple):
+            out = out[0]
+        return out
     q = query.transpose(1, 2).reshape(batch * seq, heads, dim).contiguous()
     k = key.transpose(1, 2).reshape(batch * seq, key.shape[1], dim).contiguous()
     v = value.transpose(1, 2).reshape(batch * seq, value.shape[1], dim).contiguous()
-    extra = {"deterministic": torch.are_deterministic_algorithms_enabled()} if has_deterministic else {}
     with torch.autocast(query.device.type, enabled=False):
         out = fn(
             q,
@@ -503,7 +541,7 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
 
 
 def _wide_flash_min_seq() -> int:
-    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 4096)
+    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 1024)
 
 
 def flex_sliding_attention(
