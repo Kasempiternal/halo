@@ -207,6 +207,8 @@ def _resolve_flash_sliding_varlen_fn() -> tuple | None:
         return _cached_flash_sliding_varlen_fn("fa2")
     if raw in ("fa3", "3"):
         return _cached_flash_sliding_varlen_fn("fa3")
+    if not raw:
+        return _cached_flash_sliding_varlen_fn("fa3") if is_hopper_gpu() else None
     if not env_flag("HALO_FLASH_SLIDING", False):
         return None
     return _cached_flash_sliding_varlen_fn("auto")

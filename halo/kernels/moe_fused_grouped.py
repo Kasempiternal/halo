@@ -231,7 +231,7 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         return grad_tokens, grad_gu_w, grad_down_w, grad_w, None, None, None, None, None
 
 
-@triton.jit(do_not_specialize=["n_cap", "in_stride", "out_stride"])
+@triton.jit(do_not_specialize=["n_cap", "in_stride", "out_stride", "grid_size"])
 def _gather_rows_bounded_kernel(
     src_ptr,
     idx_ptr,
@@ -240,19 +240,38 @@ def _gather_rows_bounded_kernel(
     n_cap,
     in_stride,
     out_stride,
+    grid_size,
     HIDDEN: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ALIGNED: tl.constexpr,
 ):
-    """Gather ``out[r] = src[idx[r]]`` only for ``r < *n_valid_ptr``; tail rows exit immediately."""
-    row = tl.program_id(0).to(tl.int64)
-    n_valid = tl.load(n_valid_ptr).to(tl.int64)
-    if row >= n_valid or row >= n_cap:
-        return
-    src_row = tl.load(idx_ptr + row).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask = cols < HIDDEN
-    vals = tl.load(src_ptr + src_row * in_stride + cols, mask=mask, other=0.0)
-    tl.store(out_ptr + row * out_stride + cols, vals, mask=mask)
+    """Persistent CTA-strided gather ``out[r] = src[idx[r]]`` only for ``r < min(*n_valid_ptr, n_cap)``."""
+    pid = tl.program_id(0).to(tl.int64)
+    step = grid_size.to(tl.int64)
+    limit = tl.minimum(tl.load(n_valid_ptr).to(tl.int64), n_cap.to(tl.int64))
+    if ALIGNED:
+        in_stride = tl.multiple_of(in_stride, 8)
+        out_stride = tl.multiple_of(out_stride, 8)
+    row = pid
+    if BLOCK_H >= HIDDEN:
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < HIDDEN
+        while row < limit:
+            src_row = tl.load(idx_ptr + row).to(tl.int64)
+            vals = tl.load(src_ptr + src_row * in_stride + cols, mask=mask, other=0.0)
+            tl.store(out_ptr + row * out_stride + cols, vals, mask=mask)
+            row += step
+    else:
+        while row < limit:
+            src_row = tl.load(idx_ptr + row).to(tl.int64)
+            s_base = src_ptr + src_row * in_stride
+            o_base = out_ptr + row * out_stride
+            for start in range(0, HIDDEN, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                mask = cols < HIDDEN
+                vals = tl.load(s_base + cols, mask=mask, other=0.0)
+                tl.store(o_base + cols, vals, mask=mask)
+            row += step
 
 
 @triton.jit(do_not_specialize=["n_cap"])
@@ -387,10 +406,23 @@ def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch
             out[:n_v].copy_(src.index_select(0, idx[:n_v]))
         return out
     src_c = src if src.stride(-1) == 1 else src.contiguous()
-    block_h = 1024
-    grid = (n_cap, triton.cdiv(hidden, block_h))
-    _gather_rows_bounded_kernel[grid](
-        src_c, idx, n_valid_ptr, out, n_cap, src_c.stride(0), out.stride(0), HIDDEN=hidden, BLOCK_H=block_h, num_warps=4
+    block_h = min(4096, max(128, triton.next_power_of_2(hidden)))
+    num_warps = 8 if block_h >= 2048 else 4
+    grid_size = min(n_cap, 528)
+    aligned = (src_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
+    _gather_rows_bounded_kernel[(grid_size,)](
+        src_c,
+        idx,
+        n_valid_ptr,
+        out,
+        n_cap,
+        src_c.stride(0),
+        out.stride(0),
+        grid_size,
+        HIDDEN=hidden,
+        BLOCK_H=block_h,
+        ALIGNED=aligned,
+        num_warps=num_warps,
     )
     return out
 

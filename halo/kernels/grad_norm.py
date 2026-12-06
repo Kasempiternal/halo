@@ -132,6 +132,7 @@ def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor]) -> torch.Tensor | None:
         ALIGNED=all_aligned,
         ELEM_ALIGN=elem_align,
         num_warps=8,
+        maxnreg=32,
     )
     ev = slot[0]
     if ev is None:

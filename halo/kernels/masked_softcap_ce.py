@@ -18,7 +18,7 @@ LABEL_IGNORE_INDEX = -100
 _DEFAULT_CHUNK_ROWS = 4096
 _DEFAULT_CE_BLOCK_SIZE = 16384
 _DEFAULT_CE_NUM_WARPS = 32
-_TIGHT_VRAM_BYTES = 4 * 1024 * 1024 * 1024
+_TIGHT_VRAM_BYTES = 8 * 1024 * 1024 * 1024
 _SCALE_CAST_BLOCK_SIZE = 4096
 
 
@@ -709,14 +709,17 @@ def _resolve_denom(
     return None, 1.0 / max(float(n_valid), 1.0)
 
 
-def _chunk_rows(n_valid: int, chunk_size: int | None, vocab_size: int, element_size: int) -> int:
+def _chunk_rows(
+    n_valid: int, chunk_size: int | None, vocab_size: int, element_size: int, reserve_bytes: int = 0
+) -> int:
     if chunk_size is not None and chunk_size > 0:
         return min(n_valid, int(chunk_size))
     budget_bytes = 2 * 1024 * 1024 * 1024
     if torch.cuda.is_available():
         free_bytes, _ = torch.cuda.mem_get_info()
-        if free_bytes < _TIGHT_VRAM_BYTES:
-            budget_bytes = max(256 * 1024 * 1024, min(budget_bytes, free_bytes // 3))
+        avail = max(0, free_bytes - reserve_bytes)
+        if avail < _TIGHT_VRAM_BYTES:
+            budget_bytes = max(256 * 1024 * 1024, min(budget_bytes, avail // 3))
     max_rows = max(128, budget_bytes // max(1, vocab_size * max(1, element_size)))
     if max_rows >= 256:
         max_rows = (max_rows // 64) * 64
@@ -987,10 +990,11 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
             ctx.cap_val = cap_val
             ctx.inv_cap_val = inv_cap_val
         else:
-            chunk = _chunk_rows(n_valid, chunk_size, vocab_size, h_valid.element_size())
+            accum_dtype = dw_accum_dtype if dw_accum_dtype is not None else weight.dtype
+            dw_bytes = vocab_size * H * (4 if accum_dtype == torch.float32 else 2) if needs_w else 0
+            chunk = _chunk_rows(n_valid, chunk_size, vocab_size, h_valid.element_size(), reserve_bytes=dw_bytes)
             dh_valid = torch.empty((n_valid, H), device=device, dtype=weight.dtype) if needs_dh_valid else None
             dw = None
-            accum_dtype = dw_accum_dtype if dw_accum_dtype is not None else weight.dtype
 
             loss_sum = hidden.new_zeros((), dtype=torch.float32)
             correct_sum = hidden.new_zeros((), dtype=torch.int64)

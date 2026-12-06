@@ -241,7 +241,10 @@ def test_masked_softcap_ce_and_gemma4_fusions_cpu_parity():
 
 
 def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch):
+    monkeypatch.setenv("HALO_FLASH_SLIDING", "0")
+    assert flex_mod._resolve_flash_sliding_varlen_fn() is None
     monkeypatch.delenv("HALO_FLASH_SLIDING", raising=False)
+    monkeypatch.setattr(flex_mod, "is_hopper_gpu", lambda: False)
     assert flex_mod._resolve_flash_sliding_varlen_fn() is None
 
     ep_cfg = SimpleNamespace(

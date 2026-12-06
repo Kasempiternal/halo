@@ -169,7 +169,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
 | `HALO_FAST_MODEL_TRAIN` | `1` | `0` disables caching the `model.train()` recursion guard on the trainer step path. |
-| `HALO_FLASH_SLIDING` | `0` | Sliding-window attention override on `sdpa_flex_sliding`: `0` keeps FlexAttention for exact baseline parity; `fa2`, `fa3`, or `1` routes causal sliding-window layers to FlashAttention. |
+| `HALO_FLASH_SLIDING` | `fa3` on Hopper, else `0` | Sliding-window attention override on `sdpa_flex_sliding`: defaults to `fa3` on Hopper GPUs (else FlexAttention); `0` forces FlexAttention and `fa2`/`fa3`/`1` selects a specific FlashAttention kernel. |
+| `HALO_FSDP_UNIT_MB` | `512` | Target ZeRO-2 shard-group byte budget (MiB, capped at 10 layers/unit) when grouping small non-expert layers on EP-sharded MoE models; `0` keeps the fixed 2-layer default. |
 | `HALO_FSDP_SKIP_TEXT_GRAD_AGREE` | `1` | `0` disables skipping repeated FSDP2 unsharded-grad presence all-reduces on verified pure text-only steps. |
 | `HALO_FUSED_GEMMA4_ROPE` | `1` | `0` disables the standalone fused Gemma 4 RoPE Triton kernel fallback. |
 | `HALO_FUSED_GROUPED_MOE` | `1` | `0` disables the fused grouped-MoE Triton forward/backward path (`FusedGroupedMoEFunction` / `FusedGroupedMoEStaticCapFunction`). |

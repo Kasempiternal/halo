@@ -24,7 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+_MAX_ZERO2_UNIT_LAYERS = 10
+_DEFAULT_ZERO2_UNIT_MB = 512
 
 
 class IdentityParamSet:
@@ -217,6 +219,33 @@ def _layer_units(
             units.append([index])
             unit_dtypes = dtypes
     return units
+
+
+def _effective_zero2_layers_per_unit(
+    trunk: Sequence[nn.Module],
+    splits: list[list[nn.Module]],
+    left_out: list["IdentityParamSet"],
+    has_ignored: bool,
+) -> int:
+    """Expand ZeRO-2 unit size up to ``HALO_FSDP_UNIT_MB`` on EP-sharded MoE models whose non-expert layers are small."""
+    unit_mb = env_non_negative_int("HALO_FSDP_UNIT_MB", _DEFAULT_ZERO2_UNIT_MB)
+    if not (has_ignored and unit_mb > 0 and len(trunk) >= 6):
+        return LAYERS_PER_UNIT
+    sample_bytes = 0
+    for idx, layer in enumerate(trunk):
+        in_split = IdentityParamSet(p for module in splits[idx] for p in module.parameters())
+        layer_bytes = sum(
+            p.numel() * p.element_size()
+            for p in layer.parameters()
+            if p.requires_grad and p not in left_out[idx] and p not in in_split
+        )
+        if layer_bytes > 0:
+            sample_bytes = layer_bytes
+            break
+    if sample_bytes <= 0:
+        return LAYERS_PER_UNIT
+    budget_bytes = unit_mb * 1024 * 1024
+    return max(LAYERS_PER_UNIT, min(_MAX_ZERO2_UNIT_LAYERS, budget_bytes // sample_bytes))
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
@@ -512,7 +541,12 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        if layers_per_unit is not None:
+            per_unit = layers_per_unit
+        elif reshard_after_forward:
+            per_unit = 1
+        else:
+            per_unit = _effective_zero2_layers_per_unit(trunk, splits, left_out, bool(ignored_params))
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
@@ -534,13 +568,14 @@ def apply_fsdp2_per_layer(
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        prefetch_k = 1 if per_unit >= 4 else 2
         for idx, prev_head in enumerate(unit_heads[:-1]):
             if isinstance(prev_head, FSDPModule):
-                ahead = [m for m in unit_heads[idx + 1 : idx + 3] if isinstance(m, FSDPModule)]
+                ahead = [m for m in unit_heads[idx + 1 : idx + 1 + prefetch_k] if isinstance(m, FSDPModule)]
                 if ahead:
                     prev_head.set_modules_to_forward_prefetch(ahead)
         if unit_heads and isinstance(embed_backbone, FSDPModule):
-            ahead = [m for m in unit_heads[:2] if isinstance(m, FSDPModule)]
+            ahead = [m for m in unit_heads[:prefetch_k] if isinstance(m, FSDPModule)]
             if ahead:
                 embed_backbone.set_modules_to_forward_prefetch(ahead)
         if split_off and is_global_main_process():
