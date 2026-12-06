@@ -3,6 +3,7 @@ rank-synchronized memory-budgeted selective gradient checkpointing."""
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.nemotron_h import fused_relu2
 from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.introspection.module_tree import backbone_with_layers
 from halo.models.moe.family_specs import NEMOTRON_H
 
 # Conservative per-token marginal saved activation bytes per Nemotron-H block kind (includes 1.35x EP imbalance cushion).
@@ -210,8 +212,11 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
     # Reserve for unallocated step-1 gradients and Adam moments using local shard sizes (FSDP2 DTensor safe).
     cached_floor: int | None = getattr(module, "_nemotron_static_floor", None)
     if cached_floor is None:
-        weight_bytes = sum(_local_param_bytes(p) for p in module.parameters() if p.is_cuda)
-        trainable_bytes = sum(_local_param_bytes(p) for p in module.parameters() if p.is_cuda and p.requires_grad)
+        root_ref = getattr(module, "_nemotron_root_ref", None)
+        root = root_ref() if callable(root_ref) else None
+        param_owner = root if root is not None else module
+        weight_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda)
+        trainable_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda and p.requires_grad)
         cached_floor = weight_bytes + 4 * trainable_bytes
         module._nemotron_static_floor = cached_floor
     static_bytes = max(alloc_bytes, cached_floor)
@@ -229,9 +234,14 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
 
 
 def register_nemotron_selective_checkpointing(model: nn.Module) -> None:
-    """Install the rank-synchronized selective-GC pre-hook on a Nemotron-H EP model. Idempotent."""
+    """Install the rank-synchronized selective-GC pre-hook on a Nemotron-H EP backbone. Idempotent.
+
+    Hooks the layer-bearing backbone rather than the outer CausalLM wrapper so both standard forwards and hidden-state
+    trainers that enter the backbone directly (chunked GRPO / distillation) fire the planner."""
     if not any(isinstance(m, EPNemotronHMoELayer) for m in model.modules()):
         return
-    if _selective_gc_pre_hook in model._forward_pre_hooks.values():
+    target = backbone_with_layers(model) or model
+    target._nemotron_root_ref = weakref.ref(model)
+    if _selective_gc_pre_hook in target._forward_pre_hooks.values():
         return
-    model.register_forward_pre_hook(_selective_gc_pre_hook, with_kwargs=True)
+    target.register_forward_pre_hook(_selective_gc_pre_hook, with_kwargs=True)

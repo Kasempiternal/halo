@@ -17,7 +17,7 @@ from halo.data.vlm_detection import reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
-    default_padded_attn_implementation,
+    default_offline_grpo_attn_implementation,
     load_export_processor,
     load_model_and_tokenizer,
     log_model_info,
@@ -116,9 +116,12 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    # Multi-row chunked runs pack into document-isolated varlen FlashAttention when supported; else padded default.
+    requested_attn = default_offline_grpo_attn_implementation(
+        model_config,
+        offline_grpo_config,
+        sinks_reset=args.reset_sinks,
+        parallelism_config=parallelism_config,
     )
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn

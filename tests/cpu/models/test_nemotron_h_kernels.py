@@ -1,19 +1,25 @@
 #!/usr/bin/env python
 """CPU contract tests for Nemotron-H fused kernels (grouped gated RMSNorm, ReLU2) and patch guards."""
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import NemotronHConfig
+from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.distributed.expert_parallel.families.nemotron_h import (
     EPNemotronHMoELayer,
     _is_nemotron_block,
     _local_param_bytes,
+    _selective_gc_pre_hook,
     plan_nemotron_selective_checkpointing,
+    register_nemotron_selective_checkpointing,
 )
+from halo.entrypoints.model_setup import default_offline_grpo_attn_implementation
 from halo.kernels.moe_permute import pad_hidden_width
 from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated
 from halo.models.families.nemotron_h import (
@@ -21,6 +27,7 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_RMS_NORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.parallelism import single_process_ep_config
 
@@ -144,6 +151,104 @@ def test_pad_hidden_width_cpu_zero_pads_tail():
     assert torch.equal(y[:, :13], x)
     assert torch.all(y[:, 13:] == 0)
     assert pad_hidden_width(x, 13) is x
+
+
+def test_register_selective_checkpointing_hooks_backbone():
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    model = NemotronHForCausalLM(cfg).cpu()
+    ep_cfg = single_process_ep_config(cfg.n_routed_experts)
+    for layer in model.model.layers:
+        if type(layer.mixer).__name__ == "NemotronHMoE":
+            layer.mixer = EPNemotronHMoELayer(layer.mixer, ep_cfg).cpu()
+
+    register_nemotron_selective_checkpointing(model)
+    assert _selective_gc_pre_hook in model.model._forward_pre_hooks.values()
+    assert _selective_gc_pre_hook not in model._forward_pre_hooks.values()
+    assert model.model._nemotron_root_ref() is model
+    # Idempotent second registration.
+    n_hooks = len(model.model._forward_pre_hooks)
+    register_nemotron_selective_checkpointing(model)
+    assert len(model.model._forward_pre_hooks) == n_hooks
+
+
+def test_offline_grpo_packed_scoring_matches_padded_on_nemotron_h():
+    apply_nemotron_h_patches()
+    cfg = NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "_attn_implementation": "eager"})
+    torch.manual_seed(7)
+    model_pad = NemotronHForCausalLM(cfg).float().train()
+    model_pack = NemotronHForCausalLM(cfg).float().train()
+    model_pack.load_state_dict(model_pad.state_dict())
+
+    prompts, comps = (4, 2, 6), (5, 3, 2)
+    max_p, max_c = max(prompts), max(comps)
+    ids = torch.zeros(len(prompts), max_p + max_c, dtype=torch.long)
+    mask = torch.zeros_like(ids)
+    for i, (p_len, c_len) in enumerate(zip(prompts, comps, strict=True)):
+        toks = torch.randint(1, cfg.vocab_size, (p_len + c_len,))
+        ids[i, max_p - p_len : max_p + c_len] = toks
+        mask[i, max_p - p_len : max_p + c_len] = 1
+    comp_mask = mask[:, -max_c:]
+
+    def _make_trainer(model, packed: bool) -> OfflineGRPOTrainer:
+        t = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
+        t.model = model
+        t._use_chunked_grpo_logprobs = True
+        t._packs_microbatches = packed
+        t.temperature = 1.0
+        t.accelerator = SimpleNamespace(unwrap_model=lambda m, **kw: m)
+        return t
+
+    logps_pad = _make_trainer(model_pad, False)._get_per_token_logps(model_pad, ids, mask, max_c)
+    logps_pack = _make_trainer(model_pack, True)._get_per_token_logps(model_pack, ids, mask, max_c)
+    torch.testing.assert_close(logps_pack * comp_mask, logps_pad * comp_mask, atol=1e-4, rtol=1e-4)
+
+    (logps_pad * comp_mask).sum().backward()
+    (logps_pack * comp_mask).sum().backward()
+    for (n1, p1), (n2, p2) in zip(model_pad.named_parameters(), model_pack.named_parameters(), strict=True):
+        assert n1 == n2
+        if p1.grad is not None or p2.grad is not None:
+            torch.testing.assert_close(p2.grad, p1.grad, atol=1e-3, rtol=1e-3, msg=n1)
+
+
+def test_default_offline_grpo_attn_prefers_flash_for_packable_nemotron_h():
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    model_cfg = SimpleNamespace(attn_implementation=None)
+    p_cfg = SimpleNamespace(is_cp_mode=False, is_pp_mode=False)
+
+    with (
+        patch("halo.entrypoints.model_setup.torch.cuda.is_available", return_value=True),
+        patch("halo.entrypoints.model_setup.preferred_flash_impl", return_value="flash_attention_3"),
+    ):
+        assert (
+            default_offline_grpo_attn_implementation(
+                model_cfg,
+                SimpleNamespace(use_chunked_grpo_logprobs=True, per_device_train_batch_size=8),
+                sinks_reset=True,
+                parallelism_config=p_cfg,
+                checkpoint_config=cfg,
+            )
+            is None
+        )
+        assert (
+            default_offline_grpo_attn_implementation(
+                model_cfg,
+                SimpleNamespace(use_chunked_grpo_logprobs=True, per_device_train_batch_size=1),
+                sinks_reset=True,
+                parallelism_config=p_cfg,
+                checkpoint_config=cfg,
+            )
+            == "sdpa"
+        )
+        assert (
+            default_offline_grpo_attn_implementation(
+                model_cfg,
+                SimpleNamespace(use_chunked_grpo_logprobs=False, per_device_train_batch_size=8),
+                sinks_reset=True,
+                parallelism_config=p_cfg,
+                checkpoint_config=cfg,
+            )
+            == "sdpa"
+        )
 
 
 if __name__ == "__main__":

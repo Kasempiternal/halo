@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -77,6 +78,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -290,6 +292,7 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._configure_packed_microbatches()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -297,6 +300,29 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _configure_packed_microbatches(self) -> None:
+        """Pack multi-row chunked training batches into one document-isolated varlen sequence when the model and
+        attention backend isolate documents without changing the objective."""
+        if (
+            not self._use_chunked_grpo_logprobs
+            or self.parallelism_config.is_cp_mode
+            or self._pp_runner is not None
+            or self.args.per_device_train_batch_size <= 1
+        ):
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        attn_impl = effective_attn_implementation(getattr(unwrapped, "config", None))
+        try:
+            reject_unpackable_model(unwrapped, attn_impl)
+        except ValueError:
+            return
+        self._packs_microbatches = True
+        if is_global_main_process():
+            logger.info(
+                f"Offline GRPO: packing {self.args.per_device_train_batch_size}-row micro-batches into document-"
+                f"isolated varlen sequences ({attn_impl})"
+            )
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's

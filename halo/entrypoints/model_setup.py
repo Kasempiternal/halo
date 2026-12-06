@@ -40,8 +40,8 @@ from halo.model_loading.tokenizer_setup import (
     configure_run_tokenizer,
     reject_dropped_chat_template,
 )
-from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, uses_gpt_oss_sinks
+from halo.models.attention.layout import compressed_layer_types, has_gated_delta_net_layers
 from halo.models.attention.selection import (
     FA4_DEDICATED_HEAD_DIM,
     FLASH_ATTENTION_DETERMINISTIC_ENV,
@@ -50,13 +50,21 @@ from halo.models.attention.selection import (
     fa4_varlen_refusal,
     flash_attention_2_in_place_of_fa4,
     flash_attention_deterministic,
+    has_head_dim_beyond_flash,
     is_fa4_demoted_by_determinism,
     preferred_flash_impl,
+    remote_code_flash_loses_window,
     uses_fa4_dedicated_head_dim,
 )
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
+from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.mtp.spec import MtpHeadRequest
+from halo.models.segment_markers import (
+    GDN_SEGMENT_AWARE_BACKENDS,
+    find_unmarked_sequence_mixer,
+    has_dense_packing_leak,
+)
 from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.filesystem import hub_metadata_main_first
@@ -122,6 +130,68 @@ def default_padded_attn_implementation(
         f"FlashAttention-4's varlen kernels are not validated with {refused}, and this run's padded batches unpad "
         f"to them"
     )
+
+
+def _supports_packed_offline_grpo_flash(checkpoint_config, *, sinks_reset: bool) -> bool:
+    if (
+        not declares_attention_backends(checkpoint_config)
+        or not declares_flash_attention(checkpoint_config)
+        or attention_reads_row_positions(checkpoint_config)
+        or has_head_dim_beyond_flash(checkpoint_config)
+        or has_dense_packing_leak(checkpoint_config)
+        or find_unmarked_sequence_mixer(checkpoint_config) is not None
+        or remote_code_flash_loses_window(checkpoint_config)
+        or bool(compressed_layer_types(checkpoint_config))
+        or (uses_gpt_oss_sinks(checkpoint_config) and not sinks_reset)
+    ):
+        return False
+    return not (
+        has_gated_delta_net_layers(checkpoint_config) and not all(ok() for _, ok in GDN_SEGMENT_AWARE_BACKENDS)
+    )
+
+
+def default_offline_grpo_attn_implementation(
+    model_config,
+    offline_grpo_config,
+    *,
+    sinks_reset: bool,
+    parallelism_config,
+    checkpoint_config=None,
+) -> str | None:
+    """Prefer varlen FlashAttention for multi-row chunked offline GRPO when the model isolates packed documents, so
+    ``OfflineGRPOTrainer`` strips left/right padding without crossing rows; fall back to the padded default otherwise."""
+    if model_config.attn_implementation:
+        return model_config.attn_implementation
+    if (
+        not offline_grpo_config.use_chunked_grpo_logprobs
+        or parallelism_config.is_cp_mode
+        or parallelism_config.is_pp_mode
+        or offline_grpo_config.per_device_train_batch_size <= 1
+        or not torch.cuda.is_available()
+    ):
+        return default_padded_attn_implementation(
+            model_config,
+            sinks_reset=sinks_reset,
+            context_parallel=parallelism_config.is_cp_mode,
+            checkpoint_config=checkpoint_config,
+        )
+    if checkpoint_config is None:
+        checkpoint_config = fetch_checkpoint_config(model_config, tag="offline_grpo_attn_default")
+    if not _supports_packed_offline_grpo_flash(checkpoint_config, sinks_reset=sinks_reset):
+        return default_padded_attn_implementation(
+            model_config,
+            sinks_reset=sinks_reset,
+            context_parallel=False,
+            checkpoint_config=checkpoint_config,
+        )
+    if preferred_flash_impl() == "flash_attention_4" and (refused := fa4_varlen_refusal(checkpoint_config)):
+        if is_flash_attn_2_available():
+            return flash_attention_2_in_place_of_fa4(
+                f"FlashAttention-4's varlen kernels are not validated with {refused}, and packed offline GRPO "
+                f"micro-batches reach them"
+            )
+        return "sdpa"
+    return None
 
 
 def default_training_rows_attn_implementation(
