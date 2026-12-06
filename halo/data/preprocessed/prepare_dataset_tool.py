@@ -23,9 +23,13 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.preprocessed.batch_text_packing import preload_gigatoken_from_dir
+from halo.data.preprocessed.batch_text_packing import (
+    cache_prebuilt_gigatoken,
+    preload_gigatoken_from_dir,
+    speculative_encode_text_dataset,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.parquet_reader import read_parquet_table
+from halo.data.preprocessed.parquet_reader import gc_paused, read_parquet_table
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -87,25 +91,29 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
-def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+def load_tokenizer(config: PreprocessingConfig, *, hf_config=None, preload_gigatoken: bool = True) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    local_only = os.path.isdir(config.model_name_or_path)
+    load_kwargs: dict[str, object] = {"trust_remote_code": config.trust_remote_code, "local_files_only": local_only}
+    if hf_config is not None:
+        load_kwargs["config"] = hf_config
     should_preload = (
-        not config.is_vlm
+        preload_gigatoken
+        and not config.is_vlm
         and config.mode == "text"
         and config.tokenizer_backend in ("hf", "gigatoken")
         and not config.train_on_completions_only
     )
-    if should_preload:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
-            tokenizer = AutoTokenizer.from_pretrained(
-                config.model_name_or_path, trust_remote_code=config.trust_remote_code
-            )
-            prebuilt_gt = gt_future.result()
-        if prebuilt_gt is not None:
-            tokenizer._halo_prebuilt_gigatoken = prebuilt_gt
-    else:
-        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    with gc_paused():
+        if should_preload:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
+                tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **load_kwargs)
+                prebuilt_gt = gt_future.result()
+            if prebuilt_gt is not None:
+                cache_prebuilt_gigatoken(tokenizer, prebuilt_gt)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, **load_kwargs)
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -113,6 +121,18 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
     return tokenizer
+
+
+_default_load_tokenizer = load_tokenizer
+
+
+def _invoke_load_tokenizer(
+    config: PreprocessingConfig, *, hf_config=None, preload_gigatoken: bool = True
+) -> PreTrainedTokenizer:
+    """Call ``load_tokenizer`` with optional extra kwargs unless tests monkeypatched it to a 1-arg callable."""
+    if load_tokenizer is _default_load_tokenizer:
+        return load_tokenizer(config, hf_config=hf_config, preload_gigatoken=preload_gigatoken)
+    return load_tokenizer(config)
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -134,11 +154,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     logger.info(f"Loading dataset from {args.input}")
 
     if str(args.input).endswith(".parquet") and os.path.isfile(args.input):
-        try:
+        with gc_paused():
             table = read_parquet_table(args.input, num_proc=bake_num_proc())
             dataset: Dataset | DatasetDict = DatasetDict({"train": Dataset(InMemoryTable(table))})
-        except Exception:
-            dataset = load_dataset_from_source(args.input)
     else:
         dataset = load_dataset_from_source(args.input)
 
@@ -328,8 +346,13 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
+    hf_config = None
     if config.pack_sequences:
-        hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        hf_config = AutoConfig.from_pretrained(
+            config.model_name_or_path,
+            trust_remote_code=config.trust_remote_code,
+            local_files_only=os.path.isdir(config.model_name_or_path),
+        )
         reject_unpackable_family(
             hf_config,
             allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
@@ -387,6 +410,12 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 needed_cols = [config.text_field]
             total_workers = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
             pq_workers = max(1, total_workers - 2)
+            can_spec_encode = (
+                needed_cols is not None
+                and config.tokenizer_backend in ("hf", "gigatoken")
+                and not config.train_on_completions_only
+                and not config.eos_token
+            )
 
             def _load_parquet() -> DatasetDict:
                 if needed_cols is not None:
@@ -396,13 +425,34 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     return DatasetDict({"train": Dataset(InMemoryTable(table))})
                 return load_input_dataset(args)
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                tok_future = pool.submit(load_tokenizer, config)
-                ds_future = pool.submit(_load_parquet)
-                tokenizer_or_processor = tok_future.result()
-                dataset = ds_future.result()
+            with gc_paused(), ThreadPoolExecutor(max_workers=3) as pool:
+                if can_spec_encode:
+                    gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
+                    ds_future = pool.submit(_load_parquet)
+
+                    def _spec_encode_stage():
+                        gt_obj = gt_future.result()
+                        ds_obj = ds_future.result()
+                        if gt_obj is not None:
+                            speculative_encode_text_dataset(ds_obj["train"], config.text_field, gt_obj, total_workers)
+                        return gt_obj, ds_obj
+
+                    spec_future = pool.submit(_spec_encode_stage)
+                    tokenizer_or_processor = _invoke_load_tokenizer(
+                        config, hf_config=hf_config, preload_gigatoken=False
+                    )
+                    prebuilt_gt, dataset = spec_future.result()
+                    if prebuilt_gt is not None:
+                        cache_prebuilt_gigatoken(tokenizer_or_processor, prebuilt_gt)
+                else:
+                    tok_future = pool.submit(_invoke_load_tokenizer, config, hf_config=hf_config)
+                    ds_future = pool.submit(_load_parquet)
+                    tokenizer_or_processor = tok_future.result()
+                    dataset = ds_future.result()
         else:
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            tokenizer_or_processor = (
+                load_vlm_processor(config) if config.is_vlm else _invoke_load_tokenizer(config, hf_config=hf_config)
+            )
             dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:

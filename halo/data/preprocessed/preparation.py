@@ -15,6 +15,7 @@ from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, Sha
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -131,9 +132,11 @@ def _tokenize_splits(
         if split_data is None:
             continue
         if can_fuse_text_pack(tokenizer_or_processor, config):
+            # Enforce explicit tokenizer_backend='gigatoken' fail-loud contract before fast-path dispatch.
+            resolved_tok = resolve_tokenizer_backend(tokenizer_or_processor, config.tokenizer_backend)
             fused = fast_tokenize_and_pack_text_dataset(
                 split_data,
-                tokenizer_or_processor,
+                resolved_tok,
                 config,
                 split,
                 num_proc=resolve_map_num_proc(config.num_proc),

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import struct
+import weakref
 from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +21,7 @@ from transformers import PreTrainedTokenizerBase
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_reader import gc_paused
 
 try:
     import awkward as ak
@@ -30,11 +34,65 @@ logger = logging.getLogger(__name__)
 
 _TOKENIZE_BATCH_ROWS = 2000
 _INT32_MAX = (1 << 31) - 1
+_FIXED_QUEUE_MAX_SEQ = 16384
+_MAX_ADDED_VOCAB_PROBES = 128
+_PACK_I32 = struct.Struct("=i").pack
 _GIGATOKEN_PROBES = (
     "The quick brown fox jumps over the lazy dog. 12345",
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
     "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
 )
+
+# Lower-case module-level caches keyed by weak reference so Rust objects never sit on tokenizer.__dict__.
+_prebuilt_gigatoken_cache: weakref.WeakKeyDictionary[object, object] = weakref.WeakKeyDictionary()
+_verified_gigatoken_cache: weakref.WeakKeyDictionary[object, object | None] = weakref.WeakKeyDictionary()
+_speculative_encode_cache: weakref.WeakKeyDictionary[
+    object, tuple[str, object, int, int, np.ndarray, np.ndarray]
+] = weakref.WeakKeyDictionary()
+
+
+def _unwrap_tokenizer(tokenizer: object) -> object:
+    """Return the underlying HF tokenizer when wrapped in ``GigatokenTokenizerProxy``."""
+    if type(tokenizer).__name__ == "GigatokenTokenizerProxy":
+        return object.__getattribute__(tokenizer, "_wrapped")
+    return tokenizer
+
+
+def cache_prebuilt_gigatoken(tokenizer: object, gt: object) -> None:
+    """Associate a preloaded ``gigatoken.Tokenizer`` with ``tokenizer`` without polluting its pickled state."""
+    key = _unwrap_tokenizer(tokenizer)
+    with contextlib.suppress(TypeError):
+        _prebuilt_gigatoken_cache[key] = gt
+
+
+def cache_speculative_text_encoding(
+    dataset: Dataset,
+    text_field: str,
+    gt: object,
+    valid_len: int,
+    original_len: int,
+    tok_offsets: np.ndarray,
+    tok_values: np.ndarray,
+) -> None:
+    """Stash a pre-encoded flat token buffer keyed weakly to ``dataset`` until ``gt`` is verified."""
+    with contextlib.suppress(TypeError):
+        _speculative_encode_cache[dataset] = (text_field, gt, valid_len, original_len, tok_offsets, tok_values)
+
+
+def speculative_encode_text_dataset(dataset: Dataset, text_field: str, gt: object, num_proc: int) -> None:
+    """Filter and encode ``dataset[text_field]`` via ``gt`` while ``AutoTokenizer`` finishes loading."""
+    if gt is None or ak is None or text_field not in dataset.column_names:
+        return
+    try:
+        valid_texts, original_len = _filter_non_empty_texts(dataset, text_field)
+        valid_len = len(valid_texts)
+        if valid_len == 0:
+            return
+        tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)
+    except (ValueError, RuntimeError, TypeError) as exc:
+        logger.debug("Skipping speculative gigatoken encode (%s: %s)", type(exc).__name__, exc)
+        return
+    cache_speculative_text_encoding(dataset, text_field, gt, valid_len, original_len, tok_offsets, tok_values)
 
 
 def can_fast_tokenize_text(tokenizer: PreTrainedTokenizerBase, config: PreprocessingConfig) -> bool:
@@ -64,17 +122,48 @@ def _bfd_assign_bins(lengths: list[int], seq_length: int) -> list[list[int]]:
     """Exact ``trl.data_utils._pack_bfd`` bin assignment using a C-level Python integer bitmask."""
     order = sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True)
     avail_mask = 0
-    space_to_bin: dict[int, deque[list[int]]] = defaultdict(deque)
     bins: list[list[int]] = []
 
+    if seq_length <= _FIXED_QUEUE_MAX_SEQ:
+        queues: list[list[list[int]]] = [[] for _ in range(seq_length + 1)]
+        heads = [0] * (seq_length + 1)
+        for idx in order:
+            length = lengths[idx]
+            shifted = avail_mask >> length
+            if shifted:
+                space = length + (shifted & -shifted).bit_length() - 1
+                queue = queues[space]
+                head = heads[space]
+                bucket = queue[head]
+                head += 1
+                if head == len(queue):
+                    queue.clear()
+                    heads[space] = 0
+                    avail_mask ^= 1 << space
+                else:
+                    heads[space] = head
+            else:
+                space = seq_length
+                bucket = []
+                bins.append(bucket)
+            bucket.append(idx)
+            rem = space - length
+            if rem > 0:
+                queue = queues[rem]
+                if not queue:
+                    avail_mask |= 1 << rem
+                queue.append(bucket)
+        return bins
+
+    space_to_bin: dict[int, deque[list[int]]] = defaultdict(deque)
     for idx in order:
         length = lengths[idx]
         shifted = avail_mask >> length
         if shifted:
             space = length + (shifted & -shifted).bit_length() - 1
-            queue = space_to_bin[space]
-            bucket = queue.popleft()
-            if not queue:
+            queue_dq = space_to_bin[space]
+            bucket = queue_dq.popleft()
+            if not queue_dq:
                 avail_mask ^= 1 << space
         else:
             space = seq_length
@@ -83,10 +172,10 @@ def _bfd_assign_bins(lengths: list[int], seq_length: int) -> list[list[int]]:
         bucket.append(idx)
         rem = space - length
         if rem > 0:
-            queue = space_to_bin[rem]
-            if not queue:
+            queue_dq = space_to_bin[rem]
+            if not queue_dq:
                 avail_mask |= 1 << rem
-            queue.append(bucket)
+            queue_dq.append(bucket)
     return bins
 
 
@@ -151,6 +240,7 @@ def _pack_bfd_flat_batch(
     seq_length: int,
     strategy: str,
     schema: pa.Schema,
+    tok_byte_view: memoryview | None = None,
 ) -> pa.RecordBatch:
     """Bit-identical ``_pack_bfd`` directly over flat ``(tok_offsets, tok_values)`` NumPy buffers."""
     raw_lens = np.diff(tok_offsets[row_start : row_end + 1]).tolist()
@@ -162,37 +252,58 @@ def _pack_bfd_flat_batch(
             empty_list = pa.ListArray.from_arrays(pa.array(np.zeros(1, dtype=np.int32)), pa.array([], type=pa.int32()))
             return pa.RecordBatch.from_arrays([empty_list, empty_list], schema=schema)
 
+        total_toks = sum(lengths)
+        if total_toks > _INT32_MAX:
+            raise OverflowError(f"Packed batch token count {total_toks} exceeds int32 Arrow list offsets.")
+
         bins = _bfd_assign_bins(lengths, seq_length)
-        flat_ids = np.empty(sum(lengths), dtype=np.int32)
-        flat_lens = np.empty(len(lengths), dtype=np.int32)
-        id_offsets = np.empty(len(bins) + 1, dtype=np.int32)
-        len_offsets = np.empty(len(bins) + 1, dtype=np.int32)
-        id_offsets[0] = 0
-        len_offsets[0] = 0
+        own_mv = tok_byte_view is None
+        if own_mv:
+            contig = np.ascontiguousarray(tok_values, dtype=np.int32)
+            mv = memoryview(contig).cast("B")
+        else:
+            mv = tok_byte_view
+
+        eos_bytes = _PACK_I32(eos_id)
+        chunks: list[memoryview | bytes] = []
+        append_chunk = chunks.append
+        flat_lens = [0] * len(lengths)
+        id_offsets = [0] * (len(bins) + 1)
+        len_offsets = [0] * (len(bins) + 1)
 
         tok_pos = 0
         piece_pos = 0
-        for b_idx, bucket in enumerate(bins):
-            for idx in bucket:
-                rl = raw_lens[idx]
-                src = row_starts[idx]
-                if rl >= seq_length:
-                    flat_ids[tok_pos : tok_pos + seq_length] = tok_values[src : src + seq_length]
-                    tok_pos += seq_length
-                    flat_lens[piece_pos] = seq_length
-                else:
-                    if rl:
-                        flat_ids[tok_pos : tok_pos + rl] = tok_values[src : src + rl]
-                        tok_pos += rl
-                    flat_ids[tok_pos] = eos_id
-                    tok_pos += 1
-                    flat_lens[piece_pos] = rl + 1
-                piece_pos += 1
-            id_offsets[b_idx + 1] = tok_pos
-            len_offsets[b_idx + 1] = piece_pos
+        try:
+            for b_idx, bucket in enumerate(bins):
+                for idx in bucket:
+                    rl = raw_lens[idx]
+                    src_b = row_starts[idx] << 2
+                    if rl >= seq_length:
+                        append_chunk(mv[src_b : src_b + (seq_length << 2)])
+                        tok_pos += seq_length
+                        flat_lens[piece_pos] = seq_length
+                    else:
+                        if rl:
+                            append_chunk(mv[src_b : src_b + (rl << 2)])
+                            tok_pos += rl
+                        append_chunk(eos_bytes)
+                        tok_pos += 1
+                        flat_lens[piece_pos] = rl + 1
+                    piece_pos += 1
+                id_offsets[b_idx + 1] = tok_pos
+                len_offsets[b_idx + 1] = piece_pos
+            joined = b"".join(chunks)
+        finally:
+            chunks.clear()
+            if own_mv:
+                mv.release()
 
-        pa_ids = pa.ListArray.from_arrays(pa.array(id_offsets), pa.array(flat_ids))
-        pa_lens = pa.ListArray.from_arrays(pa.array(len_offsets), pa.array(flat_lens))
+        pa_vals = pa.Array.from_buffers(pa.int32(), total_toks, [None, pa.py_buffer(joined)])
+        pa_id_offs = pa.array(np.fromiter(id_offsets, dtype=np.int32, count=len(id_offsets)))
+        pa_len_offs = pa.array(np.fromiter(len_offsets, dtype=np.int32, count=len(len_offsets)))
+        pa_flat_lens = pa.array(np.fromiter(flat_lens, dtype=np.int32, count=len(flat_lens)))
+        pa_ids = pa.ListArray.from_arrays(pa_id_offs, pa_vals)
+        pa_lens = pa.ListArray.from_arrays(pa_len_offs, pa_flat_lens)
         return pa.RecordBatch.from_arrays([pa_ids, pa_lens], schema=schema)
 
     starts: list[int] = []
@@ -215,34 +326,71 @@ def _pack_bfd_flat_batch(
         empty_list = pa.ListArray.from_arrays(pa.array(np.zeros(1, dtype=np.int32)), pa.array([], type=pa.int32()))
         return pa.RecordBatch.from_arrays([empty_list, empty_list], schema=schema)
 
+    total_toks = sum(lengths)
+    if total_toks > _INT32_MAX:
+        raise OverflowError(f"Packed split batch token count {total_toks} exceeds int32 Arrow list offsets.")
+
     bins = _bfd_assign_bins(lengths, seq_length)
-    flat_ids = np.empty(sum(lengths), dtype=np.int32)
-    flat_lens = np.empty(len(lengths), dtype=np.int32)
-    id_offsets = np.empty(len(bins) + 1, dtype=np.int32)
-    len_offsets = np.empty(len(bins) + 1, dtype=np.int32)
-    id_offsets[0] = 0
-    len_offsets[0] = 0
+    own_mv = tok_byte_view is None
+    if own_mv:
+        contig = np.ascontiguousarray(tok_values, dtype=np.int32)
+        mv = memoryview(contig).cast("B")
+    else:
+        mv = tok_byte_view
+
+    eos_bytes = _PACK_I32(eos_id)
+    chunks = []
+    append_chunk = chunks.append
+    flat_lens = [0] * len(lengths)
+    id_offsets = [0] * (len(bins) + 1)
+    len_offsets = [0] * (len(bins) + 1)
 
     tok_pos = 0
     piece_pos = 0
-    for b_idx, bucket in enumerate(bins):
-        for idx in bucket:
-            c_len = copy_lens[idx]
-            if c_len:
-                src = starts[idx]
-                flat_ids[tok_pos : tok_pos + c_len] = tok_values[src : src + c_len]
-                tok_pos += c_len
-            if append_eos_flags[idx]:
-                flat_ids[tok_pos] = eos_id
-                tok_pos += 1
-            flat_lens[piece_pos] = lengths[idx]
-            piece_pos += 1
-        id_offsets[b_idx + 1] = tok_pos
-        len_offsets[b_idx + 1] = piece_pos
+    try:
+        for b_idx, bucket in enumerate(bins):
+            for idx in bucket:
+                c_len = copy_lens[idx]
+                if c_len:
+                    src_b = starts[idx] << 2
+                    append_chunk(mv[src_b : src_b + (c_len << 2)])
+                    tok_pos += c_len
+                if append_eos_flags[idx]:
+                    append_chunk(eos_bytes)
+                    tok_pos += 1
+                flat_lens[piece_pos] = lengths[idx]
+                piece_pos += 1
+            id_offsets[b_idx + 1] = tok_pos
+            len_offsets[b_idx + 1] = piece_pos
+        joined = b"".join(chunks)
+    finally:
+        chunks.clear()
+        if own_mv:
+            mv.release()
 
-    pa_ids = pa.ListArray.from_arrays(pa.array(id_offsets), pa.array(flat_ids))
-    pa_lens = pa.ListArray.from_arrays(pa.array(len_offsets), pa.array(flat_lens))
+    pa_vals = pa.Array.from_buffers(pa.int32(), total_toks, [None, pa.py_buffer(joined)])
+    pa_id_offs = pa.array(np.fromiter(id_offsets, dtype=np.int32, count=len(id_offsets)))
+    pa_len_offs = pa.array(np.fromiter(len_offsets, dtype=np.int32, count=len(len_offsets)))
+    pa_flat_lens = pa.array(np.fromiter(flat_lens, dtype=np.int32, count=len(flat_lens)))
+    pa_ids = pa.ListArray.from_arrays(pa_id_offs, pa_vals)
+    pa_lens = pa.ListArray.from_arrays(pa_len_offs, pa_flat_lens)
     return pa.RecordBatch.from_arrays([pa_ids, pa_lens], schema=schema)
+
+
+def _split_safe_token_ranges(tok_offsets: np.ndarray, n_rows: int, target_batch_rows: int, add_eos: bool) -> list[tuple[int, int]]:
+    """Partition ``[0, n_rows)`` into spans whose emitted token count stays below ``_INT32_MAX``."""
+    ranges: list[tuple[int, int]] = []
+    rs = 0
+    while rs < n_rows:
+        re = min(rs + target_batch_rows, n_rows)
+        while re > rs + 1 and int(tok_offsets[re] - tok_offsets[rs]) + (re - rs if add_eos else 0) > _INT32_MAX:
+            re = rs + (re - rs) // 2
+        span_toks = int(tok_offsets[re] - tok_offsets[rs]) + (re - rs if add_eos else 0)
+        if span_toks > _INT32_MAX:
+            raise OverflowError(f"Single row token count {span_toks} exceeds int32 Arrow list offsets.")
+        ranges.append((rs, re))
+        rs = re
+    return ranges
 
 
 def _flat_tokens_to_tokenized_batch(
@@ -275,10 +423,13 @@ def _flat_tokens_to_tokenized_batch(
     else:
         src_starts = tok_offsets[row_start:row_end]
 
+    total_toks = int(np.sum(out_lens, dtype=np.int64))
+    if total_toks > _INT32_MAX:
+        raise OverflowError(f"Tokenized batch count {total_toks} exceeds int32 Arrow list offsets.")
+
     out_offsets = np.empty(n_rows + 1, dtype=np.int32)
     out_offsets[0] = 0
     np.cumsum(out_lens, dtype=np.int32, out=out_offsets[1:])
-    total_toks = int(out_offsets[-1])
 
     if not add_eos and cap is None and all_kept:
         base = int(tok_offsets[row_start])
@@ -309,7 +460,11 @@ def _flat_tokens_to_tokenized_batch(
 
     pa_offsets = pa.array(out_offsets)
     pa_ids = pa.ListArray.from_arrays(pa_offsets, pa.array(flat_ids))
-    mask_arr = ones_buf[:total_toks] if (ones_buf is not None and total_toks <= len(ones_buf)) else np.ones(total_toks, dtype=np.int8)
+    mask_arr = (
+        ones_buf[:total_toks]
+        if (ones_buf is not None and total_toks <= len(ones_buf))
+        else np.ones(total_toks, dtype=np.int8)
+    )
     pa_mask = pa.ListArray.from_arrays(pa_offsets, pa.array(mask_arr))
     return pa.RecordBatch.from_arrays([pa_ids, pa_mask], schema=schema)
 
@@ -324,7 +479,8 @@ def preload_gigatoken_from_dir(model_dir: str):
     try:
         with open(tok_json, "rb") as handle:
             return gigatoken.Tokenizer.from_json(handle.read())
-    except Exception:
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("Skipping gigatoken preload from %s (%s: %s)", tok_json, type(exc).__name__, exc)
         return None
 
 
@@ -332,42 +488,48 @@ def _try_build_verified_gigatoken(tokenizer: PreTrainedTokenizerBase):
     """Build a ``gigatoken.Tokenizer`` when installed and verified bit-identical to ``tokenizer`` on probes."""
     if gigatoken is None or ak is None:
         return None
-    cached = getattr(tokenizer, "_halo_verified_gigatoken", False)
-    if cached is not False:
+    cache_key = _unwrap_tokenizer(tokenizer)
+    sentinel = object()
+    cached = _verified_gigatoken_cache.get(cache_key, sentinel)
+    if cached is not sentinel:
         return cached
     try:
-        prebuilt = getattr(tokenizer, "_halo_prebuilt_gigatoken", None)
+        prebuilt = _prebuilt_gigatoken_cache.get(cache_key)
         if prebuilt is not None:
             gt = prebuilt
         else:
-            name_or_path = getattr(tokenizer, "name_or_path", "")
+            name_or_path = getattr(cache_key, "name_or_path", "")
             tok_json = os.path.join(name_or_path, "tokenizer.json") if name_or_path else ""
             if tok_json and os.path.isfile(tok_json):
                 with open(tok_json, "rb") as handle:
                     gt = gigatoken.Tokenizer.from_json(handle.read())
             else:
-                gt = gigatoken.Tokenizer(tokenizer)
+                gt = gigatoken.Tokenizer(cache_key)
 
         # Reject if the live tokenizer gained in-memory added/special tokens beyond the JSON snapshot.
         gt_vocab = getattr(gt, "vocab_size", None)
-        if isinstance(gt_vocab, int) and gt_vocab != len(tokenizer):
-            tokenizer._halo_verified_gigatoken = None
+        if isinstance(gt_vocab, int) and gt_vocab != len(cache_key):  # type: ignore[arg-type]
+            _verified_gigatoken_cache[cache_key] = None
             return None
 
-        backend = tokenizer.backend_tokenizer
+        backend = cache_key.backend_tokenizer  # type: ignore[attr-defined]
         saved_pad = backend.padding
         saved_trunc = backend.truncation
         backend.no_padding()
         backend.no_truncation()
         try:
             probes = list(_GIGATOKEN_PROBES)
-            specials = [t for t in tokenizer.all_special_tokens if isinstance(t, str) and t]
+            specials = [t for t in cache_key.all_special_tokens if isinstance(t, str) and t]  # type: ignore[attr-defined]
+            special_set = set(specials)
             if specials:
                 probes.append(" text between ".join(specials))
-            added_vocab = tokenizer.get_added_vocab() if hasattr(tokenizer, "get_added_vocab") else {}
-            non_special_added = [t for t in added_vocab if t not in set(specials)][:64]
+                # Probe unspaced/adjacent specials to catch lstrip/rstrip/single_word divergences.
+                probes.append("a" + specials[0] + "b" + "".join(specials[:8]) + "c")
+            added_vocab = cache_key.get_added_vocab() if hasattr(cache_key, "get_added_vocab") else {}
+            non_special_added = [t for t in added_vocab if t not in special_set][:_MAX_ADDED_VOCAB_PROBES]
             if non_special_added:
                 probes.append(" ".join(non_special_added))
+                probes.append("x" + non_special_added[0] + "y")
             hf_ids = [e.ids for e in backend.encode_batch_fast(probes, add_special_tokens=False)]
         finally:
             if saved_pad is not None:
@@ -378,12 +540,17 @@ def _try_build_verified_gigatoken(tokenizer: PreTrainedTokenizerBase):
         gt_ak = gt.encode_batch(probes, parallel=False)
         gt_ids = gt_ak.to_list()
         if hf_ids != gt_ids:
-            tokenizer._halo_verified_gigatoken = None
+            logger.debug("gigatoken probe diverged from HF tokenizer; falling back to HF Rust backend.")
+            _verified_gigatoken_cache[cache_key] = None
             return None
-        tokenizer._halo_verified_gigatoken = gt
+        _verified_gigatoken_cache[cache_key] = gt
         return gt
-    except Exception:
-        tokenizer._halo_verified_gigatoken = None
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        logger.debug(
+            "gigatoken initialization skipped (%s: %s); falling back to HF Rust backend.", type(exc).__name__, exc
+        )
+        with contextlib.suppress(TypeError):
+            _verified_gigatoken_cache[cache_key] = None
         return None
 
 
@@ -550,65 +717,74 @@ def fast_tokenize_text_dataset(
 ) -> Dataset:
     """Fast multi-core text tokenization producing ``(input_ids, attention_mask)`` without disk round-trips."""
     logger.info(f"[fast text tokenization ({split_name})] Main (rank 0)...")
-    valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
-    valid_len = len(valid_texts)
-    schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("attention_mask", pa.list_(pa.int8()))])
-    if valid_len == 0:
-        _check_all_dropped(original_len, 0, split_name, config)
-        return Dataset(InMemoryTable(pa.Table.from_batches([], schema=schema)))
+    with gc_paused():
+        spec = _speculative_encode_cache.pop(dataset, None)
+        schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("attention_mask", pa.list_(pa.int8()))])
+        eos_id = tokenizer.eos_token_id
+        add_eos = bool(config.append_eos and eos_id is not None)
+        truncate = not config.pack_sequences
+        max_length = config.max_length
 
-    eos_id = tokenizer.eos_token_id
-    add_eos = bool(config.append_eos and eos_id is not None)
-    truncate = not config.pack_sequences
-    max_length = config.max_length
-
-    gt = _try_build_verified_gigatoken(tokenizer)
-    if gt is not None:
-        tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)
-        n_batches = (valid_len + _TOKENIZE_BATCH_ROWS - 1) // _TOKENIZE_BATCH_ROWS
-        ranges = [(b * _TOKENIZE_BATCH_ROWS, min((b + 1) * _TOKENIZE_BATCH_ROWS, valid_len)) for b in range(n_batches)]
-        max_span_toks = max(
-            int(tok_offsets[re] - tok_offsets[rs]) + (re - rs if add_eos else 0) for rs, re in ranges
-        )
-        ones_buf = np.ones(max_span_toks, dtype=np.int8)
-
-        def _build_batch(span: tuple[int, int]) -> pa.RecordBatch:
-            return _flat_tokens_to_tokenized_batch(
-                tok_offsets,
-                tok_values,
-                span[0],
-                span[1],
-                eos_id=eos_id,
-                add_eos=add_eos,
-                truncate=truncate,
-                max_length=max_length,
-                schema=schema,
-                ones_buf=ones_buf,
-            )
-
-        if num_proc > 1 and n_batches > 1:
-            with ThreadPoolExecutor(max_workers=min(num_proc, n_batches)) as pool:
-                batches = list(pool.map(_build_batch, ranges))
+        gt = _try_build_verified_gigatoken(tokenizer)
+        if gt is not None and spec is not None and spec[0] == config.text_field and spec[1] is gt:
+            _, _, valid_len, original_len, tok_offsets, tok_values = spec
+            valid_texts = None
         else:
-            batches = [_build_batch(span) for span in ranges]
-    else:
-        backend = tokenizer.backend_tokenizer
+            valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
+            valid_len = len(valid_texts)
+            if valid_len == 0:
+                _check_all_dropped(original_len, 0, split_name, config)
+                return Dataset(InMemoryTable(pa.Table.from_batches([], schema=schema)))
+            tok_offsets = tok_values = None
 
-        def _process(texts: list[str]) -> pa.RecordBatch:
-            seqs = _encode_text_batch(
-                backend, texts, eos_id=eos_id, add_eos=add_eos, truncate=truncate, max_length=max_length
+        if gt is not None:
+            if tok_offsets is None or tok_values is None:
+                tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)  # type: ignore[arg-type]
+            # One batch per worker minimizes np.insert dispatch overhead while respecting int32 offsets.
+            batch_rows = max(_TOKENIZE_BATCH_ROWS, (valid_len + max(1, num_proc) - 1) // max(1, num_proc))
+            ranges = _split_safe_token_ranges(tok_offsets, valid_len, batch_rows, add_eos)
+            max_span_toks = max(
+                int(tok_offsets[re] - tok_offsets[rs]) + (re - rs if add_eos else 0) for rs, re in ranges
             )
-            return _seqs_to_tokenized_batch(seqs, schema)
+            ones_buf = np.ones(max_span_toks, dtype=np.int8)
 
-        batches = _run_threaded_batches(
-            valid_texts,
-            backend,
-            batch_rows=_TOKENIZE_BATCH_ROWS,
-            num_proc=num_proc,
-            worker_batch_fn=_process,
-        )
+            def _build_batch(span: tuple[int, int]) -> pa.RecordBatch:
+                return _flat_tokens_to_tokenized_batch(
+                    tok_offsets,
+                    tok_values,
+                    span[0],
+                    span[1],
+                    eos_id=eos_id,
+                    add_eos=add_eos,
+                    truncate=truncate,
+                    max_length=max_length,
+                    schema=schema,
+                    ones_buf=ones_buf,
+                )
 
-    table = pa.Table.from_batches(batches, schema=schema)
+            if num_proc > 1 and len(ranges) > 1:
+                with ThreadPoolExecutor(max_workers=min(num_proc, len(ranges))) as pool:
+                    batches = list(pool.map(_build_batch, ranges))
+            else:
+                batches = [_build_batch(span) for span in ranges]
+        else:
+            backend = tokenizer.backend_tokenizer
+
+            def _process(texts: list[str]) -> pa.RecordBatch:
+                seqs = _encode_text_batch(
+                    backend, texts, eos_id=eos_id, add_eos=add_eos, truncate=truncate, max_length=max_length
+                )
+                return _seqs_to_tokenized_batch(seqs, schema)
+
+            batches = _run_threaded_batches(
+                valid_texts,  # type: ignore[arg-type]
+                backend,
+                batch_rows=_TOKENIZE_BATCH_ROWS,
+                num_proc=num_proc,
+                worker_batch_fn=_process,
+            )
+
+        table = pa.Table.from_batches(batches, schema=schema)
     _check_all_dropped(original_len, table.num_rows, split_name, config)
     logger.info(f"[fast text tokenization ({split_name})] Main (rank 0) completed")
     return Dataset(InMemoryTable(table))
@@ -629,55 +805,69 @@ def fast_tokenize_and_pack_text_dataset(
         return None
 
     logger.info(f"[fused text tokenize+pack ({split_name})] Main (rank 0)...")
-    valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
-    valid_len = len(valid_texts)
-    if valid_len == 0:
-        _check_all_dropped(original_len, 0, split_name, config)
-        raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+    with gc_paused():
+        spec = _speculative_encode_cache.pop(dataset, None)
+        gt = _try_build_verified_gigatoken(tokenizer)
+        if gt is not None and spec is not None and spec[0] == config.text_field and spec[1] is gt:
+            _, _, valid_len, original_len, tok_offsets, tok_values = spec
+            valid_texts = None
+        else:
+            valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
+            valid_len = len(valid_texts)
+            tok_offsets = tok_values = None
 
-    _check_all_dropped(original_len, valid_len, split_name, config)
+        if valid_len == 0:
+            _check_all_dropped(original_len, 0, split_name, config)
+            raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
 
-    seq_length = config.max_length
-    strategy = config.packing_strategy
-    schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
+        _check_all_dropped(original_len, valid_len, split_name, config)
 
-    gt = _try_build_verified_gigatoken(tokenizer)
-    if gt is not None:
-        tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)
-        n_batches = (valid_len + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
-        ranges = [(b * PACK_BATCH_ROWS, min((b + 1) * PACK_BATCH_ROWS, valid_len)) for b in range(n_batches)]
+        seq_length = config.max_length
+        strategy = config.packing_strategy
+        schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
 
-        def _pack_span(span: tuple[int, int]) -> pa.RecordBatch:
-            return _pack_bfd_flat_batch(
-                tok_offsets,
-                tok_values,
-                span[0],
-                span[1],
-                eos_id=eos_id,
-                seq_length=seq_length,
-                strategy=strategy,
-                schema=schema,
+        if gt is not None:
+            if tok_offsets is None or tok_values is None:
+                tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)  # type: ignore[arg-type]
+            n_batches = (valid_len + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
+            ranges = [(b * PACK_BATCH_ROWS, min((b + 1) * PACK_BATCH_ROWS, valid_len)) for b in range(n_batches)]
+            contig_vals = np.ascontiguousarray(tok_values, dtype=np.int32)
+            tok_mv = memoryview(contig_vals).cast("B")
+            try:
+                # Single-threaded bitset packing + C bytes.join avoids GIL contention and NumPy view overhead.
+                batches = [
+                    _pack_bfd_flat_batch(
+                        tok_offsets,
+                        contig_vals,
+                        rs,
+                        re,
+                        eos_id=eos_id,
+                        seq_length=seq_length,
+                        strategy=strategy,
+                        schema=schema,
+                        tok_byte_view=tok_mv,
+                    )
+                    for rs, re in ranges
+                ]
+            finally:
+                tok_mv.release()
+        else:
+            backend = tokenizer.backend_tokenizer
+
+            def _process(texts: list[str]) -> pa.RecordBatch:
+                seqs = _encode_text_batch(
+                    backend, texts, eos_id=eos_id, add_eos=True, truncate=False, max_length=seq_length
+                )
+                return _pack_bfd_sequences(seqs, seq_length, strategy, schema)
+
+            batches = _run_threaded_batches(
+                valid_texts,  # type: ignore[arg-type]
+                backend,
+                batch_rows=PACK_BATCH_ROWS,
+                num_proc=num_proc,
+                worker_batch_fn=_process,
             )
 
-        # Single-threaded flat-NumPy bitset packing avoids CPython GIL thrashing across 16 threads.
-        batches = [_pack_span(span) for span in ranges]
-    else:
-        backend = tokenizer.backend_tokenizer
-
-        def _process(texts: list[str]) -> pa.RecordBatch:
-            seqs = _encode_text_batch(
-                backend, texts, eos_id=eos_id, add_eos=True, truncate=False, max_length=seq_length
-            )
-            return _pack_bfd_sequences(seqs, seq_length, strategy, schema)
-
-        batches = _run_threaded_batches(
-            valid_texts,
-            backend,
-            batch_rows=PACK_BATCH_ROWS,
-            num_proc=num_proc,
-            worker_batch_fn=_process,
-        )
-
-    table = pa.Table.from_batches(batches, schema=schema)
+        table = pa.Table.from_batches(batches, schema=schema)
     logger.info(f"[fused text tokenize+pack ({split_name})] Main (rank 0) completed")
     return Dataset(InMemoryTable(table))

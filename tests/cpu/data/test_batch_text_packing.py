@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 """CPU contract tests for batched Rust/gigatoken tokenization, bitset BFD packing, and parallel Parquet reading."""
 
+import pickle
 import random
+import struct
 
 import numpy as np
 import pyarrow as pa
@@ -12,14 +14,22 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
+import halo.data.preprocessed.preparation as prep_mod
 from halo.data.preprocessed.batch_text_packing import (
     _pack_bfd_flat_batch,
     _pack_bfd_sequences,
+    cache_prebuilt_gigatoken,
     fast_tokenize_and_pack_text_dataset,
     fast_tokenize_text_dataset,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.parquet_reader import read_parquet_table
+from halo.data.preprocessed.parquet_reader import (
+    _decode_plain_slices,
+    _decode_rle_bitpacked,
+    _skip_thrift,
+    read_parquet_table,
+)
+from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.preprocessed.tokenization import tokenize_dataset
 
@@ -179,6 +189,98 @@ def test_text_parquet_projection_never_hides_unconsumed_image_columns(tmp_path):
     )
     with pytest.raises(ValueError, match="image column"):
         run_dataset_preparation(args, cfg)
+
+
+def test_parallel_parquet_reader_handles_nested_prefix_metadata_and_mixed_columns(tmp_path):
+    # Preceding struct shifts Parquet flattened leaf indices relative to Arrow top-level field indices.
+    n = 4000
+    meta = {b"custom_key": b"custom_val"}
+    struct_col = pa.array([{"a": i, "b": f"nested-{i}"} for i in range(n)])
+    score_col = pa.array([float(i) for i in range(n)], type=pa.float32())
+    text_col = pa.array([f"row-{i:05d} " + ("lorem ipsum dolor sit amet " * 25) for i in range(n)])
+    schema = pa.schema(
+        [("meta", struct_col.type), ("score", pa.float32()), ("text", pa.string())],
+        metadata=meta,
+    )
+    table = pa.Table.from_arrays([struct_col, score_col, text_col], schema=schema)
+    pq_path = tmp_path / "nested.parquet"
+    pq.write_table(table, pq_path, compression="snappy", data_page_size=64 * 1024)
+
+    got_text = read_parquet_table(str(pq_path), columns=["text"], num_proc=4)
+    exp_text = pq.read_table(pq_path, columns=["text"])
+    assert got_text.equals(exp_text, check_metadata=True)
+
+    got_all = read_parquet_table(str(pq_path), num_proc=4)
+    exp_all = pq.read_table(pq_path)
+    assert got_all.equals(exp_all, check_metadata=True)
+
+    # LZ4_RAW codec mapping matches PyArrow bit-for-bit.
+    lz4_path = tmp_path / "lz4_raw.parquet"
+    pq.write_table(pa.table({"text": text_col}), lz4_path, compression="lz4", data_page_size=64 * 1024)
+    assert read_parquet_table(str(lz4_path), num_proc=4).equals(pq.read_table(lz4_path), check_metadata=True)
+
+
+def test_parquet_reader_rejects_truncated_plain_and_zero_length_rle_and_skips_list_bools():
+    # Truncated PLAIN payload fails loud instead of emitting out-of-bounds Arrow offsets.
+    bad_plain = struct.pack("<I", 10) + b"abc"
+    with pytest.raises(ValueError, match="Truncated"):
+        _decode_plain_slices(bad_plain, 0, 1)
+    trailing_plain = struct.pack("<I", 3) + b"abc" + b"x"
+    with pytest.raises(ValueError, match="trailing"):
+        _decode_plain_slices(trailing_plain, 0, 1)
+
+    # Zero-length RLE (0) and bitpacked (1) headers fail loud instead of infinite-looping.
+    for hdr in (b"\x00", b"\x01"):
+        with pytest.raises(ValueError, match="zero-length"):
+            _decode_rle_bitpacked(memoryview(hdr), 0, 1, 1)
+    with pytest.raises(ValueError, match="bit_width"):
+        _decode_rle_bitpacked(memoryview(b"\x02\x00"), 0, 33, 1)
+
+    # Compact Thrift LIST<BOOL> with 3 elements consumes 1 header byte + 3 element bytes (not 0).
+    list_bool = memoryview(bytes([(3 << 4) | 1, 1, 0, 1]))
+    assert _skip_thrift(list_bool, 0, 9) == 4
+    # Struct field BOOL consumes 0 payload bytes (encoded in field header nibble).
+    assert _skip_thrift(memoryview(b""), 0, 1) == 0
+
+
+def test_gigatoken_weak_cache_keeps_tokenizer_picklable():
+    class _Unpicklable:
+        def __reduce__(self):
+            raise TypeError("cannot pickle rust backend")
+
+    vocab = {"<eos>": 0, "hello": 1}
+    raw = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>", pad_token="<eos>")
+    cache_prebuilt_gigatoken(tok, _Unpicklable())
+    # Must pickle cleanly when falling back to multiprocessing coordinated_map.
+    restored = pickle.loads(pickle.dumps(tok))
+    assert restored.eos_token_id == 0
+
+
+def test_explicit_gigatoken_backend_enforces_fail_loud_in_fused_pack(monkeypatch):
+    def _fail(_tok, _backend):
+        raise ValueError("forced gigatoken divergence")
+
+    monkeypatch.setattr(prep_mod, "resolve_tokenizer_backend", _fail)
+    vocab = {"<eos>": 0, "a": 1}
+    raw = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>", pad_token="<eos>")
+    ds = Dataset.from_dict({"text": ["a"]})
+    cfg = PreprocessingConfig(
+        model_name_or_path="synthetic",
+        mode="text",
+        text_field="text",
+        max_length=8,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        tokenizer_backend="gigatoken",
+        num_proc=1,
+    )
+    with pytest.raises(ValueError, match="forced gigatoken divergence"):
+        preprocess_dataset(ds, tok, cfg)
 
 
 if __name__ == "__main__":
