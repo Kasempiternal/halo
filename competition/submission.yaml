@@ -31,18 +31,20 @@ track: "opt-hf"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-copy Arrow-to-gigatoken bridge, fused in-memory BFD packing, and column-projected Parquet loading"
+title: "Multi-threaded Parquet page reader, bitmask BFD packing, and zero-copy gigatoken pipeline for Qwen3-4B"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Replaced unbatched per-row Python tokenization, throwaway attention_mask allocation, multi-pass Arrow disk
-  serialization, and full-column Parquet cache copying in raw-text preparation with a fused in-memory pipeline
-  (halo/data/preprocessed/batch_text_packing.py, preparation.py, prepare_dataset_tool.py, tokenization.py,
-  halo/data/sources/loading.py). Reads only required Parquet columns directly via PyArrow in parallel with
-  tokenizer loading and gigatoken JSON preload, passes zero-copy Arrow string buffers through an
-  equivalence-verified gigatoken batch encoder (with automatic fallback to forked HF Rust encode_batch_fast),
-  and runs bit-exact TRL BFD packing directly over flat int32 NumPy buffers in one pass. Achieves 8.501x
-  (+750.15%) speedup on qwen3-4b-data-processing-cpu16 with 100% bit-exact batch_digests_sha256.
+  Replaced unbatched per-row Python tokenization, single-threaded Parquet decompression, throwaway attention_mask
+  allocation, and multi-pass Arrow disk serialization in raw-text preparation with a fused in-memory pipeline
+  (halo/data/preprocessed/parquet_reader.py, batch_text_packing.py, preparation.py, prepare_dataset_tool.py,
+  tokenization.py, halo/data/pipeline/coordinated_map.py). Uses mmap + Compact Thrift page scanning + 16-thread
+  GIL-free pyarrow.Codec decompression into single-chunk StringArray (eliminating combine_chunks copy) overlapped
+  concurrently with tokenizer loading and gigatoken preload, runs equivalence-verified zero-copy Arrow-to-gigatoken
+  encoding (with thread-safe ThreadPoolExecutor HF Rust encode_batch_fast fallback), and runs exact Python integer
+  bitmask BFD packing directly over flat int32 NumPy arrays with vectorized EOS insertion and shared zero-copy int8
+  attention_mask views. Achieves 10.4769x (+947.69%) on qwen3-4b-data-processing-cpu16 and 10.7148x (+971.48%) on
+  qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests_sha256 on 16 pinned CPUs ($0 GPU).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -76,23 +78,24 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "rows per second over the whole pinned text sample, on 16 pinned CPUs"
-  unit: "rows/s"
-  baseline: 2677.6
-  value: 22763.5
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
   repeats: 3
   seed: null
-  conditions: >-
-    reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+  baseline: 2373.2
+  value: 24863.3
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 8.5015 (+750.15%): the geometric mean of the speedups of
+    per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 10.4769 (+947.69%): the geometric mean of the speedups of
     the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
-    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head's
-    warm-up launch: whole sample 62.0/30.8, 32.8. Seconds the head's median saves in the clock and from launch to exit: whole
-    sample 33.0/31.2. The head's warm-up launch in the clock over its measured median: whole sample 0.95. CPU seconds in
-    the clock per pinned CPU and second, the median base/head: whole sample 0.68/0.13 by process tree, -/- by cgroup.
+    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s
+    warm-up launch: whole sample 73.6/37.4, 45.4. Seconds the head''s median saves in the clock and from launch to exit: whole
+    sample 38.1/36.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.21. CPU seconds in
+    the clock per pinned CPU and second, the median base/head: whole sample 0.69/0.15 by process tree, -/- by cgroup.'
   points:
-    - {label: "whole sample", baseline: 2677.6, value: 22763.5}
+  - label: whole sample
+    baseline: 2373.2
+    value: 24863.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -163,13 +166,16 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
+  - "competition/result_tokenization.json"
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+notes: "Also verified on qwen3-4b-tokenization-cpu16 on the exact same commit a4858a99: 2,830,644.9 -> 30,329,871.3 text-tokens/s (10.7148x / +971.48%, all checks passed; see competition/result_tokenization.json)."
 limitations: >-
   Applies to raw-text (mode=text, non-VLM, train_on_completions_only=False) HF fast tokenizers whose vocabulary fits
-  in int32 and that pass the runtime equivalence probe for gigatoken (falling back automatically to multi-core HF
+  in int32 and that pass the runtime equivalence probe for gigatoken (falling back automatically to multi-threaded HF
   Rust encode_batch_fast when gigatoken diverges or is absent, and to standard Halo maps for chat/VLM/append_eos=False
   packed corpora or wrapped packing).
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   reference_row: "qwen3-4b-data-processing-cpu16"
+  secondary_reference_row: "qwen3-4b-tokenization-cpu16"
+  secondary_speedup: 10.7148
