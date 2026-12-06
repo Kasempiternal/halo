@@ -169,7 +169,6 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
@@ -177,12 +176,27 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # tokens, so the experts take only the divide, with no collective. For power-of-two divisors, multiplying
+            # by the exact IEEE-754 reciprocal via _foreach_mul_ is bit-identical to per-tensor div_ while collapsing
+            # per-expert launches into one multi-tensor kernel.
+            top_model = self._top_level_model()
+            expert_ids = self._get_sharded_expert_param_ids()
+            cached = getattr(self, "_sharded_expert_params_cache", None)
+            if cached is None or cached[0] is not top_model or cached[1] is not expert_ids:
+                expert_all = [p for p in top_model.parameters() if id(p) in expert_ids]
+                self._sharded_expert_params_cache = (top_model, expert_ids, expert_all)
+            else:
+                expert_all = cached[2]
+            expert_grads = [p.grad for p in expert_all if p.requires_grad and p.grad is not None]
+            if expert_grads and expert_divisor != 1:
+                if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
+                    torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
+                else:
+                    for grad in expert_grads:
+                        grad.div_(expert_divisor)
             return
+
+        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]

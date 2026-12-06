@@ -27,7 +27,9 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_RMS_NORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
+from halo.models.segment_markers import SegmentMarkers
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.packed_forward import build_packed_rows
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.parallelism import single_process_ep_config
 
@@ -189,17 +191,18 @@ def test_offline_grpo_packed_scoring_matches_padded_on_nemotron_h():
         mask[i, max_p - p_len : max_p + c_len] = 1
     comp_mask = mask[:, -max_c:]
 
-    def _make_trainer(model, packed: bool) -> OfflineGRPOTrainer:
+    def _make_trainer(model, packed: bool, align: int = 1) -> OfflineGRPOTrainer:
         t = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
         t.model = model
         t._use_chunked_grpo_logprobs = True
         t._packs_microbatches = packed
+        t._packed_token_align = align
         t.temperature = 1.0
         t.accelerator = SimpleNamespace(unwrap_model=lambda m, **kw: m)
         return t
 
     logps_pad = _make_trainer(model_pad, False)._get_per_token_logps(model_pad, ids, mask, max_c)
-    logps_pack = _make_trainer(model_pack, True)._get_per_token_logps(model_pack, ids, mask, max_c)
+    logps_pack = _make_trainer(model_pack, True, align=16)._get_per_token_logps(model_pack, ids, mask, max_c)
     torch.testing.assert_close(logps_pack * comp_mask, logps_pad * comp_mask, atol=1e-4, rtol=1e-4)
 
     (logps_pad * comp_mask).sum().backward()
@@ -208,6 +211,29 @@ def test_offline_grpo_packed_scoring_matches_padded_on_nemotron_h():
         assert n1 == n2
         if p1.grad is not None or p2.grad is not None:
             torch.testing.assert_close(p2.grad, p1.grad, atol=1e-3, rtol=1e-3, msg=n1)
+
+
+def test_build_packed_rows_align_to_adds_isolated_unscored_tail():
+    ids = torch.tensor([[10, 11, 12, 13, 14, 0], [20, 21, 22, 0, 0, 0]], dtype=torch.long)
+    spans = [(0, 5), (0, 3)]
+    widths = [2, 1]
+    markers = SegmentMarkers(seq_idx=True, cu_seq_lens=True)
+
+    rows = build_packed_rows(ids, spans, widths, markers, align_to=16)
+    assert rows.input_ids.shape == (1, 16)
+    assert rows.position_ids.shape == (1, 16)
+    # Real docs occupy [0..4] and [5..7]; isolated tail occupies [8..15] with restarted positions and seq_idx=2.
+    assert rows.position_ids[0, 8].item() == 0
+    assert rows.kwargs["seq_idx"][0, :5].eq(0).all()
+    assert rows.kwargs["seq_idx"][0, 5:8].eq(1).all()
+    assert rows.kwargs["seq_idx"][0, 8:].eq(2).all()
+    assert rows.kwargs["cu_seq_lens_q"].tolist() == [0, 5, 8, 16]
+    assert int(rows.hidden_index.max().item()) < 8
+
+    # Already aligned -> no dummy tail appended.
+    rows_exact = build_packed_rows(ids, spans, widths, markers, align_to=8)
+    assert rows_exact.input_ids.shape == (1, 8)
+    assert rows_exact.kwargs["cu_seq_lens_q"].tolist() == [0, 5, 8]
 
 
 def test_default_offline_grpo_attn_prefers_flash_for_packable_nemotron_h():

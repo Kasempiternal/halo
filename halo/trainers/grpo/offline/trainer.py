@@ -318,10 +318,11 @@ class OfflineGRPOTrainer(
         except ValueError:
             return
         self._packs_microbatches = True
+        self._packed_token_align = 256
         if is_global_main_process():
             logger.info(
                 f"Offline GRPO: packing {self.args.per_device_train_batch_size}-row micro-batches into document-"
-                f"isolated varlen sequences ({attn_impl})"
+                f"isolated varlen sequences ({attn_impl}, align_to={self._packed_token_align})"
             )
 
     def _loss_logits_width(self) -> LogitsWidth | None:

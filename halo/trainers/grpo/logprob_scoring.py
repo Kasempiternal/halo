@@ -182,6 +182,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by a trainer whose train-mode rows reach the backbone as flattened micro-batches (a packed varlen call per
     # call of the scorer) instead of one call per row.
     _packs_microbatches = False
+    # Optional token alignment for packed micro-batches (1 disables tail alignment).
+    _packed_token_align = 1
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -401,7 +403,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         markers = segment_markers_for(unwrapped_model.config)
         if not markers.cu_seq_lens and is_flash_attn_implementation(effective_attn_implementation(unwrapped_model.config)):
             markers = SegmentMarkers(seq_idx=markers.seq_idx, cu_seq_lens=True)
-        rows = build_packed_rows(input_ids, spans, widths, markers)
+        rows = build_packed_rows(input_ids, spans, widths, markers, align_to=self._packed_token_align)
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])

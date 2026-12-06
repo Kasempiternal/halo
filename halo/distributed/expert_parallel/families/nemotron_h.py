@@ -18,13 +18,13 @@ from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.module_tree import backbone_with_layers
 from halo.models.moe.family_specs import NEMOTRON_H
 
-# Conservative per-token marginal saved activation bytes per Nemotron-H block kind (includes 1.35x EP imbalance cushion).
-_MOE_BYTES_PER_TOKEN = 175_000
-_ATTN_BYTES_PER_TOKEN = 35_000
-_MAMBA_BYTES_PER_TOKEN = 85_000
-_TRANSIENT_BYTES_PER_TOKEN = 420_000
-_TRANSIENT_BASE_BYTES = 4 << 30
-_HBM_BUDGET_FRACTION = 0.80
+# Calibrated per-token marginal saved activation bytes per Nemotron-H block kind (includes ~20% EP imbalance cushion).
+_MOE_BYTES_PER_TOKEN = 105_000
+_ATTN_BYTES_PER_TOKEN = 26_000
+_MAMBA_BYTES_PER_TOKEN = 68_000
+_TRANSIENT_BYTES_PER_TOKEN = 530_000
+_TRANSIENT_BASE_BYTES = 3 << 30
+_HBM_BUDGET_FRACTION = 0.84
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -171,28 +171,27 @@ def _local_param_bytes(param: nn.Parameter) -> int:
 def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None:
     if in_backward_pass():
         return
-    blocks = [m for m in module.modules() if _is_nemotron_block(m)]
-    if not blocks:
-        return
-
-    # Latch the set of blocks originally enabled for GC (idempotent across steps and PEFT wraps).
-    orig_gc: set[int] | None = getattr(module, "_nemotron_orig_gc_ids", None)
-    if orig_gc is None:
-        if not any(getattr(b, "gradient_checkpointing", False) for b in blocks):
+    # Cache checkpointed blocks and their kinds once GC is enabled so we avoid walking 1,500+ submodules every step.
+    cached_gc: tuple[list[nn.Module], list[str]] | None = getattr(module, "_nemotron_gc_cache", None)
+    if cached_gc is None:
+        blocks = [m for m in module.modules() if _is_nemotron_block(m)]
+        if not blocks:
             return
-        orig_gc = {id(b) for b in blocks if getattr(b, "gradient_checkpointing", False)}
-        module._nemotron_orig_gc_ids = orig_gc
-    elif not orig_gc:
-        return
+        gc_blocks = [b for b in blocks if getattr(b, "gradient_checkpointing", False)]
+        if not gc_blocks:
+            return
+        kinds = [_block_kind(b) for b in gc_blocks]
+        cached_gc = (gc_blocks, kinds)
+        module._nemotron_gc_cache = cached_gc
+    else:
+        gc_blocks, kinds = cached_gc
 
     if not (module.training and torch.is_grad_enabled()):
-        for b in blocks:
-            if id(b) in orig_gc:
-                b.gradient_checkpointing = True
+        for b in gc_blocks:
+            b.gradient_checkpointing = True
         return
 
     # Skip if activation offloading is active on any checkpointed block.
-    gc_blocks = [b for b in blocks if id(b) in orig_gc]
     for b in gc_blocks:
         fn = getattr(b, "_gradient_checkpointing_func", None)
         if fn is not None and "offload" in repr(fn).lower():
@@ -209,17 +208,23 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
     total_hbm = torch.cuda.get_device_properties(device).total_memory
     alloc_bytes = torch.cuda.memory_allocated(device)
 
-    # Reserve for unallocated step-1 gradients and Adam moments using local shard sizes (FSDP2 DTensor safe).
-    cached_floor: int | None = getattr(module, "_nemotron_static_floor", None)
-    if cached_floor is None:
+    # Estimate static GPU memory (weights + live or step-1 optimizer states + gradients) using local FSDP2 shard sizes.
+    param_bytes: tuple[int, int] | None = getattr(module, "_nemotron_param_bytes", None)
+    if param_bytes is None:
         root_ref = getattr(module, "_nemotron_root_ref", None)
         root = root_ref() if callable(root_ref) else None
         param_owner = root if root is not None else module
         weight_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda)
         trainable_bytes = sum(_local_param_bytes(p) for p in param_owner.parameters() if p.is_cuda and p.requires_grad)
-        cached_floor = weight_bytes + 4 * trainable_bytes
-        module._nemotron_static_floor = cached_floor
-    static_bytes = max(alloc_bytes, cached_floor)
+        param_bytes = (weight_bytes, trainable_bytes)
+        module._nemotron_param_bytes = param_bytes
+    weight_bytes, trainable_bytes = param_bytes
+    has_grad = any(p.grad is not None for p in gc_blocks[0].parameters())
+    if alloc_bytes > weight_bytes + int(1.5 * trainable_bytes):
+        static_bytes = alloc_bytes if has_grad else alloc_bytes + trainable_bytes
+    else:
+        static_bytes = max(alloc_bytes, weight_bytes) + (2 if has_grad else 3) * trainable_bytes
+    module._nemotron_last_static_bytes = static_bytes
 
     # Rank-uniform decision across all EP/DP ranks so every rank checkpoints the exact same layers.
     if dist.is_initialized() and dist.get_world_size() > 1:
@@ -227,7 +232,6 @@ def _selective_gc_pre_hook(module: nn.Module, args: tuple, kwargs: dict) -> None
         dist.all_reduce(stats, op=dist.ReduceOp.MAX)
         tokens, static_bytes = int(stats[0].item()), int(stats[1].item())
 
-    kinds = [_block_kind(b) for b in gc_blocks]
     unckpt = plan_nemotron_selective_checkpointing(kinds, tokens, static_bytes, total_hbm)
     for idx, b in enumerate(gc_blocks):
         b.gradient_checkpointing = idx not in unckpt
