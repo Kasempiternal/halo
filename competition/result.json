@@ -10,9 +10,9 @@
  "cpus_pinned": null,
  "warm_up": "point",
  "base_commit": "f08583f65e4bb927f0f3d61d6d16daaa01ef7824",
- "head_commit": "8ba03aa5c8fed728b4ae6fcedeee0f2c19ccc790",
+ "head_commit": "43523a6d94f3a1a90f260e46311bc885ad8d8b4d",
  "head": {
-  "commit": "8ba03aa5c8fed728b4ae6fcedeee0f2c19ccc790",
+  "commit": "43523a6d94f3a1a90f260e46311bc885ad8d8b4d",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -348,114 +348,114 @@
    "key": "6144x8",
    "fit_problems": [],
    "base_fits": true,
-   "base_peak_allocated_gib": 44.02398157119751,
+   "base_peak_allocated_gib": 43.98996877670288,
    "head_fits": true,
-   "head_peak_allocated_gib": 58.174198627471924,
-   "base_rate": 4.486130688477958,
+   "head_peak_allocated_gib": 57.63402700424194,
+   "base_rate": 4.484726033532644,
    "base_repeats": [
-    4.486130688477958,
-    4.476192820055717,
-    4.4896801657033425
+    4.484726033532644,
+    4.479862364960323,
+    4.48732381117819
    ],
-   "base_time_to_first_step_s": 164.58394122123718,
-   "base_time_to_window_s": 172.48636674880981,
-   "base_step1_grad_norm": 0.5295829772949219,
+   "base_time_to_first_step_s": 166.0549817085266,
+   "base_time_to_window_s": 173.9137327671051,
+   "base_step1_grad_norm": 0.5295863747596741,
    "base_step1_grad_norm_range": [
-    0.5295771956443787,
-    0.5295881628990173
+    0.5295684933662415,
+    0.5295912623405457
    ],
    "base_launches": [
     {
-     "samples_per_second_per_gpu": 4.486130688477958,
-     "peak_mem_allocated_gib": 44.02374887466431,
-     "peak_mem_reserved_gib": 47.046875,
-     "time_to_first_step_s": 159.6296079158783,
-     "time_to_window_s": 167.51582217216492,
+     "samples_per_second_per_gpu": 4.484726033532644,
+     "peak_mem_allocated_gib": 43.89633226394653,
+     "peak_mem_reserved_gib": 46.890625,
+     "time_to_first_step_s": 166.0549817085266,
+     "time_to_window_s": 173.9137327671051,
      "step1_loss": -0.12064364552497864,
-     "loss_mean": -0.15910778862584118,
-     "step1_grad_norm": 0.5295771956443787,
-     "grad_norm_median": 0.6347918510437012,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/base-1"
+     "loss_mean": -0.1599390371091137,
+     "step1_grad_norm": 0.5295863747596741,
+     "grad_norm_median": 0.6264383792877197,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/base-1"
     },
     {
-     "samples_per_second_per_gpu": 4.476192820055717,
-     "peak_mem_allocated_gib": 44.02398157119751,
-     "peak_mem_reserved_gib": 47.06640625,
-     "time_to_first_step_s": 164.58394122123718,
-     "time_to_window_s": 172.48636674880981,
-     "step1_loss": -0.12064364552497864,
-     "loss_mean": -0.1572869380729066,
-     "step1_grad_norm": 0.5295829772949219,
-     "grad_norm_median": 0.6012279391288757,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/base-2"
-    },
-    {
-     "samples_per_second_per_gpu": 4.4896801657033425,
-     "peak_mem_allocated_gib": 43.9391303062439,
+     "samples_per_second_per_gpu": 4.479862364960323,
+     "peak_mem_allocated_gib": 43.98996877670288,
      "peak_mem_reserved_gib": 46.96875,
-     "time_to_first_step_s": 189.9917516708374,
-     "time_to_window_s": 197.89925384521484,
+     "time_to_first_step_s": 158.10875511169434,
+     "time_to_window_s": 165.9351053237915,
      "step1_loss": -0.12064364552497864,
-     "loss_mean": -0.15846330217189258,
-     "step1_grad_norm": 0.5295881628990173,
-     "grad_norm_median": 0.6251026391983032,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/base-3"
+     "loss_mean": -0.15881288796663284,
+     "step1_grad_norm": 0.5295684933662415,
+     "grad_norm_median": 0.6145164966583252,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/base-2"
+    },
+    {
+     "samples_per_second_per_gpu": 4.48732381117819,
+     "peak_mem_allocated_gib": 43.941771030426025,
+     "peak_mem_reserved_gib": 46.83203125,
+     "time_to_first_step_s": 176.08742928504944,
+     "time_to_window_s": 183.8773856163025,
+     "step1_loss": -0.12064364552497864,
+     "loss_mean": -0.1591915524931568,
+     "step1_grad_norm": 0.5295912623405457,
+     "grad_norm_median": 0.6094631552696228,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/base-3"
     }
    ],
-   "head_rate": 21.900574771523587,
+   "head_rate": 23.656063771180392,
    "head_repeats": [
-    21.900574771523587,
-    21.929536164842318,
-    21.8639384144968
+    23.656063771180392,
+    23.606837253926066,
+    23.762077087559888
    ],
-   "head_time_to_first_step_s": 169.59871220588684,
-   "head_time_to_window_s": 172.11785984039307,
-   "head_step1_grad_norm": 0.5306714177131653,
+   "head_time_to_first_step_s": 185.22399711608887,
+   "head_time_to_window_s": 187.58288097381592,
+   "head_step1_grad_norm": 0.5314778089523315,
    "head_step1_grad_norm_range": [
-    0.5306466817855835,
-    0.5306845903396606
+    0.5313361883163452,
+    0.5315161943435669
    ],
    "head_launches": [
     {
-     "samples_per_second_per_gpu": 21.900574771523587,
-     "peak_mem_allocated_gib": 58.13465642929077,
-     "peak_mem_reserved_gib": 60.244140625,
-     "time_to_first_step_s": 152.02954769134521,
-     "time_to_window_s": 154.54847526550293,
-     "step1_loss": -0.12065021693706512,
-     "loss_mean": -0.16078365827449645,
-     "step1_grad_norm": 0.5306714177131653,
-     "grad_norm_median": 0.6174932718276978,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/head-1"
+     "samples_per_second_per_gpu": 23.656063771180392,
+     "peak_mem_allocated_gib": 57.61814641952515,
+     "peak_mem_reserved_gib": 59.833984375,
+     "time_to_first_step_s": 187.9660289287567,
+     "time_to_window_s": 190.49210357666016,
+     "step1_loss": -0.12066363543272018,
+     "loss_mean": -0.15949287683223234,
+     "step1_grad_norm": 0.5315161943435669,
+     "grad_norm_median": 0.611030638217926,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/head-1"
     },
     {
-     "samples_per_second_per_gpu": 21.929536164842318,
-     "peak_mem_allocated_gib": 58.174198627471924,
-     "peak_mem_reserved_gib": 60.283203125,
-     "time_to_first_step_s": 169.59871220588684,
-     "time_to_window_s": 172.11785984039307,
-     "step1_loss": -0.12065021693706512,
-     "loss_mean": -0.15920952594641483,
-     "step1_grad_norm": 0.5306466817855835,
-     "grad_norm_median": 0.5970215201377869,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/head-2"
+     "samples_per_second_per_gpu": 23.606837253926066,
+     "peak_mem_allocated_gib": 57.63402700424194,
+     "peak_mem_reserved_gib": 59.853515625,
+     "time_to_first_step_s": 164.8068437576294,
+     "time_to_window_s": 167.30589365959167,
+     "step1_loss": -0.12066363543272018,
+     "loss_mean": -0.15960963298049238,
+     "step1_grad_norm": 0.5313361883163452,
+     "grad_norm_median": 0.6065168380737305,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/head-2"
     },
     {
-     "samples_per_second_per_gpu": 21.8639384144968,
-     "peak_mem_allocated_gib": 58.133567810058594,
-     "peak_mem_reserved_gib": 60.205078125,
-     "time_to_first_step_s": 178.93279886245728,
-     "time_to_window_s": 181.42118215560913,
-     "step1_loss": -0.12065021693706512,
-     "loss_mean": -0.15869773045709037,
-     "step1_grad_norm": 0.5306845903396606,
-     "grad_norm_median": 0.6284906268119812,
-     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8/6144x8/head-3"
+     "samples_per_second_per_gpu": 23.762077087559888,
+     "peak_mem_allocated_gib": 57.62958383560181,
+     "peak_mem_reserved_gib": 59.833984375,
+     "time_to_first_step_s": 185.22399711608887,
+     "time_to_window_s": 187.58288097381592,
+     "step1_loss": -0.12066363543272018,
+     "loss_mean": -0.15906286743855236,
+     "step1_grad_norm": 0.5314778089523315,
+     "grad_norm_median": 0.5961878299713135,
+     "dir": "/tmp/local_results/nemotron-3.5-lightning-offline-grpo-ep8-pass6/6144x8/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.881840564246681,
+   "speedup": 5.274806887712241,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -467,9 +467,9 @@
     },
     "step1_loss": {
      "head": [
-      -0.12065021693706512,
-      -0.12065021693706512,
-      -0.12065021693706512
+      -0.12066363543272018,
+      -0.12066363543272018,
+      -0.12066363543272018
      ],
      "band": [
       -0.12185008198022843,
@@ -480,9 +480,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": -0.1582860096235468,
-     "head_mean": -0.15956363822600053,
-     "allowed": 0.0037467521168018944,
+     "base_mean": -0.15931449252296778,
+     "head_mean": -0.159388459083759,
+     "allowed": 0.0016847376780989858,
      "outside": []
     }
    },
@@ -499,14 +499,14 @@
   }
  ],
  "verdict": {
-  "gain": 4.88184056424668,
+  "gain": 5.274806887712241,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 2338.2,
- "launch_seconds": 2299.2,
+ "wall_seconds": 2355.9,
+ "launch_seconds": 2313.2,
  "launches": 8
 }

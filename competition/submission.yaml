@@ -31,24 +31,33 @@ track: "opt-nemotron"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Varlen FlashAttention-3 packed offline GRPO, fused Triton Mamba-2 SSD, SM90 kernels, and calibrated selective GC for Nemotron 3.5 Lightning EP=8"
+title: "Varlen FA3 packed offline GRPO, atomic-free Triton Mamba-2 SSD, FSDP2 prefetch, deferred grad scale, fused norm/router/pad, and coalesced AR for Nemotron 3.5 EP=8"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Optimized Nemotron 3.5 Lightning 30B-A3B EP=8 + FSDP2 offline GRPO across five Nsight Systems-driven passes
-  (halo/kernels/mamba2_ssd.py, nemotron_h.py, moe_permute.py, halo/models/families/nemotron_h.py,
-  halo/distributed/expert_parallel/families/nemotron_h.py, halo/distributed/expert_parallel/moe_layer/layer.py,
-  halo/distributed/expert_parallel/deepep/backends.py, halo/optimizers/adamw_bf16.py,
-  halo/trainers/grpo/packed_forward.py, logprob_scoring.py, offline/trainer.py,
-  halo/trainers/parallelism/grad_sync.py, halo/entrypoints/model_setup.py, scripts/training/grpo/offline.py):
-  (1) native seq_idx-isolated Triton Mamba-2 SSD (forward+backward) eliminating dense-padding recurrence waste;
-  (2) fused Triton grouped gated RMSNorm, ReLU2, and coalesced DeepEP wire padding + shared-expert dispatch overlap;
-  (3) SM90 Hopper multi-tensor AdamWBF16 launch and vectorized power-of-two single-group EP gradient scaling;
-  (4) automatic document-isolated varlen micro-batch packing with Hopper FlashAttention-3 and 256-token unscored
-  isolated tail alignment (stripping 42.5% padding waste and eliminating cuBLASLt cubin-load stalls);
-  (5) rank-synchronized HBM-calibrated selective gradient checkpointing hooked directly onto the backbone,
-  uncheckpointing all 52/52 blocks safely within 58.2 GiB peak HBM. Achieves 4.8818x (+388.18%) on 8x H100
-  nemotron-3.5-lightning-offline-grpo-ep8 (4.49 -> 21.9 samples/s/GPU) with all correctness checks passing.
+  Optimized Nemotron 3.5 Lightning 30B-A3B EP=8 + FSDP2 offline GRPO across six Nsight Systems-driven passes
+  (halo/kernels/mamba2_ssd.py, nemotron_h.py, moe_permute.py, grad_norm.py, halo/models/families/nemotron_h.py,
+  halo/distributed/fsdp.py, halo/distributed/expert_parallel/families/nemotron_h.py, parallelize.py,
+  moe_layer/{layer,compute,grad_sync}.py, deepep/{backends,dispatcher}.py, halo/optimizers/adamw_bf16.py,
+  halo/trainers/{hidden_state_forward.py,loop/dataloaders.py},
+  halo/trainers/grpo/{packed_forward,logprob_scoring}.py, offline/{group_sampler,trainer}.py,
+  halo/trainers/parallelism/{grad_sync,grad_clipping}.py, halo/entrypoints/model_setup.py,
+  scripts/training/grpo/offline.py):
+  (1) native seq_idx-isolated atomic-free Triton Mamba-2 SSD (fwd+bwd, exact fp16/fp32 auto precision, nchunks=2
+  warmup with do_not_specialize=['nchunks'] preserving 128-bit vector loads);
+  (2) fused Triton grouped gated RMSNorm, ReLU2, single-launch sigmoid-biased top-k router, and zero-copy
+  2688->2816 DeepEP wire padding inside _gather_reduce;
+  (3) SM90 Hopper multi-tensor AdamWBF16 with direct pinned host tables, deferred power-of-two expert 1/8 grad
+  scaling (unchanged _adam_bf16_sr_kernel TTGIR/PTX), vectorized persistent Triton multi_tensor_l2_norm_sq, and
+  merged FSDP+EP AllReduce_f32;
+  (4) automatic document-isolated varlen FA3 micro-batch packing with 256-token unscored tail alignment (gated
+  off under balancing/replay), 256-aligned 1D head targets, weakref backbone/head caches, zero-sync CPU row_spans,
+  and 2-copy pinned async H2D packed buffers;
+  (5) ZeRO-2 FSDP2 2-ahead forward prefetch (keeping LAYERS_PER_UNIT=2), 5-layer coalesced EP replicated-grad
+  AllReduce, BWD-overlapped shared-expert side stream, and rank-synchronized selective GC (dp_scope_group +
+  pre-seeded DeepEP capacity_scope, 52/52 blocks uncheckpointed within 57.6 GiB peak HBM).
+  Achieves 5.2748x (+427.48%) on 8x H100 nemotron-3.5-lightning-offline-grpo-ep8 (4.48 -> 23.7 samples/s/GPU)
+  with all correctness checks passing.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -86,22 +95,22 @@ result:
   unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 4.49
-  value: 21.9
+  baseline: 4.48
+  value: 23.7
   conditions: 'reference row nemotron-3.5-lightning-offline-grpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps,
     one discarded warm-up launch per side per point, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824,
-    gain 4.8818 (+388.18%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
+    gain 5.2748 (+427.48%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted
     as 1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
-    allocated GiB, base/head: seq 6k, batch 8 44.0/58.2. Median seconds from launch to the end of step 1, base/head: seq 6k,
-    batch 8 164.6/169.6. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 172.5/172.1.
+    allocated GiB, base/head: seq 6k, batch 8 44.0/57.6. Median seconds from launch to the end of step 1, base/head: seq 6k,
+    batch 8 166.1/185.2. Median seconds from launch to the start of the measured window, base/head: seq 6k, batch 8 173.9/187.6.
     Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 6k, batch 8 0.5
     (0.5 to 0.5)/0.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
     held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k, batch
     8 378/378, as the first base repeat.'
   points:
   - label: seq 6k, batch 8
-    baseline: 4.49
-    value: 21.9
+    baseline: 4.48
+    value: 23.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
