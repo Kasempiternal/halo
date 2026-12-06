@@ -31,20 +31,21 @@ track: "opt-meta"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton kernels, masked softcapped CE, and 3-regime selective checkpointing/offload for Muse Glimmer 30B"
+title: "Fused Triton kernels, shared-dropout cuBLAS LoRA, SM90 AdamWBF16, and async-offload selective GC for Muse Glimmer 30B"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Added Muse Glimmer 30B CUDA/Triton kernel fusions and memory-budgeted activation management in
-  halo/kernels/softcap_cross_entropy.py, halo/kernels/muse_glimmer.py, halo/models/families/muse_glimmer.py,
-  and halo/model_loading/model_preparation.py: (1) masked-token compaction + chunked in-place softcapped
-  cross-entropy avoiding [B,S,202048] logit materialization; (2) fused Triton centered RMSNorm, post-norm +
-  residual + pre-norm, zero-copy BSHD Flash Attention QK-norm/scale/RoPE, sigmoid attention gating, SwiGLU,
-  and fused LoRA linear supporting lora_dropout > 0 via vectorized masked_scale_add + in-place addmm_;
-  (3) 3-regime memory-budgeted checkpointing that trades freed HBM for MLP-first / full-layer uncheckpointing
-  at 1k-4k and pooled pinned-CPU boundary offloading at 16k-32k. Achieves 1.5727x (+57.27%) geometric mean
-  speedup across all 5 points both sides fit on 1x H100 while cutting peak VRAM by 6.4-6.5 GiB at max batch
-  and enabling 8k, 16k, and 32k SFT on 1x H100 where base OOMs.
+  Added Muse Glimmer 30B CUDA/Triton kernel fusions, SM90 optimizer acceleration, and memory-budgeted activation
+  management in halo/kernels/softcap_cross_entropy.py, halo/kernels/muse_glimmer.py,
+  halo/models/families/muse_glimmer.py, halo/model_loading/model_preparation.py, and halo/optimizers/adamw_bf16.py:
+  (1) masked-token compaction + chunked in-place softcapped cross-entropy avoiding [B,S,202048] logit materialization;
+  (2) fused Triton centered RMSNorm, post-norm + residual + pre-norm, zero-copy BSHD Flash Attention QK-norm/scale/RoPE,
+  sigmoid attention gating, SwiGLU, and cuBLAS epilogue-fused LoRA projections including shared-dropout fused_shared_lora_2
+  (Gate+Up) and fused_shared_lora_3 (Q+K+V) supporting lora_dropout > 0; (3) SM90 Hopper multi-tensor AdamWBF16 launch;
+  (4) 3-regime memory-budgeted selective checkpointing that uncheckpoints MLP/full layers at 1k-4k and uses async
+  copy-stream pinned-CPU boundary offload with 1-layer-ahead backward H2D prefetch at 16k-32k. Achieves 1.8184x (+81.84%)
+  geometric mean speedup across all 5 points both sides fit on 1x H100 (up to 2.473x at 1k/b1) while cutting max-batch
+  VRAM by 3.7 GiB and enabling 8k (3,357.6 tok/s), 16k (3,237.2 tok/s), and 32k (2,987.6 tok/s) SFT where base OOMs.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -82,27 +83,27 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2003.5
-  value: 3151.0
+  baseline: 1988.7
+  value: 3616.4
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 1.5727 (+57.27%):
+    warm-up launch per side, 3 interleaved repeats per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 1.8184 (+81.84%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
     on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat: finite_loss,
-    batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 61.1/70.8;
-    seq 1k, largest batch that fits (6) 78.0/71.5; seq 2k, batch 1 64.4/71.1; seq 2k, largest batch that fits (3) 78.0/71.6;
-    seq 4k, batch 1 71.2/71.2; seq 4k, largest batch that fits (1) 71.2/71.2; seq 8k, batch 1 -/70.4; seq 8k, largest batch
-    that fits (1) -/70.4; seq 16k, batch 1 -/73.6; seq 16k, largest batch that fits (1) -/73.6; seq 32k, batch 1 -/73.4; seq
-    32k, largest batch that fits (1) -/73.4. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 43.7/42.5;
-    seq 1k, largest batch that fits (6) 45.3/46.4; seq 2k, batch 1 42.7/43.1; seq 2k, largest batch that fits (3) 45.5/43.5;
-    seq 4k, batch 1 44.2/43.2; seq 4k, largest batch that fits (1) 44.2/43.2; seq 8k, batch 1 -/44.3; seq 8k, largest batch
-    that fits (1) -/44.3; seq 16k, batch 1 -/46.9; seq 16k, largest batch that fits (1) -/46.9; seq 32k, batch 1 -/55.3; seq
+    batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 61.1/72.0;
+    seq 1k, largest batch that fits (6) 78.0/74.3; seq 2k, batch 1 64.4/74.7; seq 2k, largest batch that fits (3) 78.0/74.3;
+    seq 4k, batch 1 71.2/74.9; seq 4k, largest batch that fits (1) 71.2/74.9; seq 8k, batch 1 -/74.6; seq 8k, largest batch
+    that fits (1) -/74.6; seq 16k, batch 1 -/73.7; seq 16k, largest batch that fits (1) -/73.7; seq 32k, batch 1 -/76.4; seq
+    32k, largest batch that fits (1) -/76.4. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 42.6/42.5;
+    seq 1k, largest batch that fits (6) 43.8/44.2; seq 2k, batch 1 43.1/42.9; seq 2k, largest batch that fits (3) 46.8/49.7;
+    seq 4k, batch 1 45.0/44.8; seq 4k, largest batch that fits (1) 45.0/44.8; seq 8k, batch 1 -/45.9; seq 8k, largest batch
+    that fits (1) -/45.9; seq 16k, batch 1 -/46.1; seq 16k, largest batch that fits (1) -/46.1; seq 32k, batch 1 -/55.3; seq
     32k, largest batch that fits (1) -/55.3. Median seconds from launch to the start of the measured window, base/head: seq
-    1k, batch 1 46.1/44.0; seq 1k, largest batch that fits (6) 56.7/53.7; seq 2k, batch 1 46.7/45.5; seq 2k, largest batch
-    that fits (3) 57.4/50.9; seq 4k, batch 1 51.4/48.5; seq 4k, largest batch that fits (1) 51.4/48.5; seq 8k, batch 1 -/54.4;
-    seq 8k, largest batch that fits (1) -/54.4; seq 16k, batch 1 -/67.9; seq 16k, largest batch that fits (1) -/67.9; seq
-    32k, batch 1 -/101.1; seq 32k, largest batch that fits (1) -/101.1. Step-1 gradient norm, the base''s median and range
+    1k, batch 1 45.1/43.5; seq 1k, largest batch that fits (6) 55.2/51.2; seq 2k, batch 1 47.0/45.0; seq 2k, largest batch
+    that fits (3) 58.8/56.8; seq 4k, batch 1 52.5/49.5; seq 4k, largest batch that fits (1) 52.5/49.5; seq 8k, batch 1 -/55.6;
+    seq 8k, largest batch that fits (1) -/55.6; seq 16k, batch 1 -/66.3; seq 16k, largest batch that fits (1) -/66.3; seq
+    32k, batch 1 -/100.3; seq 32k, largest batch that fits (1) -/100.3. Step-1 gradient norm, the base''s median and range
     and the head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits
     (6) 1.9 (1.9 to 1.9)/1.4; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.1;
     seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (1) 1.2 (1.2 to 1.2)/1.2; seq 8k, batch 1 - (- to
@@ -115,23 +116,23 @@ result:
     repeat; seq 4k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1716.2
-    value: 2769.9
+    baseline: 1666.8
+    value: 4121.9
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2076.8
-    value: 3313.0
+    baseline: 2045.2
+    value: 3483.1
   - label: seq 2k, batch 1
-    baseline: 2030.1
-    value: 3208.8
+    baseline: 2018.4
+    value: 3654.1
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2012.4
-    value: 3282.8
+    baseline: 2051.8
+    value: 3431.3
   - label: seq 4k, batch 1
-    baseline: 2216.9
-    value: 3213.5
+    baseline: 2203.6
+    value: 3436.2
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2216.9
-    value: 3213.5
+    baseline: 2203.6
+    value: 3436.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
