@@ -19,7 +19,12 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2AllGatherBackend
+from halo.distributed.expert_parallel.deepep.ep2_allgather import (
+    EP2SymmP2PBackend,
+    EP2ZeroSyncBackend,
+    clear_ep2_len_cache,
+    clear_symm_p2p_arenas,
+)
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -177,9 +182,18 @@ class DeepEPDispatcher:
             and ep_config.ep_buffer_backend != "legacy"
             and env_flag("HALO_EP2_ALLGATHER", True)
         ):
-            self.backend = EP2AllGatherBackend(self, ep_config)
-            if is_global_main_process():
-                logger.info("DeepEPDispatcher (ep2_allgather): NVLink AllGather/ReduceScatter backend (no DeepEP IPC buffer)")
+            if env_flag("HALO_EP2_SYMM_P2P", True):
+                self.backend = EP2SymmP2PBackend(self, ep_config)
+                if is_global_main_process():
+                    logger.info(
+                        "DeepEPDispatcher (ep2_symm_p2p): SymmetricMemory Copy-Engine P2P backend with zero-sync NCCL fallback"
+                    )
+            else:
+                self.backend = EP2ZeroSyncBackend(self, ep_config)
+                if is_global_main_process():
+                    logger.info(
+                        "DeepEPDispatcher (ep2_zerosync): packed zero-sync NVLink AllGather/ReduceScatter backend"
+                    )
             return
         if not deep_ep_available():
             raise ImportError(
@@ -288,5 +302,7 @@ def destroy_all_dispatchers() -> None:
     for dispatcher in list(_live_dispatchers.values()):
         dispatcher.destroy(free_buffer=False)
     free_all_ep_buffers()
+    clear_ep2_len_cache()
+    clear_symm_p2p_arenas()
     # The capacity entries hold their EP groups, which would pin every communicator past teardown.
     capacity_scope.clear()

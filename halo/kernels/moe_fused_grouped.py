@@ -4,6 +4,8 @@ activations, token/GLU grads, and deterministic fp32 router-weight grads, and op
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -229,8 +231,316 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         return grad_tokens, grad_gu_w, grad_down_w, grad_w, None, None, None, None, None
 
 
-def warm_fused_grouped_moe_kernels(width: int, combine: GluCombine, device: torch.device, dtype: torch.dtype) -> None:
-    """Compile the fused GLU+weighted backward kernel for ``width`` ahead of the first EP dispatch."""
+@triton.jit(do_not_specialize=["n_cap", "in_stride", "out_stride"])
+def _gather_rows_bounded_kernel(
+    src_ptr,
+    idx_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_cap,
+    in_stride,
+    out_stride,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Gather ``out[r] = src[idx[r]]`` only for ``r < *n_valid_ptr``; tail rows exit immediately."""
+    row = tl.program_id(0).to(tl.int64)
+    n_valid = tl.load(n_valid_ptr).to(tl.int64)
+    if row >= n_valid or row >= n_cap:
+        return
+    src_row = tl.load(idx_ptr + row).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    vals = tl.load(src_ptr + src_row * in_stride + cols, mask=mask, other=0.0)
+    tl.store(out_ptr + row * out_stride + cols, vals, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_cap"])
+def _glu_fwd_bounded_kernel(
+    gate_up_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_cap,
+    width,
+    stride_gu,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    n_valid = tl.load(n_valid_ptr).to(tl.int64)
+    if row0 >= n_valid:
+        return
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_valid) & (row < n_cap)
+        base = gate_up_ptr + row * stride_gu
+        gate = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(base + width + cols, mask=mask, other=0.0).to(tl.float32)
+        if ACTIVATION == 0:
+            out = gate * tl.sigmoid(gate) * up
+        elif ACTIVATION == 1:
+            activated, _ = _gelu_tanh_terms(gate)
+            out = activated * up
+        else:
+            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            out = activated * up_g
+        tl.store(out_ptr + row * width + cols, out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_cap", "inv_grad_divisor", "weight_grad"])
+def _fused_glu_weighted_bwd_bounded_kernel(
+    gate_up_ptr,
+    d_act_raw_ptr,
+    weights_ptr,
+    n_valid_ptr,
+    d_gate_up_ptr,
+    act_weighted_ptr,
+    grad_weights_ptr,
+    n_cap,
+    width,
+    stride_gu,
+    stride_da,
+    stride_dgu,
+    stride_aw,
+    inv_grad_divisor,
+    weight_grad,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    n_valid = tl.load(n_valid_ptr).to(tl.int64)
+    if row >= n_valid or row >= n_cap:
+        if (weight_grad != 0) & (row < n_cap):
+            tl.store(grad_weights_ptr + row, 0.0)
+        return
+    w = tl.load(weights_ptr + row).to(tl.float32)
+    w_act = w * inv_grad_divisor
+    gu_row = gate_up_ptr + row * stride_gu
+    da_row = d_act_raw_ptr + row * stride_da
+    dgu_row = d_gate_up_ptr + row * stride_dgu
+    aw_row = act_weighted_ptr + row * stride_aw
+    dot_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+    for start in range(0, width, BLOCK_M):
+        cols = start + tl.arange(0, BLOCK_M)
+        mask = cols < width
+        gate = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(gu_row + width + cols, mask=mask, other=0.0).to(tl.float32)
+        da_raw = tl.load(da_row + cols, mask=mask, other=0.0).to(tl.float32)
+        dout = da_raw * w
+
+        if ACTIVATION == 0:
+            sig = tl.sigmoid(gate)
+            activated = gate * sig
+            act_out = activated * up
+            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
+            dup = dout * activated
+        elif ACTIVATION == 1:
+            activated, tanh_inner = _gelu_tanh_terms(gate)
+            act_out = activated * up
+            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+            dgate = dout * up * activation_grad
+            dup = dout * activated
+        else:
+            activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+                gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+            )
+            act_out = activated * up_g
+            dglu = s + gate_a * alpha * s * (1.0 - s)
+            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+            dgate = dout * up_g * dglu * gate_in
+            dup = dout * activated * up_in
+
+        if weight_grad:
+            dot_acc += da_raw * act_out
+
+        tl.store(aw_row + cols, act_out * w_act, mask=mask)
+        tl.store(dgu_row + cols, dgate, mask=mask)
+        tl.store(dgu_row + width + cols, dup, mask=mask)
+
+    if weight_grad:
+        tl.store(grad_weights_ptr + row, tl.sum(dot_acc, axis=0))
+
+
+def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch.Tensor) -> torch.Tensor:
+    n_cap = idx.shape[0]
+    hidden = src.shape[1]
+    out = torch.empty((n_cap, hidden), device=src.device, dtype=src.dtype)
+    if n_cap == 0:
+        return out
+    if not src.is_cuda:
+        n_v = int(n_valid_ptr.item())
+        if n_v > 0:
+            out[:n_v].copy_(src.index_select(0, idx[:n_v]))
+        return out
+    src_c = src if src.stride(-1) == 1 else src.contiguous()
+    block_h = 1024
+    grid = (n_cap, triton.cdiv(hidden, block_h))
+    _gather_rows_bounded_kernel[grid](
+        src_c, idx, n_valid_ptr, out, n_cap, src_c.stride(0), out.stride(0), HIDDEN=hidden, BLOCK_H=block_h, num_warps=4
+    )
+    return out
+
+
+class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
+    """Zero-sync static-capacity SonicMoE block computing ``grad_tokens`` before ``dW`` for DualPipe overlap."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        gate_up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+        combine: GluCombine,
+        inv_grad_divisor: float,
+        after_dx_cb: Callable[[torch.Tensor, torch.Tensor | None], None] | None = None,
+    ) -> torch.Tensor:
+        offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
+        n_valid_ptr = offs_i32[-1:]
+        sorted_weights = sorted_weights.contiguous()
+        sorted_token_idx = sorted_token_idx.contiguous()
+        n_cap = sorted_token_idx.shape[0]
+        width = down_proj.shape[1]
+
+        if n_cap == 0:
+            gate_up = tokens.new_empty((0, 2 * width))
+            out = torch.zeros((tokens.shape[0], tokens.shape[1]), device=tokens.device, dtype=tokens.dtype)
+        else:
+            sorted_tokens = gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            gate_up = F.grouped_mm(sorted_tokens, gate_up_proj, offs=offs_i32)
+            del sorted_tokens
+            act_out = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
+            if gate_up.is_cuda:
+                block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+                grid = (triton.cdiv(n_cap, rows), triton.cdiv(width, block_m))
+                _glu_fwd_bounded_kernel[grid](
+                    gate_up,
+                    n_valid_ptr,
+                    act_out,
+                    n_cap,
+                    width,
+                    gate_up.stride(0),
+                    **_kernel_args(combine),
+                    BLOCK_M=block_m,
+                    ROWS=rows,
+                )
+            else:
+                n_v = int(n_valid_ptr.item())
+                if n_v > 0:
+                    act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
+            expert_out = F.grouped_mm(act_out, down_proj, offs=offs_i32)
+            del act_out
+            out = gather_reduce_rows(expert_out, inv_map, sorted_weights)
+            del expert_out
+
+        ctx.save_for_backward(
+            tokens, gate_up, gate_up_proj, down_proj, sorted_weights, sorted_token_idx, inv_map, offs_i32
+        )
+        ctx.combine = combine
+        ctx.inv_grad_divisor = float(inv_grad_divisor)
+        ctx.out_dtype = tokens.dtype
+        ctx.after_dx_cb = after_dx_cb
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        tokens, gate_up, gate_up_proj, down_proj, sorted_weights, sorted_token_idx, inv_map, offs = ctx.saved_tensors
+        need_tokens, need_gu_w, need_down_w, need_w = ctx.needs_input_grad[:4]
+        n_cap = sorted_token_idx.shape[0]
+        width = down_proj.shape[1]
+        n_valid_ptr = offs[-1:]
+
+        if n_cap == 0:
+            grad_tokens = torch.zeros_like(tokens) if need_tokens else None
+            grad_gu_w = torch.zeros_like(gate_up_proj) if need_gu_w else None
+            grad_down_w = torch.zeros_like(down_proj) if need_down_w else None
+            grad_w = torch.zeros_like(sorted_weights) if need_w else None
+            return grad_tokens, grad_gu_w, grad_down_w, grad_w, None, None, None, None, None, None
+
+        if any(s == 0 for s in grad_out.stride()) or grad_out.stride(-1) != 1:
+            grad_out = grad_out.contiguous()
+        if grad_out.dtype != ctx.out_dtype:
+            grad_out = grad_out.to(ctx.out_dtype)
+
+        grad_out_sorted = gather_rows_bounded(grad_out, sorted_token_idx, n_valid_ptr)
+        d_act_raw = F.grouped_mm(grad_out_sorted, down_proj.transpose(-2, -1), offs=offs)
+
+        d_gate_up = torch.empty_like(gate_up)
+        act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
+        grad_weights_fp32 = torch.empty(n_cap if need_w else 0, device=gate_up.device, dtype=torch.float32)
+        block_m, num_warps = _block_m_for_width(width)
+        _fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
+            gate_up,
+            d_act_raw,
+            sorted_weights,
+            n_valid_ptr,
+            d_gate_up,
+            act_weighted,
+            grad_weights_fp32,
+            n_cap,
+            width,
+            gate_up.stride(0),
+            d_act_raw.stride(0),
+            d_gate_up.stride(0),
+            act_weighted.stride(0),
+            ctx.inv_grad_divisor,
+            int(need_w),
+            **_kernel_args(ctx.combine),
+            BLOCK_M=block_m,
+            num_warps=num_warps,
+        )
+        del d_act_raw
+
+        if need_tokens:
+            grad_sorted_tokens = F.grouped_mm(d_gate_up, gate_up_proj.transpose(-2, -1), offs=offs)
+            grad_tokens = gather_reduce_rows(grad_sorted_tokens, inv_map)
+            del grad_sorted_tokens
+        else:
+            grad_tokens = None
+
+        grad_w = grad_weights_fp32.to(sorted_weights.dtype) if need_w else None
+        if ctx.after_dx_cb is not None and grad_tokens is not None:
+            ctx.after_dx_cb(grad_tokens, grad_w)
+
+        grad_down_w = (
+            F.grouped_mm(act_weighted.transpose(-2, -1), grad_out_sorted, offs=offs) if need_down_w else None
+        )
+        del act_weighted, grad_out_sorted
+
+        if need_gu_w:
+            if ctx.inv_grad_divisor != 1.0:
+                d_gate_up.mul_(ctx.inv_grad_divisor)
+            sorted_tokens = gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            grad_gu_w = F.grouped_mm(sorted_tokens.transpose(-2, -1), d_gate_up, offs=offs)
+            del sorted_tokens
+        else:
+            grad_gu_w = None
+        del d_gate_up
+
+        return grad_tokens, grad_gu_w, grad_down_w, grad_w, None, None, None, None, None, None
+
+
+def warm_fused_grouped_moe_kernels(
+    width: int, combine: GluCombine, device: torch.device, dtype: torch.dtype, hidden: int = 0
+) -> None:
+    """Compile the fused GLU+weighted backward and bounded static-cap kernels ahead of the first EP dispatch."""
     if device.type != "cuda":
         return
     n_rows = 16
@@ -240,6 +550,7 @@ def warm_fused_grouped_moe_kernels(width: int, combine: GluCombine, device: torc
     d_gate_up = torch.empty_like(gate_up)
     act_weighted = torch.empty((n_rows, width), device=device, dtype=dtype)
     grad_weights = torch.empty(n_rows, device=device, dtype=torch.float32)
+    n_valid = torch.tensor([n_rows], device=device, dtype=torch.int32)
     block_m, num_warps = _block_m_for_width(width)
     _fused_glu_weighted_bwd_kernel[(n_rows,)](
         gate_up,
@@ -260,3 +571,39 @@ def warm_fused_grouped_moe_kernels(width: int, combine: GluCombine, device: torc
         BLOCK_M=block_m,
         num_warps=num_warps,
     )
+    _fused_glu_weighted_bwd_bounded_kernel[(n_rows,)](
+        gate_up,
+        d_act_raw,
+        weights,
+        n_valid,
+        d_gate_up,
+        act_weighted,
+        grad_weights,
+        n_rows,
+        width,
+        gate_up.stride(0),
+        d_act_raw.stride(0),
+        d_gate_up.stride(0),
+        act_weighted.stride(0),
+        1.0,
+        1,
+        **_kernel_args(combine),
+        BLOCK_M=block_m,
+        num_warps=num_warps,
+    )
+    glu_bm, glu_rows = (1024, 4) if width <= 1024 else (512, 8)
+    _glu_fwd_bounded_kernel[(triton.cdiv(n_rows, glu_rows), triton.cdiv(width, glu_bm))](
+        gate_up,
+        n_valid,
+        act_weighted,
+        n_rows,
+        width,
+        gate_up.stride(0),
+        **_kernel_args(combine),
+        BLOCK_M=glu_bm,
+        ROWS=glu_rows,
+    )
+    if hidden > 0:
+        src = torch.zeros((n_rows, hidden), device=device, dtype=dtype)
+        idx = torch.zeros(n_rows, device=device, dtype=torch.long)
+        gather_rows_bounded(src, idx, n_valid)

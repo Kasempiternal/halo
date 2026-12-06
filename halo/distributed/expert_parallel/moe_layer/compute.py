@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.ep2_allgather import warm_ep2_pack_kernels
 from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
@@ -17,9 +18,18 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_fused_grouped import FusedGroupedMoEFunction, warm_fused_grouped_moe_kernels
+from halo.kernels.moe_fused_grouped import (
+    FusedGroupedMoEFunction,
+    FusedGroupedMoEStaticCapFunction,
+    warm_fused_grouped_moe_kernels,
+)
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    sort_routing_by_expert,
+    sort_routing_static_cap,
+    warm_route_sort_kernels,
+)
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -178,7 +188,11 @@ class EPExpertComputeMixin:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
                 if self._can_use_fused_grouped_moe(device, dtype) and isinstance(self._fused_glu_mul, GluCombine):
-                    warm_fused_grouped_moe_kernels(self._expert_intermediate_width(), self._fused_glu_mul, device, dtype)
+                    warm_fused_grouped_moe_kernels(
+                        self._expert_intermediate_width(), self._fused_glu_mul, device, dtype, hidden=hidden
+                    )
+                if dispatched and getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "supports_zero_sync_static_cap", False):
+                    warm_ep2_pack_kernels(hidden, top_k, device)
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
@@ -267,11 +281,22 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        backend = getattr(getattr(self, "dispatcher", None), "backend", None)
+        use_static_cap = (
+            recv_counts is None
+            and self.ep_size > 1
+            and getattr(backend, "supports_zero_sync_static_cap", False)
+        )
         if tokens.dtype == output_dtype and self._can_use_fused_grouped_moe(tokens.device, output_dtype):
-            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts
-            )
+            if use_static_cap:
+                sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_static_cap(
+                    experts, weights, self.experts_per_rank
+                )
+            else:
+                counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+                sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                    experts, weights, self.experts_per_rank, counts
+                )
             divisor = max(1, getattr(self, "_expert_grad_prescaled_divisor", 1))
             if (
                 divisor > 1
@@ -282,7 +307,8 @@ class EPExpertComputeMixin:
                 inv_grad_divisor = 1.0 / divisor
             else:
                 inv_grad_divisor = 1.0
-            return FusedGroupedMoEFunction.apply(
+            fn = FusedGroupedMoEStaticCapFunction if use_static_cap else FusedGroupedMoEFunction
+            return fn.apply(
                 tokens,
                 self.gate_up_proj,
                 self.down_proj,
@@ -294,9 +320,20 @@ class EPExpertComputeMixin:
                 inv_grad_divisor,
             )
 
-        sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
-        )
+        if use_static_cap:
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_static_cap(
+                experts, weights, self.experts_per_rank
+            )
+            n_valid = int(offs[-1].item()) if offs.numel() > 0 else 0
+            sorted_token_idx = sorted_token_idx[:n_valid]
+            sorted_weights = sorted_weights[:n_valid]
+            sorted_expert_ids = sorted_expert_ids[:n_valid]
+            inv_map = torch.where(inv_map >= n_valid, n_valid, inv_map)
+            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        else:
+            sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
+                self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+            )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)

@@ -81,7 +81,13 @@ _MEMBER_ORDERS = {
         ("families",),
         ("parallelize",),
     ),
-    "distributed.expert_parallel.deepep": (("settings",), ("capacity",), ("backends",), ("dispatcher",)),
+    "distributed.expert_parallel.deepep": (
+        ("settings",),
+        ("capacity",),
+        ("backends",),
+        ("ep2_allgather",),
+        ("dispatcher",),
+    ),
     "distributed.expert_parallel.moe_layer": (
         ("compute", "routing", "grad_sync", "expert_lora", "gather", "balancing_bias"),
         ("layer", "frozen_banks"),
