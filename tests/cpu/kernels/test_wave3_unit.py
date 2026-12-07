@@ -29,11 +29,11 @@ from halo.optimizers.adamw_bf16 import AdamWBF16, _fused_update
 
 def test_wide_flash_min_seq_and_shape_validation(monkeypatch):
     monkeypatch.delenv("HALO_WIDE_FLASH_MIN_SEQ", raising=False)
-    assert flex_mod._wide_flash_min_seq() == 1024
+    assert flex_mod._wide_flash_min_seq() == 8192
     monkeypatch.setenv("HALO_WIDE_FLASH_MIN_SEQ", "2048")
     assert flex_mod._wide_flash_min_seq() == 2048
     monkeypatch.setenv("HALO_WIDE_FLASH_MIN_SEQ", "bad")
-    assert flex_mod._wide_flash_min_seq() == 1024
+    assert flex_mod._wide_flash_min_seq() == 8192
 
     q = torch.randn(4, 16, 256)
     k = torch.randn(4, 2, 256)

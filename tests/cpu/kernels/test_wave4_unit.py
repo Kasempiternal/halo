@@ -13,7 +13,9 @@ from transformers.models.gemma4 import modeling_gemma4
 from halo.distributed.expert_parallel.deepep import capacity as cap_mod
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
 from halo.distributed.expert_parallel.deepep import ep2_allgather as ep2_mod
+from halo.distributed.expert_parallel.families.gemma4_cudagraph import register_gemma4_cudagraph_runner
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
+from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.gemma4_fusions import (
     fused_gemma4_router_topk,
@@ -26,9 +28,10 @@ from halo.kernels.gemma4_fusions import (
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce, fused_rmsnorm_masked_softcap_ce
 from halo.kernels.moe_quack_grouped import _shape_wins_on_quack, can_use_quack_grouped_mm
-from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap
+from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap, sort_routing_static_cap_raw
 from halo.models.attention import sdpa_flex_sliding as flex_mod
 from halo.models.families import gemma4 as gemma4_family
+from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, invalidate_gemma4_cudagraphs
 from halo.optimizers.adamw_bf16 import AdamWBF16
 
 
@@ -268,23 +271,82 @@ def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch)
 
     assert not can_use_quack_grouped_mm(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((4, 704, 2816), dtype=torch.bfloat16))
     assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((4, 704, 2816), dtype=torch.bfloat16), transpose_a=False)
-    assert not _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 1408), dtype=torch.bfloat16), transpose_a=False)
+    assert _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 1408), dtype=torch.bfloat16), transpose_a=False)
+    assert _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 704), dtype=torch.bfloat16), transpose_a=False)
+    assert not _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 256), dtype=torch.bfloat16), transpose_a=False)
     assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((16, 2816), dtype=torch.bfloat16), transpose_a=True)
 
     orig_attn = modeling_gemma4.Gemma4TextAttention.forward
     orig_layer = modeling_gemma4.Gemma4TextDecoderLayer.forward
     orig_router = modeling_gemma4.Gemma4TextRouter.forward
+    orig_model = modeling_gemma4.Gemma4TextModel.forward
+    orig_comp = modeling_gemma4.Gemma4Model.forward
     try:
         gemma4_family.apply_gemma4_patches()
         assert getattr(modeling_gemma4.Gemma4TextAttention.forward, gemma4_family._PATCHED_ATTN_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, gemma4_family._PATCHED_LAYER_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4TextRouter.forward, gemma4_family._PATCHED_ROUTER_ATTR, False)
+        assert getattr(modeling_gemma4.Gemma4TextModel.forward, gemma4_family._PATCHED_MODEL_ATTR, False)
+        assert getattr(modeling_gemma4.Gemma4Model.forward, gemma4_family._PATCHED_COMPOSITE_MODEL_ATTR, False)
         # Verify GradientCheckpointingLayer wrapper was re-applied by patch_layer_forward.
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, "__wrapped__", None) is not None
     finally:
         modeling_gemma4.Gemma4TextAttention.forward = orig_attn
         modeling_gemma4.Gemma4TextDecoderLayer.forward = orig_layer
         modeling_gemma4.Gemma4TextRouter.forward = orig_router
+        modeling_gemma4.Gemma4TextModel.forward = orig_model
+        modeling_gemma4.Gemma4Model.forward = orig_comp
+
+
+def test_wave7_fused_causal_softmax_and_helpers():
+    torch.manual_seed(7)
+    q = torch.randn((2, 4, 16, 32), dtype=torch.float32, requires_grad=True)
+    k = torch.randn((2, 2, 16, 32), dtype=torch.float32, requires_grad=True)
+    v = torch.randn((2, 2, 16, 32), dtype=torch.float32, requires_grad=True)
+    go = torch.randn((2, 16, 4, 32), dtype=torch.float32)
+
+    o_ref = flex_mod._matmul_global_attention(q, k, v, None, 0.5, True)
+    gq_ref, gk_ref, gv_ref = torch.autograd.grad(o_ref, (q, k, v), go)
+
+    o_fused = fused_causal_matmul_global_attention(q, k, v, 0.5, save_fp32=True)
+    gq_f, gk_f, gv_f = torch.autograd.grad(o_fused, (q, k, v), go)
+    assert torch.allclose(o_fused, o_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gq_f, gq_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gk_f, gk_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gv_f, gv_ref, atol=1e-5, rtol=1e-5)
+
+    o_exact = fused_causal_matmul_global_attention(q, k, v, 0.5, save_fp32=True, exact_fwd=True)
+    gq_e, gk_e, gv_e = torch.autograd.grad(o_exact, (q, k, v), go)
+    assert torch.equal(o_exact, o_ref)
+    assert torch.allclose(gq_e, gq_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gk_e, gk_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gv_e, gv_ref, atol=1e-5, rtol=1e-5)
+
+    bias = flex_mod._cached_eff_causal_bias(8, torch.device("cpu"), torch.bfloat16)
+    assert bias.shape == (1, 1, 8, 8) and bias.dtype == torch.bfloat16
+    upper = torch.triu(torch.ones((8, 8), dtype=torch.bool), diagonal=1)
+    assert (bias[0, 0][~upper] == 0).all() and torch.isneginf(bias[0, 0][upper]).all()
+    assert bias is flex_mod._cached_eff_causal_bias(8, torch.device("cpu"), torch.bfloat16)
+
+    local_idx = torch.tensor([[0, 2, -1], [1, 0, 3]], dtype=torch.long)
+    recv_w = torch.tensor([[0.6, 0.4, 0.0], [0.3, 0.5, 0.2]], dtype=torch.float32)
+    s1 = sort_routing_static_cap_raw(local_idx, recv_w, 4, need_expert_ids=True)
+    s2 = sort_routing_static_cap_raw(local_idx, recv_w, 4, need_expert_ids=False)
+    assert s2[2].numel() == 0
+    assert torch.equal(s1[0], s2[0]) and torch.equal(s1[1], s2[1]) and torch.equal(s1[3], s2[3])
+    assert torch.equal(s1[4], s2[4]) and torch.equal(s1[5], s2[5])
+
+    ep_cfg = SimpleNamespace(dispatch_ep_group="g", experts_per_rank=4, expert_start_idx=0, expert_end_idx=4)
+    b_zs = ep2_mod.EP2ZeroSyncBackend(None, ep_cfg)
+    b_zs.set_captured_equal_len(64)
+    assert b_zs._resolve_lens(64, torch.device("cpu")) == (64, 64, 64, True)
+    b_zs.set_captured_equal_len(None)
+
+    register_gemma4_cudagraph_runner()
+    dummy_model = torch.nn.Linear(4, 4)
+    runner = get_gemma4_cudagraph_runner(dummy_model)
+    assert runner is not None and runner is get_gemma4_cudagraph_runner(dummy_model)
+    invalidate_gemma4_cudagraphs(dummy_model)
 
 
 if __name__ == "__main__":

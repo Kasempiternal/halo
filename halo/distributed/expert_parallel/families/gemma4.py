@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.distributed.expert_parallel.families.gemma4_cudagraph import register_gemma4_cudagraph_runner
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import (
     Gemma4DualPipeFFNFunction,
     can_use_gemma4_dualpipe,
@@ -104,7 +105,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
+        patch_gemma4_router_scale_gather()
         apply_gemma4_patches()
+        register_gemma4_cudagraph_runner()
         register_kernel_warmup(warm_gemma4_ep_kernels)
 
     def run_dualpipe_ffn(

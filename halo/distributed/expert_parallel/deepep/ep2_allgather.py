@@ -430,11 +430,18 @@ class EP2ZeroSyncBackend(DeepEPBackend):
         self._experts_per_rank = ep_config.experts_per_rank
         self._expert_start = ep_config.expert_start_idx
         self._expert_end = ep_config.expert_end_idx
+        self._captured_equal_len: int | None = None
+
+    def set_captured_equal_len(self, n_local: int | None) -> None:
+        """Pin pre-verified equal token count across EP=2 ranks for CUDA graph capture/replay."""
+        self._captured_equal_len = n_local
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         return
 
     def _resolve_lens(self, n_local: int, device: torch.device) -> tuple[int, int, int, bool]:
+        if self._captured_equal_len is not None and self._captured_equal_len == n_local:
+            return (n_local, n_local, n_local, True)
         gen = capacity_scope.generation
         use_cache = EP_CAPACITY_DEDUP and gen > 0
         key = (id(self._group), gen)
@@ -791,6 +798,17 @@ class EP2SymmP2PBackend(DeepEPBackend):
         self._expert_start = ep_config.expert_start_idx
         self._expert_end = ep_config.expert_end_idx
         self._fallback = EP2ZeroSyncBackend(dispatcher, ep_config)
+
+    def set_captured_equal_len(self, n_local: int | None) -> None:
+        """Pin pre-verified equal token count across EP=2 ranks for CUDA graph capture/replay."""
+        self._fallback.set_captured_equal_len(n_local)
+
+    def reset_arena_slots(self, n_local: int, hidden: int, topk: int, device: torch.device) -> None:
+        """Ensure arena exists and reset ping-pong slot cursors to 0 before CUDA graph capture."""
+        arena = self._get_arena(n_local, hidden, topk, device)
+        if arena is not None:
+            arena._pack_slot = 0
+            arena._act_slot = 0
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         return

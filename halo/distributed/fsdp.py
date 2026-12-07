@@ -770,6 +770,10 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
     (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
+    for mod in model.modules():
+        runner = getattr(mod, "_halo_gemma4_cudagraph_runner", None)
+        if runner is not None:
+            runner.invalidate()
     for module in fsdp2_modules(model):
         module.reshard()
 

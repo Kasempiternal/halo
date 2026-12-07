@@ -22,7 +22,7 @@ def _probe_fixed_config_invoker(gemm_tuned: Any, gemm_out: Any, gemm_config_cls:
     a_m = torch.zeros((16, 64), device=dev, dtype=torch.bfloat16)
     b_m = torch.zeros((1, 64, 64), device=dev, dtype=torch.bfloat16)
     out_m = torch.empty((16, 64), device=dev, dtype=torch.bfloat16)
-    a_k = torch.zeros((64, 16), device=dev, dtype=torch.bfloat16)
+    a_k = torch.zeros((16, 64), device=dev, dtype=torch.bfloat16).transpose(-2, -1)
     b_k = torch.zeros((16, 64), device=dev, dtype=torch.bfloat16)
     out_k = torch.empty((1, 64, 64), device=dev, dtype=torch.bfloat16)
     cu = torch.tensor([0, 16], device=dev, dtype=torch.int32)
@@ -106,55 +106,11 @@ def _load_quack() -> tuple[Any, Any, Any | None] | None:
     return gemm_fn, gemm_config_cls, invoker
 
 
-def _sm90_config(gemm_config_cls: Any, *, transpose_a: bool, m_dim: int, n_dim: int, k_dim: int) -> Any:
-    """Return H200-tuned Hopper SM90 GemmConfig for MoE varlen-M and varlen-K shapes."""
-    if transpose_a:
-        if m_dim <= 1024 and n_dim >= 2048:
-            return gemm_config_cls(
-                tile_m=192,
-                tile_n=128,
-                pingpong=True,
-                cluster_m=2,
-                cluster_n=1,
-                swap_ab=False,
-                max_swizzle_size=8,
-                device_capacity=9,
-            )
-        if m_dim >= 2048 and n_dim <= 1536:
-            return gemm_config_cls(
-                tile_m=128,
-                tile_n=160,
-                pingpong=True,
-                cluster_m=1,
-                cluster_n=2,
-                swap_ab=True,
-                max_swizzle_size=8,
-                device_capacity=9,
-            )
-        return gemm_config_cls(
-            tile_m=128,
-            tile_n=128,
-            pingpong=True,
-            cluster_m=1,
-            cluster_n=2,
-            swap_ab=False,
-            max_swizzle_size=8,
-            device_capacity=9,
-        )
-    if 1024 <= k_dim <= 1536 and n_dim >= 2048:
-        return gemm_config_cls(
-            tile_m=128,
-            tile_n=160,
-            pingpong=True,
-            cluster_m=1,
-            cluster_n=2,
-            swap_ab=False,
-            max_swizzle_size=8,
-            device_capacity=9,
-        )
+def _sm90_small_m_config(gemm_config_cls: Any) -> Any:
+    """H200-tuned Hopper SM90 GemmConfig (128x128 pingpong 1x2 cluster) beating autotune on small-M MoE shapes."""
     return gemm_config_cls(
         tile_m=128,
-        tile_n=192,
+        tile_n=128,
         pingpong=True,
         cluster_m=1,
         cluster_n=2,
@@ -165,12 +121,12 @@ def _sm90_config(gemm_config_cls: Any, *, transpose_a: bool, m_dim: int, n_dim: 
 
 
 def _shape_wins_on_quack(a: torch.Tensor, b: torch.Tensor, *, transpose_a: bool) -> bool:
-    """Route varlen-K weight gradients and wide-N varlen-M projections where H200 CuTe WGMMA beats F.grouped_mm."""
+    """Route varlen-K weight gradients and varlen-M projections (N>=512) where H200 CuTe WGMMA beats F.grouped_mm."""
     if a.shape[0] == 0 or b.shape[0] == 0:
         return False
     if transpose_a:
         return a.shape[1] % 8 == 0 and b.shape[1] % 8 == 0
-    return b.ndim == 3 and b.shape[2] >= 2048 and a.shape[1] % 8 == 0 and b.shape[2] % 8 == 0
+    return b.ndim == 3 and b.shape[2] >= 512 and a.shape[1] % 8 == 0 and b.shape[2] % 8 == 0
 
 
 def can_use_quack_grouped_mm(a: torch.Tensor, b: torch.Tensor, *, transpose_a: bool = False) -> bool:
@@ -209,21 +165,14 @@ def quack_grouped_mm(
         n_groups = offs.shape[0]
         m_dim = a_op.shape[0]
         n_dim = b.shape[1]
-        k_dim = a_op.shape[1]
         out = torch.empty((n_groups, m_dim, n_dim), device=a.device, dtype=a.dtype)
-        if fixed_invoker is not None:
-            cfg = _sm90_config(gemm_config_cls, transpose_a=True, m_dim=m_dim, n_dim=n_dim, k_dim=k_dim)
-            fixed_invoker(a_op, b, out, cu, True, cfg)
-            return out
         return gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, tuned=False)
 
     m_dim = a_op.shape[0]
-    k_dim = a_op.shape[1]
     n_dim = b.shape[2]
     out = torch.empty((m_dim, n_dim), device=a.device, dtype=a.dtype)
-    if fixed_invoker is not None:
-        cfg = _sm90_config(gemm_config_cls, transpose_a=False, m_dim=m_dim, n_dim=n_dim, k_dim=k_dim)
-        fixed_invoker(a_op, b, out, cu, False, cfg)
+    if fixed_invoker is not None and m_dim <= 16384 and env_flag("HALO_QUACK_FIXED_SMALL_M", True):
+        fixed_invoker(a_op, b, out, cu, False, _sm90_small_m_config(gemm_config_cls))
         return out
     return gemm_fn(a_op, b, out=out, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
 
@@ -231,11 +180,13 @@ def quack_grouped_mm(
 def warm_quack_grouped_mm_kernels(
     num_experts: int, hidden: int, width: int, device: torch.device, dtype: torch.dtype
 ) -> None:
-    """Pre-compile the 4 Hopper SM90 CuTe DSL grouped GEMM variants at load time before timed steps."""
+    """Pre-compile the Hopper SM90 CuTe DSL grouped GEMM variants at load time before timed steps."""
     if device.type != "cuda" or dtype != torch.bfloat16 or not env_flag("HALO_QUACK_GROUPED_MM", True):
         return
-    if _load_quack() is None:
+    loaded = _load_quack()
+    if loaded is None:
         return
+    gemm_fn, _, _ = loaded
     n_rows = 4 * num_experts
     offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * 4
     cu = F.pad(offs, (1, 0))
@@ -245,7 +196,18 @@ def warm_quack_grouped_mm_kernels(
     w_gu = torch.zeros((num_experts, hidden, 2 * width), device=device, dtype=dtype)
     w_dn = torch.zeros((num_experts, width, hidden), device=device, dtype=dtype)
 
+    # Warm fixed small-M 128x128 pingpong 1x2 path + varlen-K tuned=False path
+    quack_grouped_mm(x, w_gu, offs, cu_seqlens=cu)
     quack_grouped_mm(act, w_dn, offs, cu_seqlens=cu)
+    quack_grouped_mm(x, w_dn.transpose(-2, -1), offs, cu_seqlens=cu)
     quack_grouped_mm(dgu, w_gu.transpose(-2, -1), offs, cu_seqlens=cu)
     quack_grouped_mm(act, x, offs, transpose_a=True, cu_seqlens=cu)
     quack_grouped_mm(x, dgu, offs, transpose_a=True, cu_seqlens=cu)
+    # Warm large-M (>16384) varlen-M tuned=False path on tiny tensor to avoid mid-run JIT
+    out_gu = torch.empty((n_rows, 2 * width), device=device, dtype=dtype)
+    out_dn = torch.empty((n_rows, hidden), device=device, dtype=dtype)
+    out_act = torch.empty((n_rows, width), device=device, dtype=dtype)
+    gemm_fn(x, w_gu, out=out_gu, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
+    gemm_fn(act, w_dn, out=out_dn, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
+    gemm_fn(x, w_dn.transpose(-2, -1), out=out_act, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
+    gemm_fn(dgu, w_gu.transpose(-2, -1), out=out_dn, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)

@@ -22,7 +22,9 @@ from halo.kernels.gemma4_fusions import (
     fused_weightless_rmsnorm_bshd,
     warm_gemma4_layer_fusions,
 )
+from halo.kernels.gemma4_rope import patch_gemma4_rope, warm_gemma4_rope_kernels
 from halo.kernels.masked_softcap_ce import warm_gemma4_masked_softcap_ce
+from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, get_static_causal_masks
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -32,6 +34,8 @@ logger = logging.getLogger(__name__)
 _PATCHED_ATTN_ATTR = "_halo_gemma4_fused_attn"
 _PATCHED_LAYER_ATTR = "_halo_gemma4_fused_layer"
 _PATCHED_ROUTER_ATTR = "_halo_gemma4_fused_router"
+_PATCHED_MODEL_ATTR = "_halo_gemma4_cudagraph_model"
+_PATCHED_COMPOSITE_MODEL_ATTR = "_halo_gemma4_composite_model"
 
 
 def _has_hooks(*modules: nn.Module | None) -> bool:
@@ -39,7 +43,7 @@ def _has_hooks(*modules: nn.Module | None) -> bool:
 
 
 def _can_use_fused_attn_norm_rope(attn: nn.Module, hidden_states: torch.Tensor) -> bool:
-    if not (hidden_states.is_cuda and env_flag("HALO_GEMMA4_FUSED_ATTN_NORM_ROPE", True)):
+    if not (hidden_states.is_cuda and env_flag("HALO_GEMMA4_FUSED_ATTN_NORM_ROPE", False)):
         return False
     q_norm = getattr(attn, "q_norm", None)
     if q_norm is None or getattr(q_norm, "weight", None) is None or _has_hooks(q_norm):
@@ -62,7 +66,7 @@ def _can_use_fused_attn_norm_rope(attn: nn.Module, hidden_states: torch.Tensor) 
 def _can_use_fused_decoder_layer(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
     if not (
         hidden_states.is_cuda
-        and env_flag("HALO_GEMMA4_FUSED_LAYER", True)
+        and env_flag("HALO_GEMMA4_FUSED_LAYER", False)
         and getattr(layer, "enable_moe_block", False)
         and not getattr(layer, "hidden_size_per_layer_input", 0)
     ):
@@ -182,7 +186,7 @@ def _patch_gemma4_router() -> bool:
 
     @functools.wraps(orig_forward)
     def forward(self, hidden_states: torch.Tensor):
-        if not (hidden_states.is_cuda and env_flag("HALO_GEMMA4_FUSED_ROUTER", True)):
+        if not (hidden_states.is_cuda and env_flag("HALO_GEMMA4_FUSED_ROUTER", False)):
             return orig_forward(self, hidden_states)
         h = self.norm(hidden_states)
         h = h * self.scale * self.scalar_root_size
@@ -224,6 +228,49 @@ def _patch_gemma4_decoder_layer() -> bool:
         **kwargs,
     ) -> torch.Tensor:
         if not _can_use_fused_decoder_layer(self, hidden_states):
+            run_dualpipe = getattr(getattr(self, "experts", None), "run_dualpipe_ffn", None)
+            if (
+                run_dualpipe is not None
+                and hidden_states.is_cuda
+                and env_flag("HALO_GEMMA4_DUALPIPE", True)
+                and getattr(self, "enable_moe_block", False)
+                and not getattr(self, "hidden_size_per_layer_input", 0)
+            ):
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+                attn_out, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    shared_kv_states=shared_kv_states,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+                hidden_states = self.post_attention_layernorm(attn_out)
+                residual_mid = residual + hidden_states
+
+                bs_shape = residual_mid.shape
+                hidden_dim = bs_shape[-1]
+                h_mlp = self.pre_feedforward_layernorm(residual_mid)
+                residual_flat = residual_mid.reshape(-1, hidden_dim)
+                _, top_k_weights, top_k_index = self.router(residual_flat)
+                h_moe_flat = self.pre_feedforward_layernorm_2(residual_flat)
+                dualpipe_out = run_dualpipe(
+                    self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
+                )
+                if dualpipe_out is not None:
+                    mlp_out = dualpipe_out[0].reshape(bs_shape)
+                    moe_out = dualpipe_out[1].reshape(bs_shape)
+                else:
+                    mlp_out = self.mlp(h_mlp)
+                    moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
+
+                hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
+                hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
+                hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
+                hidden_states = residual_mid + hidden_states
+                return hidden_states * self.layer_scalar
             return orig_forward(
                 self,
                 hidden_states=hidden_states,
@@ -262,7 +309,7 @@ def _patch_gemma4_decoder_layer() -> bool:
         bs_shape = residual_mid.shape
         hidden_dim = bs_shape[-1]
         expert_scores = self.router.proj(h_router.reshape(-1, hidden_dim))
-        if env_flag("HALO_GEMMA4_FUSED_ROUTER", True):
+        if env_flag("HALO_GEMMA4_FUSED_ROUTER", False):
             top_k_weights, top_k_index = fused_gemma4_router_topk(
                 expert_scores, self.router.per_expert_scale, top_k=self.router.config.top_k_experts
             )
@@ -323,7 +370,11 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
     softcap = get_config_field(getattr(model, "config", cfg), "final_logit_softcapping")
 
     with torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
-        if env_flag("HALO_GEMMA4_FUSED_LAYER", True) or env_flag("HALO_GEMMA4_FUSED_ATTN_NORM_ROPE", True):
+        if (
+            env_flag("HALO_GEMMA4_FUSED_LAYER", False)
+            or env_flag("HALO_GEMMA4_FUSED_ATTN_NORM_ROPE", False)
+            or env_flag("HALO_GEMMA4_FUSED_ROUTER", False)
+        ):
             warm_gemma4_layer_fusions(
                 device=device,
                 dtype=dtype,
@@ -331,6 +382,8 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
                 num_experts=num_experts,
                 top_k=top_k,
             )
+        if env_flag("HALO_FUSED_GEMMA4_ROPE", False):
+            warm_gemma4_rope_kernels(device=device, dtype=dtype)
         if env_flag("HALO_MASKED_SOFTCAP_CE", True):
             warm_gemma4_masked_softcap_ce(
                 device=device,
@@ -340,9 +393,258 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
             )
 
 
+def _patch_gemma4_text_model() -> bool:
+    model_cls = getattr(modeling_gemma4, "Gemma4TextModel", None)
+    if model_cls is None:
+        return False
+    if getattr(model_cls.forward, _PATCHED_MODEL_ATTR, False):
+        return True
+    orig_forward = model_cls.forward
+    create_causal_mask = modeling_gemma4.create_causal_mask
+    create_sliding_window_causal_mask = modeling_gemma4.create_sliding_window_causal_mask
+    kv_sharing_dict = modeling_gemma4.KVSharingDict
+    output_cls = modeling_gemma4.Gemma4TextModelOutputWithPast
+
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        per_layer_inputs: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs,
+    ):
+        if (
+            use_cache
+            or cache is not None
+            or kwargs.get("past_key_values") is not None
+            or per_layer_inputs is not None
+            or self.hidden_size_per_layer_input
+            or (isinstance(logits_to_keep, int) and logits_to_keep != 0)
+            or torch.is_tensor(logits_to_keep)
+            or kwargs.get("output_hidden_states", False)
+            or kwargs.get("output_attentions", False)
+            or kwargs.get("return_shared_kv_states", False)
+        ):
+            runner = getattr(self, "_halo_gemma4_cudagraph_runner", None)
+            if runner is not None:
+                runner.invalidate()
+            return orig_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                per_layer_inputs=per_layer_inputs,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        if input_ids is not None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        position_ids_was_none = position_ids is None
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+
+        if isinstance(attention_mask, dict):
+            causal_mask_mapping = attention_mask
+        else:
+            causal_mask_mapping = get_static_causal_masks(
+                self, inputs_embeds, attention_mask, position_ids_was_none, cache
+            )
+            if causal_mask_mapping is None:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                }
+
+        hidden_states = inputs_embeds
+        position_embeddings = {
+            layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
+            for layer_type in self.unique_layer_types
+        }
+        shared_kv_states = kwargs.pop("shared_kv_states", None)
+        if not isinstance(shared_kv_states, kv_sharing_dict):
+            shared_kv_states = kv_sharing_dict(shared_kv_states)
+
+        runner = get_gemma4_cudagraph_runner(self)
+        graphed_out = (
+            runner.maybe_run_layers(
+                hidden_states,
+                position_embeddings,
+                causal_mask_mapping,
+                position_ids,
+                per_layer_inputs,
+                cache,
+                kwargs,
+            )
+            if runner is not None
+            else None
+        )
+        if graphed_out is not None:
+            hidden_states = graphed_out
+        else:
+            for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+                if i == self.first_kv_shared_layer_idx:
+                    hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
+                        self._maybe_slice_kv_shared_inputs(
+                            hidden_states,
+                            per_layer_inputs,
+                            position_embeddings,
+                            causal_mask_mapping,
+                            logits_to_keep,
+                            cache=cache,
+                            **kwargs,
+                        )
+                    )
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    None,
+                    shared_kv_states=shared_kv_states,
+                    position_embeddings=position_embeddings[self.config.layer_types[i]],
+                    attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+
+        hidden_states = self.norm(hidden_states)
+        return output_cls(last_hidden_state=hidden_states, cache=cache, shared_kv_states=None)
+
+    setattr(forward, _PATCHED_MODEL_ATTR, True)
+    model_cls.forward = forward
+    return True
+
+
+def _patch_gemma4_composite_model() -> bool:
+    """Fast text-only path in ``Gemma4Model.forward``: bypasses multimodal scans and per-step dense mask allocs."""
+    comp_cls = getattr(modeling_gemma4, "Gemma4Model", None)
+    if comp_cls is None:
+        return False
+    if getattr(comp_cls.forward, _PATCHED_COMPOSITE_MODEL_ATTR, False):
+        return True
+    orig_forward = comp_cls.forward
+    output_cls = modeling_gemma4.Gemma4ModelOutputWithPast
+
+    @functools.wraps(orig_forward)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        input_features: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        input_features_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        mm_token_type_ids: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        image_position_ids: torch.LongTensor | None = None,
+        video_position_ids: torch.LongTensor | None = None,
+        num_frames_per_video: torch.LongTensor | None = None,
+        per_layer_inputs: torch.Tensor | None = None,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        text_only = (
+            pixel_values is None
+            and pixel_values_videos is None
+            and input_features is None
+            and mm_token_type_ids is None
+            and not mm_encoder_outputs
+            and per_layer_inputs is None
+            and cache is None
+            and not use_cache
+            and kwargs.get("past_key_values") is None
+            and not self.config.get_text_config().hidden_size_per_layer_input
+            and not isinstance(attention_mask, dict)
+            and (input_ids is not None) ^ (inputs_embeds is not None)
+        )
+        if not text_only:
+            return orig_forward(
+                self,
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
+                input_features=input_features,
+                attention_mask=attention_mask,
+                input_features_mask=input_features_mask,
+                position_ids=position_ids,
+                cache=cache,
+                mm_token_type_ids=mm_token_type_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                image_position_ids=image_position_ids,
+                video_position_ids=video_position_ids,
+                num_frames_per_video=num_frames_per_video,
+                per_layer_inputs=per_layer_inputs,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+        position_ids_was_none = position_ids is None
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+
+        static_masks = get_static_causal_masks(
+            self.language_model, inputs_embeds, attention_mask, position_ids_was_none, cache
+        )
+        if static_masks is None:
+            return orig_forward(
+                self,
+                input_ids=None,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        lm_kwargs = dict(kwargs)
+        lm_kwargs.pop("return_dict", None)
+        outputs = self.language_model(
+            per_layer_inputs=None,
+            attention_mask=static_masks,
+            position_ids=position_ids,
+            cache=None,
+            inputs_embeds=inputs_embeds,
+            use_cache=False,
+            return_dict=True,
+            **lm_kwargs,
+        )
+        return output_cls(**outputs, image_outputs=None, audio_outputs=None)
+
+    setattr(forward, _PATCHED_COMPOSITE_MODEL_ATTR, True)
+    comp_cls.forward = forward
+    return True
+
+
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4 fused attention norm+RoPE, fused decoder layer boundaries, fused router, and warmup."""
+    """Install Gemma 4 bit-exact fused RoPE, optional layer fusions, CUDAGraphs, and warmup."""
+    patch_gemma4_rope()
     _patch_gemma4_attention()
     _patch_gemma4_router()
     _patch_gemma4_decoder_layer()
+    _patch_gemma4_text_model()
+    _patch_gemma4_composite_model()
     register_kernel_warmup(warm_gemma4_kernels)

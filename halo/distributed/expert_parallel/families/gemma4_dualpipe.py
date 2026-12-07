@@ -143,6 +143,9 @@ def _grouped_mm_cpu_or_cuda(
     return out
 
 
+_COMPACT_CAP_THRESHOLD = 196608
+
+
 class Gemma4DualPipeFFNFunction(torch.autograd.Function):
     """Fused DualPipe forward+backward overlapping Dense MLP and MoE dW with all 4 EP=2 collectives."""
 
@@ -173,31 +176,46 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         recv_x, local_idx, recv_w, ep_handle, _ = disp.wait() if hasattr(disp, "wait") else disp
 
         sorted_token_idx, sorted_weights, _sorted_exp, offs, inv_map, dest = sort_routing_static_cap_raw(
-            local_idx, recv_w, experts_per_rank
+            local_idx, recv_w, experts_per_rank, need_expert_ids=False
         )
         offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
         cu_seqlens = F.pad(offs_i32, (1, 0)) if offs_i32.is_cuda else offs_i32
         n_valid_ptr = offs_i32[-1:]
         n_cap = sorted_token_idx.shape[0]
         width = exp_down_w.shape[1]
-        sorted_weights_dtype = sorted_weights.to(out_dtype).contiguous()
+        compact = (
+            n_cap >= _COMPACT_CAP_THRESHOLD
+            and recv_x.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if compact:
+            n_rows_buf = int(n_valid_ptr.item())
+            sorted_token_idx = sorted_token_idx[:n_rows_buf].contiguous()
+            sorted_weights_dtype = sorted_weights[:n_rows_buf].to(out_dtype).contiguous()
+        else:
+            n_rows_buf = n_cap
+            sorted_weights_dtype = sorted_weights.to(out_dtype).contiguous()
 
-        if n_cap == 0:
+        if n_rows_buf == 0:
             gate_up = recv_x.new_empty((0, 2 * width))
             moe_local_out = torch.zeros((recv_x.shape[0], recv_x.shape[1]), device=recv_x.device, dtype=out_dtype)
         else:
-            sorted_tokens = gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
+            sorted_tokens = (
+                recv_x.index_select(0, sorted_token_idx)
+                if compact
+                else gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
+            )
             gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens, exp_gate_up_w, offs_i32, cu_seqlens=cu_seqlens)
             del sorted_tokens
-            act_out = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
+            act_out = torch.empty((n_rows_buf, width), device=gate_up.device, dtype=gate_up.dtype)
             if gate_up.is_cuda:
                 block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-                grid = (triton.cdiv(n_cap, rows), triton.cdiv(width, block_m))
+                grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
                 _glu_fwd_bounded_kernel[grid](
                     gate_up,
                     n_valid_ptr,
                     act_out,
-                    n_cap,
+                    n_rows_buf,
                     width,
                     gate_up.stride(0),
                     **_kernel_args(combine),
@@ -220,13 +238,13 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
 
         ctx.save_for_backward(
             dense_in,
-            dense_gate,
-            dense_up,
+            dense_in.new_empty(0) if compact else dense_gate,
+            dense_in.new_empty(0) if compact else dense_up,
             mlp_gate_w,
             mlp_up_w,
             mlp_down_w,
             recv_x,
-            gate_up,
+            dense_in.new_empty(0) if compact else gate_up,
             exp_gate_up_w,
             exp_down_w,
             sorted_weights_dtype,
@@ -243,6 +261,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         ctx.out_dtype = out_dtype
         ctx.recv_w_shape = recv_w.shape
         ctx.w_dtype = top_k_weights.dtype
+        ctx.compact = compact
         return mlp_out, moe_out
 
     @staticmethod
@@ -277,14 +296,16 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         cbwd = backend.combine_backward_async(grad_moe_out.contiguous(), ep_handle)
 
         grad_mlp_c = grad_mlp_out if grad_mlp_out.dtype == dense_in.dtype else grad_mlp_out.to(dense_in.dtype)
+        if ctx.compact:
+            dense_gate = F.linear(dense_in, mlp_gate_w)
+            dense_up = F.linear(dense_in, mlp_up_w)
         d_dense_act = torch.matmul(grad_mlp_c, mlp_down_w)
         dense_act, d_dense_gate, d_dense_up = _gelu_tanh_mul_bwd_recompute(dense_gate, dense_up, d_dense_act)
         del d_dense_act
         d_mlp_down_w = torch.matmul(grad_mlp_c.transpose(-2, -1), dense_act) if need_md else None
         del dense_act
         if need_dense_in:
-            d_dense_in = torch.matmul(d_dense_gate, mlp_gate_w)
-            d_dense_in.addmm_(d_dense_up, mlp_up_w)
+            d_dense_in = torch.matmul(d_dense_gate, mlp_gate_w) + torch.matmul(d_dense_up, mlp_up_w)
         else:
             d_dense_in = None
         d_mlp_gate_w = torch.matmul(d_dense_gate.transpose(-2, -1), dense_in) if need_mg else None
@@ -319,10 +340,19 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 None,
             )
 
-        grad_out_sorted = gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
+        grad_out_sorted = (
+            grad_moe_full.index_select(0, sorted_token_idx)
+            if ctx.compact
+            else gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
+        )
         d_act_raw = _grouped_mm_cpu_or_cuda(
             grad_out_sorted, exp_down_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
         )
+
+        sorted_tokens_recomp = None
+        if ctx.compact:
+            sorted_tokens_recomp = recv_x.index_select(0, sorted_token_idx)
+            gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens_recomp, exp_gate_up_w, offs, cu_seqlens=cu_seqlens)
 
         d_gate_up = torch.empty_like(gate_up)
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
@@ -370,6 +400,8 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 if need_w:
                     grad_weights_fp32[:n_v] = (d_act_raw[:n_v].float() * act_v.float()).sum(dim=-1)
         del d_act_raw
+        if ctx.compact:
+            del gate_up
 
         if need_moe_in:
             grad_sorted_tokens = _grouped_mm_cpu_or_cuda(
@@ -382,6 +414,8 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
 
         if need_w:
             dest_idx = dest if dest.is_cuda else dest.long()
+            if ctx.compact:
+                dest_idx = dest_idx.clamp(max=n_cap)
             grad_recv_w = F.pad(grad_weights_fp32, (0, 1)).gather(0, dest_idx).view(ctx.recv_w_shape)
         else:
             grad_recv_w = None
@@ -398,12 +432,21 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         if need_egu:
             if ctx.inv_grad_divisor != 1.0:
                 d_gate_up.mul_(ctx.inv_grad_divisor)
-            sorted_tokens = gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
+            if sorted_tokens_recomp is not None:
+                sorted_tokens = sorted_tokens_recomp
+                sorted_tokens_recomp = None
+            else:
+                sorted_tokens = (
+                    recv_x.index_select(0, sorted_token_idx)
+                    if ctx.compact
+                    else gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
+                )
             d_exp_gu_w = _grouped_mm_cpu_or_cuda(
                 sorted_tokens, d_gate_up, offs, transpose_a=True, cu_seqlens=cu_seqlens
             )
             del sorted_tokens
         else:
+            sorted_tokens_recomp = None
             d_exp_gu_w = None
         del d_gate_up
 

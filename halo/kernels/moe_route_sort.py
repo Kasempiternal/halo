@@ -292,6 +292,7 @@ def _place_static_cap_kernel(
     ROWS: tl.constexpr,
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
+    WRITE_EXPERT: tl.constexpr = True,
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
@@ -306,7 +307,8 @@ def _place_static_cap_kernel(
     s_slot = s_row * TOP_K + s_lane % K_PAD
     tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
-    tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
+    if WRITE_EXPERT:
+        tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
     dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
     tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
     row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
@@ -337,7 +339,7 @@ class _StaticCapCountingSort(torch.autograd.Function):
 
 
 def sort_routing_static_cap_raw(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, *, need_expert_ids: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Raw (non-autograd) zero-sync static-cap sort returning ``(tok_idx, weights, exp_ids, offs, inv_map, dest)``."""
     n_rows, top_k = experts.shape
@@ -360,10 +362,11 @@ def sort_routing_static_cap_raw(
 
         offs = torch.cumsum(sync_free_bincount(s_exp_v, num_local_experts, dtype=torch.long), 0).to(torch.int32)
         sorted_token_idx = torch.zeros(n_cap, dtype=torch.long, device=device)
-        sorted_expert_ids = torch.zeros(n_cap, dtype=experts.dtype, device=device)
+        sorted_expert_ids = torch.zeros(n_cap, dtype=experts.dtype, device=device) if need_expert_ids else experts.new_empty(0)
         if n_valid > 0:
             sorted_token_idx[:n_valid] = s_tok_v
-            sorted_expert_ids[:n_valid] = s_exp_v
+            if need_expert_ids:
+                sorted_expert_ids[:n_valid] = s_exp_v
         sorted_weights = (
             torch.cat([s_w_v, weights.new_zeros(n_cap - n_valid)], dim=0) if n_valid < n_cap else s_w_v
         )
@@ -385,7 +388,11 @@ def sort_routing_static_cap_raw(
     dest = torch.empty(n_cap, dtype=torch.int32, device=device)
     sorted_token_idx = torch.zeros(n_cap, dtype=torch.long, device=device)
     sorted_weights = torch.zeros(n_cap, dtype=weights.dtype, device=device)
-    sorted_expert_ids = torch.zeros(n_cap, dtype=experts.dtype, device=device)
+    sorted_expert_ids = (
+        torch.zeros(n_cap, dtype=experts.dtype, device=device)
+        if need_expert_ids
+        else experts.new_empty(0)
+    )
     inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
     if n_rows > 0:
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
@@ -400,12 +407,13 @@ def sort_routing_static_cap_raw(
             dest,
             sorted_token_idx,
             sorted_weights,
-            sorted_expert_ids,
+            sorted_expert_ids if need_expert_ids else sorted_token_idx,
             inv_map,
             n_rows,
             num_local_experts,
             n_cap,
             LANE_BITS=_LANE_BITS,
+            WRITE_EXPERT=need_expert_ids,
             **block,
         )
     else:

@@ -4,10 +4,13 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 from __future__ import annotations
 
 import functools
+import importlib
 import inspect
 import logging
 
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -16,6 +19,7 @@ from halo.env import env_flag, env_non_negative_int, env_str
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.flash_wide_head import WIDE_FLASH_HEAD_DIM, warm_wide_flash_kernels, wide_flash_attention
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -52,6 +56,7 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "num_warps": 8,
     "num_stages": 2,
 }
+_SM90_SLIDING_KERNEL_OPTIONS = {"USE_TMA": True}
 _TUNED_HEAD_DIM = 256
 
 # FlexAttention's block-sparsity tile.
@@ -64,8 +69,12 @@ _INTERVAL_ROWS = 256
 
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
+_BLOCK_MASKS_SHARED_ATTR = "_flex_sliding_block_masks_shared"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
 _SLIDING_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
+_STATIC_SLIDING_CAUSAL_ATTR = "_halo_static_sliding_causal"
+_TRIU_MASK_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+_EFF_CAUSAL_BIAS_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -137,14 +146,23 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
+    bool_mask = attention_mask.to(torch.bool)
+    shared = bool_mask.shape[0] > 1 and bool((bool_mask[1:] == bool_mask[:1]).all().item())
     masks = []
-    for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
-        if intervals is None:
-            masks = []
-            break
-        masks.append(interval_block_mask(*intervals, kv_len))
+    if shared:
+        intervals = key_intervals(bool_mask[0, 0])
+        if intervals is not None:
+            bm = interval_block_mask(*intervals, kv_len)
+            masks = [bm] * bool_mask.shape[0]
+    else:
+        for row in bool_mask:
+            intervals = key_intervals(row[0])
+            if intervals is None:
+                masks = []
+                break
+            masks.append(interval_block_mask(*intervals, kv_len))
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
+    setattr(attention_mask, _BLOCK_MASKS_SHARED_ATTR, shared and bool(masks))
     return masks or None
 
 
@@ -201,14 +219,17 @@ def _cached_flash_sliding_varlen_fn(preferred: str = "auto") -> tuple | None:
     return None
 
 
-def _resolve_flash_sliding_varlen_fn() -> tuple | None:
+def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None) -> tuple | None:
     raw = (env_str("HALO_FLASH_SLIDING") or "").strip().lower()
     if raw in ("fa2", "2"):
         return _cached_flash_sliding_varlen_fn("fa2")
     if raw in ("fa3", "3"):
         return _cached_flash_sliding_varlen_fn("fa3")
     if not raw:
-        return _cached_flash_sliding_varlen_fn("fa3") if is_hopper_gpu() else None
+        # Preserve exact FlexAttention numerics on S<=4096; enable FA3 by default only on long-context S>=8192.
+        if seq_len is not None and seq_len >= 8192 and is_hopper_gpu():
+            return _cached_flash_sliding_varlen_fn("fa3")
+        return None
     if not env_flag("HALO_FLASH_SLIDING", False):
         return None
     return _cached_flash_sliding_varlen_fn("auto")
@@ -304,6 +325,186 @@ def _flash_sliding_attention(
     return out.view(batch, seq, heads, dim)
 
 
+@functools.lru_cache(maxsize=1)
+def _cached_fa3_backward_fn():
+    """Return Hopper FA3 ``_flash_attn_backward`` custom op if available on SM90, else ``None``."""
+    if not (torch.cuda.is_available() and is_hopper_gpu()):
+        return None
+    try:
+        fai = importlib.import_module("flash_attn_interface")
+        fn = getattr(fai, "_flash_attn_backward", None)
+        return fn if fn is not None else None
+    except Exception:
+        return None
+
+
+def _cached_eff_causal_bias(seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (seq_len, device.index if device.type == "cuda" else -1, dtype)
+    bias = _EFF_CAUSAL_BIAS_CACHE.get(key)
+    if bias is None:
+        if len(_EFF_CAUSAL_BIAS_CACHE) >= 8:
+            _EFF_CAUSAL_BIAS_CACHE.clear()
+        tril = torch.ones((1, 1, seq_len, seq_len), device=device, dtype=torch.bool).tril()
+        bias = torch.zeros((1, 1, seq_len, seq_len), device=device, dtype=dtype).masked_fill(~tril, float("-inf"))
+        _EFF_CAUSAL_BIAS_CACHE[key] = bias
+    return bias
+
+
+class _ExactEffFwdFA3BwdAttention(torch.autograd.Function):
+    """Bit-exact ATen mem-efficient causal forward paired with Hopper WGMMA FA3 backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        scale: float,
+        fa3_bwd,
+    ) -> torch.Tensor:
+        q, k, v = to_autocast_dtype(query, key, value)
+        batch, heads, seq_len, _ = q.shape
+        group = heads // k.shape[1]
+        k_exp = k.repeat_interleave(group, dim=1) if group > 1 else k
+        v_exp = v.repeat_interleave(group, dim=1) if group > 1 else v
+        bias = _cached_eff_causal_bias(seq_len, q.device, q.dtype).expand(batch, heads, seq_len, seq_len)
+        with torch.autocast(q.device.type, enabled=False):
+            out, lse, _, _ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                q, k_exp, v_exp, bias, True, 0.0, False, scale=scale
+            )
+        out_bshd = out.transpose(1, 2).contiguous()
+        ctx.save_for_backward(q, k, v, out_bshd, lse[:, :, :seq_len].contiguous())
+        ctx.scale = float(scale)
+        ctx.fa3_bwd = fa3_bwd
+        ctx.in_dtypes = (query.dtype, key.dtype, value.dtype)
+        return out_bshd
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, out_bshd, lse = ctx.saved_tensors
+        q_t = q.transpose(1, 2).contiguous()
+        k_t = k.transpose(1, 2).contiguous()
+        v_t = v.transpose(1, 2).contiguous()
+        go_t = grad_out.to(q.dtype).contiguous()
+        dq = torch.empty_like(q_t)
+        dk = torch.empty_like(k_t)
+        dv = torch.empty_like(v_t)
+        ctx.fa3_bwd(
+            go_t,
+            q_t,
+            k_t,
+            v_t,
+            out_bshd,
+            lse,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dq,
+            dk,
+            dv,
+            ctx.scale,
+            True,
+            -1,
+            0,
+            0.0,
+            False,
+            0,
+        )
+        qd, kd, vd = ctx.in_dtypes
+        return (
+            dq.transpose(1, 2).to(qd) if ctx.needs_input_grad[0] else None,
+            dk.transpose(1, 2).to(kd) if ctx.needs_input_grad[1] else None,
+            dv.transpose(1, 2).to(vd) if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+        )
+
+
+class _ExactFlexFwdFA3BwdAttention(torch.autograd.Function):
+    """Bit-exact compiled FlexAttention forward paired with Hopper WGMMA FA3 sliding-window backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        block_mask: BlockMask,
+        scale: float,
+        sliding_window: int,
+        kernel_options: dict | None,
+        fa3_bwd,
+    ) -> torch.Tensor:
+        q, k, v = to_autocast_dtype(query, key, value)
+        with torch.no_grad(), torch.autocast(q.device.type, enabled=False):
+            out, lse = _compiled_flex(
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                block_mask=block_mask,
+                scale=scale,
+                enable_gqa=q.shape[1] != k.shape[1],
+                kernel_options=kernel_options,
+                return_lse=True,
+            )
+        out_bshd = out.transpose(1, 2).contiguous()
+        ctx.save_for_backward(q, k, v, out_bshd, lse.contiguous())
+        ctx.scale = float(scale)
+        ctx.sliding_window = int(sliding_window)
+        ctx.fa3_bwd = fa3_bwd
+        ctx.in_dtypes = (query.dtype, key.dtype, value.dtype)
+        return out_bshd
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, out_bshd, lse = ctx.saved_tensors
+        q_t = q.transpose(1, 2).contiguous()
+        k_t = k.transpose(1, 2).contiguous()
+        v_t = v.transpose(1, 2).contiguous()
+        go_t = grad_out.to(q.dtype).contiguous()
+        dq = torch.empty_like(q_t)
+        dk = torch.empty_like(k_t)
+        dv = torch.empty_like(v_t)
+        ctx.fa3_bwd(
+            go_t,
+            q_t,
+            k_t,
+            v_t,
+            out_bshd,
+            lse,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dq,
+            dk,
+            dv,
+            ctx.scale,
+            True,
+            ctx.sliding_window - 1,
+            0,
+            0.0,
+            False,
+            0,
+        )
+        qd, kd, vd = ctx.in_dtypes
+        return (
+            dq.transpose(1, 2).to(qd) if ctx.needs_input_grad[0] else None,
+            dk.transpose(1, 2).to(kd) if ctx.needs_input_grad[1] else None,
+            dv.transpose(1, 2).to(vd) if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     """Each batch row of ``[B, H, S, D]`` as a contiguous ``[1, H, S', D]``, ``S'`` padded to whole tiles."""
     padding = _pad_to_tile(tensor.shape[-2])
@@ -318,6 +519,8 @@ def _block_sparse_attention(
     value: torch.Tensor,
     block_masks: list[BlockMask],
     scaling: float | None,
+    *,
+    shared_mask: bool = False,
 ) -> torch.Tensor:
     """Returns ``[B, S, H, D]``."""
     q_len = query.shape[-2]
@@ -330,7 +533,33 @@ def _block_sparse_attention(
     tuned = (
         query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
     )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    if tuned:
+        kernel_options = _SM100_SLIDING_KERNEL_OPTIONS
+    elif (
+        query.dtype in (torch.bfloat16, torch.float16)
+        and is_hopper_gpu()
+        and env_flag("HALO_FLEX_TMA", True)
+    ):
+        kernel_options = _SM90_SLIDING_KERNEL_OPTIONS
+    else:
+        kernel_options = None
+    if shared_mask and len(block_masks) == query.shape[0]:
+        q_pad = _pad_to_tile(query.shape[-2])
+        kv_pad = _pad_to_tile(key.shape[-2])
+        q_in = torch.nn.functional.pad(query, (0, 0, 0, q_pad)) if q_pad else query.contiguous()
+        k_in = torch.nn.functional.pad(key, (0, 0, 0, kv_pad)) if kv_pad else key.contiguous()
+        v_in = torch.nn.functional.pad(value, (0, 0, 0, kv_pad)) if kv_pad else value.contiguous()
+        with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
+            out = _compiled_flex(
+                q_in,
+                k_in,
+                v_in,
+                block_mask=block_masks[0],
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+        return out[:, :, :q_len].transpose(1, 2).contiguous()
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         out = torch.cat(
@@ -382,6 +611,12 @@ def _matmul_global_attention(
     kv_heads = key.shape[1]
     group = heads // kv_heads
     causal = attention_mask is None and is_causal and q_len > 1
+    if causal and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
+        sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "bwd").strip().lower()
+        if sm_mode == "bwd":
+            return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=True)
+        if sm_mode in ("1", "true", "yes", "on", "full"):
+            return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=False)
     if causal:
         key, value = key[:, :, :q_len], value[:, :, :q_len]
     kv_len = key.shape[-2]
@@ -393,16 +628,20 @@ def _matmul_global_attention(
         scores.mul_(scaling)
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)
     if causal:
-        allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril()
+        dev_key = (q_len, kv_len, query.device.index if query.is_cuda else -1)
+        not_allowed = _TRIU_MASK_CACHE.get(dev_key)
+        if not_allowed is None:
+            if len(_TRIU_MASK_CACHE) >= 8:
+                _TRIU_MASK_CACHE.clear()
+            not_allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).triu(diagonal=1)
+            _TRIU_MASK_CACHE[dev_key] = not_allowed
+        scores.masked_fill_(not_allowed, torch.finfo(scores.dtype).min)
     elif attention_mask is not None:
         allowed = (
             attention_mask[:, :, None]
             if attention_mask.shape[1] == 1
             else attention_mask.view(batch, kv_heads, group, q_len, kv_len)
         )
-    else:
-        allowed = None
-    if allowed is not None:
         scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
     # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
     scores = torch.softmax(scores, dim=-1)
@@ -507,11 +746,13 @@ def _flex_serves(
     """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
     the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
     compiles for the module, so no call compiles mid-run."""
+    min_q = max(window or 0, _TILE)
+    seq_ok = query.shape[-2] >= min_q if env_flag("HALO_FLEX_AT_WINDOW", False) else query.shape[-2] > min_q
     if not (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
-        and query.shape[-2] > max(window or 0, _TILE)
+        and seq_ok
     ):
         return False
     call = _flex_call(module)
@@ -543,12 +784,14 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
 
 
 def _wide_flash_min_seq() -> int:
-    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 1024)
+    return env_non_negative_int("HALO_WIDE_FLASH_MIN_SEQ", 8192)
 
 
 def _wide_flash_min_score_bytes() -> int:
     if env_str("HALO_WIDE_FLASH_MIN_SCORE_MB") is None and env_str("HALO_WIDE_FLASH_MIN_SEQ") is not None:
         return 0
+    if env_str("HALO_WIDE_FLASH_MIN_SCORE_MB") is None and env_str("HALO_WIDE_FLASH_ATTN") is None:
+        return MATMUL_GLOBAL_BUDGET_BYTES + 1
     return env_non_negative_int("HALO_WIDE_FLASH_MIN_SCORE_MB", 512) * 1024 * 1024
 
 
@@ -620,7 +863,7 @@ def flex_sliding_attention(
         and query.dtype in (torch.bfloat16, torch.float16)
         and query.shape[-2] == key.shape[-2]
     ):
-        resolved = _resolve_flash_sliding_varlen_fn()
+        resolved = _resolve_flash_sliding_varlen_fn(query.shape[-2])
         if resolved is not None:
             if attention_mask is None:
                 batch, _, seq, _ = query.shape
@@ -635,11 +878,77 @@ def flex_sliding_attention(
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
-            return _block_sparse_attention(query, key, value, block_masks, scaling), None
+            shared_mask = bool(getattr(attention_mask, _BLOCK_MASKS_SHARED_ATTR, False))
+            if (
+                shared_mask
+                and bool(getattr(attention_mask, _STATIC_SLIDING_CAUSAL_ATTR, False))
+                and sliding_window is not None
+                and sliding_window > 0
+                and query.shape[-2] == key.shape[-2]
+                and _pad_to_tile(query.shape[-2]) == 0
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
+                and torch.is_grad_enabled()
+                and any(t.requires_grad for t in (query, key, value))
+                and not torch.are_deterministic_algorithms_enabled()
+                and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
+                and (fa3_bwd := _cached_fa3_backward_fn()) is not None
+            ):
+                kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
+                return (
+                    _ExactFlexFwdFA3BwdAttention.apply(
+                        query, key, value, block_masks[0], scale, sliding_window, kopts, fa3_bwd
+                    ),
+                    None,
+                )
+            return _block_sparse_attention(query, key, value, block_masks, scaling, shared_mask=shared_mask), None
+    if (
+        eligible
+        and attention_mask is not None
+        and bool(getattr(attention_mask, _STATIC_SLIDING_CAUSAL_ATTR, False))
+        and sliding_window is not None
+        and query.shape[-2] <= sliding_window
+        and query.shape[-2] == key.shape[-2]
+        and (is_causal is None or is_causal)
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and torch.is_grad_enabled()
+        and any(t.requires_grad for t in (query, key, value))
+        and not torch.are_deterministic_algorithms_enabled()
+        and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
+        and (fa3_bwd := _cached_fa3_backward_fn()) is not None
+    ):
+        return _ExactEffFwdFA3BwdAttention.apply(query, key, value, scale, fa3_bwd), None
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):
         documents = causal_documents(attention_mask)
         if documents is not None:
             return _varlen_causal_attention(query, key, value, documents, scale), None
+    if (
+        eligible
+        and attention_mask is None
+        and (is_causal is None or is_causal)
+        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.shape[-1] == value.shape[-1]
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and not torch.are_deterministic_algorithms_enabled()
+    ):
+        narrow_raw = env_str("HALO_NARROW_SDPA_BACKEND")
+        narrow_backend = "off" if narrow_raw is None else narrow_raw.strip().lower()
+        if narrow_backend in ("cudnn", "flash"):
+            q_n, k_n, v_n = to_autocast_dtype(query, key, value)
+            backend_enum = (
+                SDPBackend.CUDNN_ATTENTION if narrow_backend == "cudnn" else SDPBackend.FLASH_ATTENTION
+            )
+            with torch.autocast(q_n.device.type, enabled=False), sdpa_kernel(backend_enum):
+                out_n = F.scaled_dot_product_attention(
+                    q_n,
+                    k_n,
+                    v_n,
+                    scale=scale,
+                    is_causal=True,
+                    enable_gqa=q_n.shape[1] != k_n.shape[1],
+                )
+            return out_n.transpose(1, 2).contiguous(), None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
@@ -727,6 +1036,30 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
+        if (
+            dtype in (torch.bfloat16, torch.float16)
+            and call.head_dim == call.v_head_dim <= FLASH_MAX_HEAD_DIM
+            and call.window
+            and not torch.are_deterministic_algorithms_enabled()
+            and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
+            and (fa3_bwd := _cached_fa3_backward_fn()) is not None
+        ):
+            kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
+            w_seq = max(call.window, _TILE) * 2
+            pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
+            bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
+            w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
+            for b_warm in (1, 2):
+                qw = torch.zeros((b_warm, call.heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+                kw = torch.zeros((b_warm, call.kv_heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+                vw = torch.zeros((b_warm, call.kv_heads, w_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
+                ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
+                ow.sum().backward()
+            qe = torch.zeros((1, call.heads, _TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            ke = torch.zeros((1, call.kv_heads, _TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            ve = torch.zeros((1, call.kv_heads, _TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
+            oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
+            oe.sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"

@@ -178,8 +178,9 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        opt_sig = tuple((id(group), len(group["params"])) for group in optimizer.param_groups)
         cache = getattr(self, "_defer_opt_param_cache", None)
-        if cache is not None and cache[0] is optimizer and len(cache[1]) == len(params):
+        if cache is not None and cache[0] is optimizer and cache[3] == opt_sig and len(cache[1]) == len(params):
             cached_params, stepped_only = cache[1], cache[2]
             if all(a is b for a, b in zip(cached_params, params, strict=True)) and not any(
                 p.grad is not None for p in stepped_only
@@ -187,7 +188,7 @@ class GradientClippingMixin:
                 return optimizer
         stepped_list = [p for group in optimizer.param_groups for p in group["params"]]
         if len(stepped_list) == len(params) and all(a is b for a, b in zip(stepped_list, params, strict=True)):
-            self._defer_opt_param_cache = (optimizer, tuple(params), ())
+            self._defer_opt_param_cache = (optimizer, tuple(params), (), opt_sig)
             return optimizer
         clipped_ids = {id(p) for p in params}
         stepped_ids = {id(p) for p in stepped_list}
@@ -198,7 +199,7 @@ class GradientClippingMixin:
         ):
             stepped_only = tuple(p for p in stepped_list if id(p) not in clipped_ids)
             if len(params) == len(stepped_list) - len(stepped_only):
-                self._defer_opt_param_cache = (optimizer, tuple(params), stepped_only)
+                self._defer_opt_param_cache = (optimizer, tuple(params), stepped_only, opt_sig)
                 if not any(p.grad is not None for p in stepped_only):
                     return optimizer
                 return None

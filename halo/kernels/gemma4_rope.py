@@ -81,13 +81,21 @@ def _gemma4_rope_kernel(
         x1 = tl.load(x_base + offs, mask=m, other=0.0).to(tl.float32)
         x2 = tl.load(x_base + HALF_D + offs, mask=m, other=0.0).to(tl.float32)
         if IS_BACKWARD:
-            y1 = x1 * c1 + x2 * s2
-            y2 = x2 * c2 - x1 * s1
+            p1 = (x1 * c1).to(out_dtype).to(tl.float32)
+            q1 = (x2 * s2).to(out_dtype).to(tl.float32)
+            y1 = (p1 + q1).to(out_dtype)
+            p2 = (x2 * c2).to(out_dtype).to(tl.float32)
+            q2 = -(x1 * s1).to(out_dtype).to(tl.float32)
+            y2 = (p2 + q2).to(out_dtype)
         else:
-            y1 = x1 * c1 - x2 * s1
-            y2 = x2 * c2 + x1 * s2
-        tl.store(y_base + offs, y1.to(out_dtype), mask=m)
-        tl.store(y_base + HALF_D + offs, y2.to(out_dtype), mask=m)
+            p1 = (x1 * c1).to(out_dtype).to(tl.float32)
+            q1 = ((-x2) * s1).to(out_dtype).to(tl.float32)
+            y1 = (p1 + q1).to(out_dtype)
+            p2 = (x2 * c2).to(out_dtype).to(tl.float32)
+            q2 = (x1 * s2).to(out_dtype).to(tl.float32)
+            y2 = (p2 + q2).to(out_dtype)
+        tl.store(y_base + offs, y1, mask=m)
+        tl.store(y_base + HALF_D + offs, y2, mask=m)
 
 
 def _eager_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int) -> torch.Tensor:
@@ -220,9 +228,21 @@ def fused_apply_rotary_pos_emb(
     return _FusedGemma4RoPEFunction.apply(x_c, cos_c, sin_c, unsqueeze_dim)
 
 
+def warm_gemma4_rope_kernels(device: torch.device, dtype: torch.dtype) -> None:
+    """Pre-compile fused RoPE kernels for sliding (D=256) and global (D=512) heads."""
+    if device.type != "cuda" or not env_flag("HALO_FUSED_GEMMA4_ROPE", False):
+        return
+    for head_dim, heads in ((256, 16), (256, 8), (512, 16), (512, 2)):
+        x = torch.zeros((1, 4, heads, head_dim), device=device, dtype=dtype, requires_grad=True)
+        cos = torch.ones((1, 4, head_dim), device=device, dtype=dtype)
+        sin = torch.zeros((1, 4, head_dim), device=device, dtype=dtype)
+        out = fused_apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)
+        torch.autograd.grad(out.sum(), x)
+
+
 def patch_gemma4_rope() -> bool:
     """Replace ``modeling_gemma4.apply_rotary_pos_emb`` with the single-pass fused Triton kernel (idempotent)."""
-    if not env_flag("HALO_FUSED_GEMMA4_ROPE", True):
+    if not env_flag("HALO_FUSED_GEMMA4_ROPE", False):
         return False
     orig = getattr(modeling_gemma4, "apply_rotary_pos_emb", None)
     if orig is None:

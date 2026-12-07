@@ -435,6 +435,9 @@ def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch
     return out
 
 
+_COMPACT_CAP_THRESHOLD = 196608
+
+
 class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
     """Zero-sync static-capacity SonicMoE block computing ``grad_tokens`` before ``dW`` for DualPipe overlap."""
 
@@ -457,25 +460,41 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         n_valid_ptr = offs_i32[-1:]
         sorted_weights = sorted_weights.contiguous()
         sorted_token_idx = sorted_token_idx.contiguous()
-        n_cap = sorted_token_idx.shape[0]
+        n_orig_cap = sorted_token_idx.shape[0]
         width = down_proj.shape[1]
+        compact = (
+            n_orig_cap >= _COMPACT_CAP_THRESHOLD
+            and tokens.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if compact:
+            n_rows_buf = int(n_valid_ptr.item())
+            sorted_token_idx = sorted_token_idx[:n_rows_buf].contiguous()
+            sorted_weights_buf = sorted_weights[:n_rows_buf].contiguous()
+        else:
+            n_rows_buf = n_orig_cap
+            sorted_weights_buf = sorted_weights
 
-        if n_cap == 0:
+        if n_rows_buf == 0:
             gate_up = tokens.new_empty((0, 2 * width))
             out = torch.zeros((tokens.shape[0], tokens.shape[1]), device=tokens.device, dtype=tokens.dtype)
         else:
-            sorted_tokens = gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            sorted_tokens = (
+                tokens.index_select(0, sorted_token_idx)
+                if compact
+                else gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            )
             gate_up = quack_grouped_mm(sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens)
             del sorted_tokens
-            act_out = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
+            act_out = torch.empty((n_rows_buf, width), device=gate_up.device, dtype=gate_up.dtype)
             if gate_up.is_cuda:
                 block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-                grid = (triton.cdiv(n_cap, rows), triton.cdiv(width, block_m))
+                grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
                 _glu_fwd_bounded_kernel[grid](
                     gate_up,
                     n_valid_ptr,
                     act_out,
-                    n_cap,
+                    n_rows_buf,
                     width,
                     gate_up.stride(0),
                     **_kernel_args(combine),
@@ -488,16 +507,18 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
                     act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
             expert_out = quack_grouped_mm(act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens)
             del act_out
-            out = gather_reduce_rows(expert_out, inv_map, sorted_weights)
+            out = gather_reduce_rows(expert_out, inv_map, sorted_weights_buf)
             del expert_out
 
         ctx.save_for_backward(
-            tokens, gate_up, gate_up_proj, down_proj, sorted_weights, sorted_token_idx, inv_map, offs_i32, cu_seqlens
+            tokens, gate_up, gate_up_proj, down_proj, sorted_weights_buf, sorted_token_idx, inv_map, offs_i32, cu_seqlens
         )
         ctx.combine = combine
         ctx.inv_grad_divisor = float(inv_grad_divisor)
         ctx.out_dtype = tokens.dtype
         ctx.after_dx_cb = after_dx_cb
+        ctx.n_orig_cap = n_orig_cap
+        ctx.compact = compact
         return out
 
     @staticmethod
@@ -507,6 +528,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         )
         need_tokens, need_gu_w, need_down_w, need_w = ctx.needs_input_grad[:4]
         n_cap = sorted_token_idx.shape[0]
+        n_orig_cap = ctx.n_orig_cap
         width = down_proj.shape[1]
         n_valid_ptr = offs[-1:]
 
@@ -514,7 +536,11 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             grad_tokens = torch.zeros_like(tokens) if need_tokens else None
             grad_gu_w = torch.zeros_like(gate_up_proj) if need_gu_w else None
             grad_down_w = torch.zeros_like(down_proj) if need_down_w else None
-            grad_w = torch.zeros_like(sorted_weights) if need_w else None
+            grad_w = (
+                torch.zeros((n_orig_cap,), device=sorted_weights.device, dtype=sorted_weights.dtype)
+                if need_w
+                else None
+            )
             return grad_tokens, grad_gu_w, grad_down_w, grad_w, None, None, None, None, None, None
 
         if any(s == 0 for s in grad_out.stride()) or grad_out.stride(-1) != 1:
@@ -522,7 +548,11 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         if grad_out.dtype != ctx.out_dtype:
             grad_out = grad_out.to(ctx.out_dtype)
 
-        grad_out_sorted = gather_rows_bounded(grad_out, sorted_token_idx, n_valid_ptr)
+        grad_out_sorted = (
+            grad_out.index_select(0, sorted_token_idx)
+            if ctx.compact
+            else gather_rows_bounded(grad_out, sorted_token_idx, n_valid_ptr)
+        )
         d_act_raw = quack_grouped_mm(grad_out_sorted, down_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens)
 
         d_gate_up = torch.empty_like(gate_up)
@@ -560,7 +590,14 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         else:
             grad_tokens = None
 
-        grad_w = grad_weights_fp32.to(sorted_weights.dtype) if need_w else None
+        if need_w:
+            if n_cap == n_orig_cap:
+                grad_w = grad_weights_fp32.to(sorted_weights.dtype)
+            else:
+                grad_w = torch.zeros((n_orig_cap,), device=sorted_weights.device, dtype=sorted_weights.dtype)
+                grad_w[:n_cap].copy_(grad_weights_fp32.to(sorted_weights.dtype))
+        else:
+            grad_w = None
         if ctx.after_dx_cb is not None and grad_tokens is not None:
             ctx.after_dx_cb(grad_tokens, grad_w)
 
@@ -574,7 +611,11 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         if need_gu_w:
             if ctx.inv_grad_divisor != 1.0:
                 d_gate_up.mul_(ctx.inv_grad_divisor)
-            sorted_tokens = gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            sorted_tokens = (
+                tokens.index_select(0, sorted_token_idx)
+                if ctx.compact
+                else gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
+            )
             grad_gu_w = quack_grouped_mm(sorted_tokens, d_gate_up, offs, transpose_a=True, cu_seqlens=cu_seqlens)
             del sorted_tokens
         else:
