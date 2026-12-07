@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 _PERSISTENT_CTAS = 264
+_MAX_FAST_RMSNORM_ROWS = 16384
 
 
 @triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_dy", "stride_dx"])
@@ -156,6 +157,7 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
 def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
     """Bit-exact ``F.rms_norm`` forward with single-pass Triton backward (eliminates 2-pass GammaBetaBackward HBM reads)."""
     h_dim = x.shape[-1]
+    n_rows = x.numel() // h_dim if h_dim > 0 else 0
     if not (
         weight is not None
         and x.is_cuda
@@ -163,7 +165,8 @@ def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, ep
         and weight.is_contiguous()
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
-        and 256 <= h_dim <= 4096
+        and 1024 <= h_dim <= 4096
+        and 0 < n_rows <= _MAX_FAST_RMSNORM_ROWS
         and not torch.are_deterministic_algorithms_enabled()
     ):
         return F.rms_norm(x, (h_dim,), weight, eps)
@@ -172,7 +175,7 @@ def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, ep
 
 def warm_rmsnorm_fast_bwd(hidden_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
     """Pre-compile the 1-pass RMSNorm backward kernels at load time across all input-grad combinations."""
-    if device.type != "cuda" or dtype != torch.bfloat16 or not (256 <= hidden_size <= 4096):
+    if device.type != "cuda" or dtype != torch.bfloat16 or not (1024 <= hidden_size <= 4096):
         return
     for req_x, req_w in ((True, True), (True, False), (False, True)):
         x = torch.zeros((16, hidden_size), device=device, dtype=dtype, requires_grad=req_x)

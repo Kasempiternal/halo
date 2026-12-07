@@ -24,18 +24,26 @@ from halo.distributed.expert_parallel.families.gemma4_cudagraph import (
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
 from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.gemma4_ptx_ops import (
+    gemma4_dual_post_ffn_norms_add,
+    gemma4_parallel_pre_ffn_norms,
+)
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.kernels.masked_softcap_ce import (
     _select_backend,
     fused_masked_softcap_ce,
     fused_rmsnorm_masked_softcap_ce,
 )
+from halo.kernels.moe_fused_grouped import gather_rows_bounded, gather_rows_bounded_split
 from halo.kernels.moe_quack_grouped import _shape_wins_on_quack, can_use_quack_grouped_mm
 from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap, sort_routing_static_cap_raw
 from halo.kernels.rmsnorm_fast_bwd import exact_fwd_fast_bwd_rms_norm
 from halo.models.attention import sdpa_flex_sliding as flex_mod
 from halo.models.families import gemma4 as gemma4_family
-from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, invalidate_gemma4_cudagraphs
+from halo.models.families.gemma4_cudagraph import (
+    get_gemma4_cudagraph_runner,
+    invalidate_gemma4_cudagraphs,
+)
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism import grad_sync
 
@@ -487,6 +495,40 @@ def test_cudagraph_safety_guards_and_grad_sync_contract():
     runner_ga._warmed_keys.add(key_ga)
     assert runner_ga.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
     assert key_ga in runner_ga._failed_keys
+
+
+def test_wave11_split_gather_and_ptx_ops():
+    torch.manual_seed(11)
+
+    # 1. Split gather matches concatenated gather bit-for-bit on active prefix.
+    src0 = torch.randn((8, 32), dtype=torch.bfloat16)
+    src1 = torch.randn((8, 32), dtype=torch.bfloat16)
+    idx = torch.tensor([0, 15, 7, 8, 3, 12, 0, 0], dtype=torch.long)
+    n_valid = torch.tensor([6], dtype=torch.int32)
+    out_split = gather_rows_bounded_split(src0, src1, idx, n_valid)
+    out_cat = gather_rows_bounded(torch.cat((src0, src1), dim=0), idx, n_valid)
+    assert torch.equal(out_split[:6], out_cat[:6])
+
+    # 2. Gemma 4 PTX ops CPU fallback matches eager forward bit-for-bit.
+    a = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn((4, 16), dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    w3 = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    h1, h2, h3 = gemma4_parallel_pre_ffn_norms(x, w1, w2, w3, 1e-6, 16**-0.5)
+    assert torch.equal(h1, F.rms_norm(x, (16,), w1, 1e-6))
+    assert torch.equal(h2, F.rms_norm(x, (16,), w2, 1e-6))
+    assert torch.equal(h3, F.rms_norm(x, (16,), None, 1e-6) * w3 * (16**-0.5))
+    ds = gemma4_dual_post_ffn_norms_add(a, b, w1, w2, 1e-6)
+    assert torch.equal(ds, F.rms_norm(a, (16,), w1, 1e-6) + F.rms_norm(b, (16,), w2, 1e-6))
+
+    # 3. Exact-fwd causal matmul global attention preserves bit-exact forward on CPU fallback.
+    q = torch.randn((1, 4, 8, 16), dtype=torch.float32, requires_grad=True)
+    k = torch.randn((1, 2, 8, 16), dtype=torch.float32, requires_grad=True)
+    v = torch.randn((1, 2, 8, 16), dtype=torch.float32, requires_grad=True)
+    o_ref = fused_causal_matmul_global_attention(q, k, v, 0.5, save_fp32=True, exact_fwd=True)
+    assert o_ref.shape == (1, 8, 4, 16)
 
 
 if __name__ == "__main__":

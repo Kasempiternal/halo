@@ -22,6 +22,7 @@ from halo.kernels.fused_glu import (
 from halo.kernels.moe_fused_grouped import (
     fused_glu_weighted_bwd_bounded_kernel,
     gather_rows_bounded,
+    gather_rows_bounded_split,
     glu_fwd_bounded_kernel,
 )
 from halo.kernels.moe_permute import gather_reduce_rows
@@ -313,9 +314,8 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         d_mlp_up_w = torch.matmul(d_dense_up.transpose(-2, -1), dense_in) if need_mu else None
         del d_dense_up
 
-        grad_moe_full = cbwd.wait()
-
         if n_cap == 0:
+            cbwd.wait_split() if hasattr(cbwd, "wait_split") else cbwd.wait()
             d_moe_in = torch.zeros_like(dense_in) if need_moe_in else None
             d_top_k_w = (
                 torch.zeros((dense_in.shape[0], ep_handle.topk), device=dense_in.device, dtype=ctx.w_dtype)
@@ -340,11 +340,18 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 None,
             )
 
-        grad_out_sorted = (
-            grad_moe_full.index_select(0, sorted_token_idx)
-            if ctx.compact
-            else gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
-        )
+        if hasattr(cbwd, "wait_split"):
+            grad_src0, grad_src1 = cbwd.wait_split()
+            grad_out_sorted = gather_rows_bounded_split(grad_src0, grad_src1, sorted_token_idx, n_valid_ptr)
+            del grad_src0, grad_src1
+        else:
+            grad_moe_full = cbwd.wait()
+            grad_out_sorted = (
+                grad_moe_full.index_select(0, sorted_token_idx)
+                if ctx.compact
+                else gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
+            )
+            del grad_moe_full
         d_act_raw = _grouped_mm_cpu_or_cuda(
             grad_out_sorted, exp_down_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
         )
@@ -410,7 +417,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             grad_recv_x = gather_reduce_rows(grad_sorted_tokens, inv_map)
             del grad_sorted_tokens
         else:
-            grad_recv_x = torch.zeros_like(grad_moe_full)
+            grad_recv_x = torch.zeros_like(recv_x)
 
         if need_w:
             dest_idx = dest if dest.is_cuda else dest.long()

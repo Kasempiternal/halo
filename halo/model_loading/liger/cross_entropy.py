@@ -140,6 +140,87 @@ _FLCE_TIGHT_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_MIN_TIGHT_BUDGET_BYTES = 256 * 1024 * 1024
 _FLCE_MAX_FUSED_SIZE = 32768
 _SYNC_FREE_FLCE_ATTR = "_halo_sync_free_flce_backward"
+_valid_idx_streams: dict[int, torch.cuda.Stream] = {}
+_valid_idx_in_slots: dict[int, list] = {}
+_valid_idx_out_slots: dict[int, list[list]] = {}
+
+
+def _start_async_valid_idx_d2h(t_src: torch.Tensor) -> tuple[int, int, torch.cuda.Event] | None:
+    """Kick off a tiny non-blocking D2H copy of labels on a side stream before backbone forward runs."""
+    if not t_src.is_cuda or t_src.numel() == 0 or torch.cuda.is_current_stream_capturing():
+        return None
+    flat = t_src.reshape(-1)
+    n = flat.numel()
+    dev = flat.device
+    dev_idx = 0 if dev.index is None else dev.index
+    side = _valid_idx_streams.get(dev_idx)
+    if side is None:
+        side = torch.cuda.Stream(device=dev)
+        _valid_idx_streams[dev_idx] = side
+    slot = _valid_idx_in_slots.get(dev_idx)
+    if slot is not None and slot[0] is not None:
+        slot[0].synchronize()
+        slot[0] = None
+    if slot is None or slot[1].numel() < n or slot[1].dtype != flat.dtype:
+        cap = max(2048, ((n + 1023) // 1024) * 1024)
+        slot = [None, torch.empty(cap, dtype=flat.dtype, pin_memory=True)]
+        _valid_idx_in_slots[dev_idx] = slot
+    cur = torch.cuda.current_stream(dev)
+    ready_ev = torch.cuda.Event()
+    ready_ev.record(cur)
+    done_ev = torch.cuda.Event()
+    with torch.cuda.stream(side):
+        side.wait_event(ready_ev)
+        slot[1][:n].copy_(flat, non_blocking=True)
+        done_ev.record(side)
+    flat.record_stream(side)
+    slot[0] = done_ev
+    return dev_idx, n, done_ev
+
+
+def _finish_async_valid_idx_d2h(
+    pending: tuple[int, int, torch.cuda.Event],
+    ignore_index: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Wait on the side-stream label D2H (already finished during backbone forward), compute valid_idx on CPU, and H2D."""
+    dev_idx, n, done_ev = pending
+    done_ev.synchronize()
+    slot = _valid_idx_in_slots[dev_idx]
+    slot[0] = None
+    idx_cpu = torch.nonzero(slot[1][:n] != ignore_index, as_tuple=False).squeeze(-1)
+    n_valid = idx_cpu.numel()
+    if n_valid == 0:
+        return torch.empty((0,), device=device, dtype=torch.long)
+    out_pool = _valid_idx_out_slots.setdefault(dev_idx, [])
+    chosen = None
+    for i, entry in enumerate(out_pool):
+        if entry[0] is None or entry[0].query():
+            chosen = out_pool.pop(i)
+            out_pool.append(chosen)
+            break
+    if chosen is None:
+        if len(out_pool) < 4:
+            cap = max(2048, ((n_valid + 1023) // 1024) * 1024)
+            chosen = [None, torch.empty(cap, dtype=torch.long, pin_memory=True)]
+            out_pool.append(chosen)
+        else:
+            chosen = out_pool.pop(0)
+            chosen[0].synchronize()
+            out_pool.append(chosen)
+    if chosen[1].numel() < n_valid:
+        if chosen[0] is not None:
+            chosen[0].synchronize()
+        cap = max(2048, ((n_valid + 1023) // 1024) * 1024)
+        chosen[1] = torch.empty(cap, dtype=torch.long, pin_memory=True)
+    chosen[1][:n_valid].copy_(idx_cpu)
+    valid_dev = chosen[1][:n_valid].to(device=device, non_blocking=True)
+    ev = chosen[0]
+    if ev is None:
+        ev = torch.cuda.Event()
+        chosen[0] = ev
+    ev.record(torch.cuda.current_stream(device))
+    return valid_dev
 
 
 @triton.jit
@@ -234,7 +315,14 @@ def _cuda_flce_chunk_budget_bytes(device: torch.device) -> int:
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    valid_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -266,6 +354,7 @@ def _fused_causal_lm_loss(
             softcap=transform.softcap,
             ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
             num_items_in_batch=kwargs.get("num_items_in_batch"),
+            valid_idx=valid_idx,
         )
         return loss, token_accuracy
     if transform.logit_scale is not None:
@@ -332,6 +421,26 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        pending_valid_idx = None
+        if (
+            skip_logits
+            and env_flag("HALO_MASKED_SOFTCAP_CE", True)
+            and env_flag("HALO_ASYNC_MASKED_CE_IDX", True)
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and not kwargs.get("label_smoothing", 0.0)
+            and kwargs.get("reduction", "mean") == "mean"
+            and kwargs.get("z_loss_weight", 0.0) == 0.0
+            and kwargs.get("lse_square_scale", 0.0) == 0.0
+        ):
+            t_src = (
+                shift_labels
+                if shift_labels is not None
+                else (labels[:, 1:] if labels is not None and labels.ndim == 2 and labels.shape[1] > 1 else None)
+            )
+            if t_src is not None:
+                pending_valid_idx = _start_async_valid_idx_d2h(t_src)
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -351,8 +460,29 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             kept_hidden_states = outputs.last_hidden_state
         logits = loss = token_accuracy = None
         if skip_logits:
+            precomputed_valid_idx = None
+            if pending_valid_idx is not None:
+                shape_matches = kept_hidden_states.dim() == 3 and (
+                    (shift_labels is not None and shift_labels.numel() == kept_hidden_states.shape[0] * kept_hidden_states.shape[1])
+                    or (labels is not None and kept_hidden_states.shape[:2] == labels.shape[:2])
+                )
+                if shape_matches and kept_hidden_states.is_cuda:
+                    precomputed_valid_idx = _finish_async_valid_idx_d2h(
+                        pending_valid_idx,
+                        kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+                        kept_hidden_states.device,
+                    )
+                else:
+                    pending_valid_idx[2].synchronize()
+                    _valid_idx_in_slots[pending_valid_idx[0]][0] = None
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self,
+                transform,
+                kept_hidden_states,
+                labels,
+                shift_labels,
+                kwargs,
+                valid_idx=precomputed_valid_idx,
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

@@ -1048,6 +1048,25 @@ def warm_exact_fwd_fa3_bwd_kernels(
         ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
         oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
         oe.sum().backward()
+    if is_hopper_gpu():
+        seen_wide: set[tuple[int, int]] = set()
+        for call in attention_calls(model):
+            if not (
+                call.head_dim == WIDE_FLASH_HEAD_DIM
+                and call.v_head_dim == WIDE_FLASH_HEAD_DIM
+                and call.softcap is None
+            ):
+                continue
+            geom = (call.heads, call.kv_heads)
+            if geom in seen_wide:
+                continue
+            seen_wide.add(geom)
+            w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
+            qw = torch.zeros((1, call.heads, 1024, WIDE_FLASH_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)
+            kw = torch.zeros((1, call.kv_heads, 1024, WIDE_FLASH_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)
+            vw = torch.zeros((1, call.kv_heads, 1024, WIDE_FLASH_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)
+            ow = fused_causal_matmul_global_attention(qw, kw, vw, w_scale, save_fp32=True, exact_fwd=True)
+            torch.autograd.grad(ow.sum(), (qw, kw, vw))
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

@@ -760,6 +760,18 @@ class SymmP2PAsyncCombineBackward:
         out[p * n : (p + 1) * n].copy_(ab[p * cap : p * cap + n])
         return out
 
+    def wait_split(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(rank0_half, rank1_half)`` directly without materializing a concatenated ``[2*n, H]`` copy."""
+        cur = torch.cuda.current_stream(self.arena.device)
+        cur.wait_event(self.done_event)
+        cap = self.arena.capacity
+        n = self.n_local
+        peer_off = self.arena.peer * cap
+        peer_grad = self.arena.act_bufs[self.slot][peer_off : peer_off + n]
+        if self.arena.rank == 0:
+            return self.my_grad, peer_grad
+        return peer_grad, self.my_grad
+
 
 @dataclass
 class SymmP2PAsyncDispatchBackward:
@@ -868,8 +880,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.pack_hdls[slot]
-            # 2-slot ping-pong: the prior collective's post-copy barrier on slot^1 already ran after both
-            # ranks consumed this slot in wait(), so one post-copy barrier enforces both WAW and RAW ordering.
+            # Pre-copy barrier guarantees the peer's compute stream has finished reading pack_bufs[slot].
+            hdl.barrier(channel=slot)
             arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -920,6 +932,7 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
+            hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -951,6 +964,7 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
+            hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(g_src)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -996,6 +1010,7 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl_a = arena.act_hdls[slot]
+            hdl_a.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_gx)
             if peer_gw is not None:
                 arena.w_peers[slot][my_off : my_off + n].copy_(peer_gw)

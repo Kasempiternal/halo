@@ -10,9 +10,15 @@ import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import env_flag
+from halo.kernels.gemma4_ptx_ops import (
+    gemma4_dual_post_ffn_norms_add,
+    gemma4_parallel_pre_ffn_norms,
+    warm_gemma4_ptx_ops,
+)
 from halo.kernels.gemma4_rope import patch_gemma4_rope, warm_gemma4_rope_kernels
 from halo.kernels.grad_norm import warm_grad_norm_kernels
 from halo.kernels.masked_softcap_ce import warm_gemma4_masked_softcap_ce
+from halo.kernels.moe_permute import atomic_free_index_1d
 from halo.kernels.rmsnorm_fast_bwd import warm_rmsnorm_fast_bwd
 from halo.models.attention.layout import attention_calls
 from halo.models.attention.sdpa_flex_sliding import warm_exact_fwd_fa3_bwd_kernels
@@ -26,6 +32,90 @@ logger = logging.getLogger(__name__)
 _PATCHED_LAYER_ATTR = "_halo_gemma4_fused_layer"
 _PATCHED_MODEL_ATTR = "_halo_gemma4_cudagraph_model"
 _PATCHED_COMPOSITE_MODEL_ATTR = "_halo_gemma4_composite_model"
+
+
+def _module_has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
+def _norm_eps(module: nn.Module) -> float | None:
+    eps = getattr(module, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(module, "eps", None)
+    return float(eps) if eps is not None else None
+
+
+def _can_use_parallel_pre_ffn_norms(layer: nn.Module, residual_flat: torch.Tensor) -> tuple[bool, float]:
+    if not (
+        env_flag("HALO_GEMMA4_PTX_FUSIONS", True)
+        and residual_flat.is_cuda
+        and residual_flat.dtype == torch.bfloat16
+        and torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and 1024 <= residual_flat.shape[-1] <= 4096
+        and 0 < residual_flat.shape[0] <= 16384
+    ):
+        return False, 0.0
+    ln1 = getattr(layer, "pre_feedforward_layernorm", None)
+    ln2 = getattr(layer, "pre_feedforward_layernorm_2", None)
+    router = getattr(layer, "router", None)
+    if ln1 is None or ln2 is None or router is None:
+        return False, 0.0
+    if type(router).__name__ != "Gemma4TextRouter":
+        return False, 0.0
+    r_norm = getattr(router, "norm", None)
+    if r_norm is None or getattr(r_norm, "with_scale", True):
+        return False, 0.0
+    if not getattr(ln1, "with_scale", True) or not getattr(ln2, "with_scale", True):
+        return False, 0.0
+    if _module_has_hooks(ln1) or _module_has_hooks(ln2) or _module_has_hooks(router) or _module_has_hooks(r_norm):
+        return False, 0.0
+    w1 = getattr(ln1, "weight", None)
+    w2 = getattr(ln2, "weight", None)
+    r_scale = getattr(router, "scale", None)
+    if w1 is None or w2 is None or r_scale is None:
+        return False, 0.0
+    if not (w1.dtype == w2.dtype == r_scale.dtype == torch.bfloat16):
+        return False, 0.0
+    eps1, eps2, eps3 = _norm_eps(ln1), _norm_eps(ln2), _norm_eps(r_norm)
+    if eps1 is None or eps1 != eps2 or eps1 != eps3:
+        return False, 0.0
+    return True, eps1
+
+
+def _can_use_dual_post_ffn_norms(layer: nn.Module, mlp_out: torch.Tensor, moe_out: torch.Tensor) -> tuple[bool, float]:
+    if not (
+        env_flag("HALO_GEMMA4_PTX_FUSIONS", True)
+        and mlp_out.is_cuda
+        and moe_out.is_cuda
+        and mlp_out.dtype == moe_out.dtype == torch.bfloat16
+        and mlp_out.shape == moe_out.shape
+        and torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and 1024 <= mlp_out.shape[-1] <= 4096
+        and 0 < mlp_out.numel() // mlp_out.shape[-1] <= 16384
+    ):
+        return False, 0.0
+    ln1 = getattr(layer, "post_feedforward_layernorm_1", None)
+    ln2 = getattr(layer, "post_feedforward_layernorm_2", None)
+    if ln1 is None or ln2 is None:
+        return False, 0.0
+    if not getattr(ln1, "with_scale", True) or not getattr(ln2, "with_scale", True):
+        return False, 0.0
+    if _module_has_hooks(ln1) or _module_has_hooks(ln2):
+        return False, 0.0
+    w1, w2 = getattr(ln1, "weight", None), getattr(ln2, "weight", None)
+    if w1 is None or w2 is None or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+        return False, 0.0
+    eps1, eps2 = _norm_eps(ln1), _norm_eps(ln2)
+    if eps1 is None or eps1 != eps2:
+        return False, 0.0
+    return True, eps1
 
 
 def _patch_gemma4_decoder_layer() -> bool:
@@ -72,23 +162,64 @@ def _patch_gemma4_decoder_layer() -> bool:
 
             bs_shape = residual_mid.shape
             hidden_dim = bs_shape[-1]
-            h_mlp = self.pre_feedforward_layernorm(residual_mid)
             residual_flat = residual_mid.reshape(-1, hidden_dim)
-            _, top_k_weights, top_k_index = self.router(residual_flat)
-            h_moe_flat = self.pre_feedforward_layernorm_2(residual_flat)
-            dualpipe_out = run_dualpipe(
-                self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
-            )
-            if dualpipe_out is not None:
-                mlp_out = dualpipe_out[0].reshape(bs_shape)
-                moe_out = dualpipe_out[1].reshape(bs_shape)
+            use_parallel_norms, norm_eps = _can_use_parallel_pre_ffn_norms(self, residual_flat)
+            if use_parallel_norms:
+                h_mlp_flat, h_moe_flat, h_router_in = gemma4_parallel_pre_ffn_norms(
+                    residual_flat,
+                    self.pre_feedforward_layernorm.weight,
+                    self.pre_feedforward_layernorm_2.weight,
+                    self.router.scale,
+                    norm_eps,
+                    self.router.scalar_root_size,
+                )
+                expert_scores = self.router.proj(h_router_in)
+                router_probabilities = nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+                top_k_weights, top_k_index = torch.topk(
+                    router_probabilities,
+                    k=self.router.config.top_k_experts,
+                    dim=-1,
+                )
+                top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+                if env_flag("HALO_GEMMA4_ATOMIC_FREE_ROUTER", True):
+                    top_k_weights = top_k_weights * atomic_free_index_1d(self.router.per_expert_scale, top_k_index)
+                else:
+                    top_k_weights = top_k_weights * self.router.per_expert_scale[top_k_index]
+                dualpipe_out = run_dualpipe(self, h_mlp_flat, h_moe_flat, top_k_weights, top_k_index)
+                if dualpipe_out is not None:
+                    mlp_out = dualpipe_out[0].reshape(bs_shape)
+                    moe_out = dualpipe_out[1].reshape(bs_shape)
+                else:
+                    mlp_out = self.mlp(h_mlp_flat.reshape(bs_shape))
+                    moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
             else:
-                mlp_out = self.mlp(h_mlp)
-                moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
+                h_mlp = self.pre_feedforward_layernorm(residual_mid)
+                _, top_k_weights, top_k_index = self.router(residual_flat)
+                h_moe_flat = self.pre_feedforward_layernorm_2(residual_flat)
+                dualpipe_out = run_dualpipe(
+                    self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
+                )
+                if dualpipe_out is not None:
+                    mlp_out = dualpipe_out[0].reshape(bs_shape)
+                    moe_out = dualpipe_out[1].reshape(bs_shape)
+                else:
+                    mlp_out = self.mlp(h_mlp)
+                    moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
 
-            hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
-            hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
-            hidden_states = self.post_feedforward_layernorm(hidden_states_1 + hidden_states_2)
+            use_dual_post, post_eps = _can_use_dual_post_ffn_norms(self, mlp_out, moe_out)
+            if use_dual_post:
+                ffn_sum = gemma4_dual_post_ffn_norms_add(
+                    mlp_out,
+                    moe_out,
+                    self.post_feedforward_layernorm_1.weight,
+                    self.post_feedforward_layernorm_2.weight,
+                    post_eps,
+                )
+            else:
+                hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
+                hidden_states_2 = self.post_feedforward_layernorm_2(moe_out)
+                ffn_sum = hidden_states_1 + hidden_states_2
+            hidden_states = self.post_feedforward_layernorm(ffn_sum)
             hidden_states = residual_mid + hidden_states
             return hidden_states * self.layer_scalar
 
@@ -148,9 +279,9 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
                 softcap=softcap,
             )
         if env_flag("HALO_FAST_RMSNORM_BWD", True):
-            warm_dims = {int(hidden_size)} | {call.head_dim for call in attn_calls if call.head_dim > 0}
-            for dim in sorted(warm_dims):
-                warm_rmsnorm_fast_bwd(dim, device, dtype)
+            warm_rmsnorm_fast_bwd(int(hidden_size), device, dtype)
+        if env_flag("HALO_GEMMA4_PTX_FUSIONS", True):
+            warm_gemma4_ptx_ops(int(hidden_size), device, dtype)
         if env_flag("HALO_TRITON_GRAD_NORM", True):
             warm_grad_norm_kernels(device)
         warm_exact_fwd_fa3_bwd_kernels(model, dtype=dtype, device=device)

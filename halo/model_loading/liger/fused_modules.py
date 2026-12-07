@@ -93,7 +93,8 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         and torch.is_grad_enabled()
         and (hidden_states.requires_grad or weight.requires_grad)
         and hidden_states.dtype == torch.bfloat16
-        and 256 <= hidden_states.shape[-1] <= 4096
+        and 1024 <= hidden_states.shape[-1] <= 4096
+        and hidden_states.numel() // hidden_states.shape[-1] <= 16384
         and env_flag("HALO_FAST_RMSNORM_BWD", True)
     ):
         return exact_fwd_fast_bwd_rms_norm(hidden_states, weight, eps)

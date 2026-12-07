@@ -219,6 +219,36 @@ def _causal_softmax_bwd_tiled_kernel(
         tl.store(ds_base + cols, ds.to(ds_ptr.dtype.element_ty), mask=in_kv)
 
 
+@triton.jit(do_not_specialize=["q_len", "kv_len", "stride_pr", "stride_out"])
+def _cast_probs_bf16_causal_kernel(
+    p_fp32_ptr,
+    probs_low_ptr,
+    q_len,
+    kv_len,
+    stride_pr,
+    stride_out,
+    BLOCK_N: tl.constexpr,
+):
+    """Bit-exact causal cast of fp32 softmax probs to bf16/fp16, skipping all upper-triangle loads."""
+    row_id = tl.program_id(0).to(tl.int64)
+    q_pos = row_id % q_len
+    valid_len = q_pos + 1
+    p_row = p_fp32_ptr + row_id * stride_pr
+    out_row = probs_low_ptr + row_id * stride_out
+    out_dtype = probs_low_ptr.dtype.element_ty
+    zeros = tl.zeros((BLOCK_N,), dtype=out_dtype)
+
+    for off in range(0, kv_len, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        in_kv = cols < kv_len
+        if off < valid_len:
+            m = cols < valid_len
+            p = tl.load(p_row + cols, mask=m, other=0.0)
+            tl.store(out_row + cols, p.to(out_dtype), mask=in_kv)
+        else:
+            tl.store(out_row + cols, zeros, mask=in_kv)
+
+
 _exact_triu_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
@@ -238,11 +268,10 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
         group = heads // kv_heads
         key, value = key[:, :, :q_len], value[:, :, :q_len]
         kv_len = key.shape[-2]
-        q = query.reshape(batch * kv_heads, group * q_len, dim)
-        k = key.reshape(batch * kv_heads, kv_len, dim)
-        v = value.reshape(batch * kv_heads, kv_len, dim)
-        q, k = to_autocast_dtype(q, k)
-        v = v.to(q.dtype)
+        q_in, k_in, v_in = to_autocast_dtype(query, key, value)
+        q = q_in.reshape(batch * kv_heads, group * q_len, dim)
+        k = k_in.reshape(batch * kv_heads, kv_len, dim)
+        v = v_in.reshape(batch * kv_heads, kv_len, dim)
 
         scores = bmm_fp32(q, k.transpose(1, 2))
         n_rows = batch * kv_heads * group * q_len
@@ -275,8 +304,24 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
                 s.masked_fill_(not_allowed, torch.finfo(s.dtype).min)
             p_fp32 = torch.softmax(s, dim=-1)
             del scores, s
-            probs_low = p_fp32.to(q.dtype).reshape(batch * kv_heads, group * q_len, kv_len)
-            probs_fp32 = p_fp32.reshape(batch * kv_heads, group * q_len, kv_len) if save_fp32 else probs_low.new_empty(0)
+            if q.is_cuda and p_fp32.is_contiguous() and kv_len >= 1024:
+                probs_low = torch.empty((batch * kv_heads, group * q_len, kv_len), device=q.device, dtype=q.dtype)
+                block_n = min(1024, max(64, triton.next_power_of_2(kv_len)))
+                _cast_probs_bf16_causal_kernel[(n_rows,)](
+                    p_fp32,
+                    probs_low,
+                    q_len,
+                    kv_len,
+                    kv_len,
+                    kv_len,
+                    BLOCK_N=block_n,
+                    num_warps=8 if block_n >= 1024 else 4,
+                )
+            else:
+                probs_low = p_fp32.to(q.dtype).reshape(batch * kv_heads, group * q_len, kv_len)
+            probs_fp32 = (
+                p_fp32.reshape(batch * kv_heads, group * q_len, kv_len) if save_fp32 else probs_low.new_empty(0)
+            )
             del p_fp32
         else:
             probs_low = torch.empty((batch * kv_heads, group * q_len, kv_len), device=q.device, dtype=q.dtype)
@@ -318,16 +363,16 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
             del scores
 
         out = torch.bmm(probs_low, v)
-        ctx.save_for_backward(q, k, v, probs_fp32 if save_fp32 else probs_low, probs_low)
         ctx.scaling = float(scaling)
         ctx.meta = (batch, heads, kv_heads, group, q_len, kv_len, dim)
+        ctx.save_for_backward(q, k, v, probs_fp32 if save_fp32 else probs_low, probs_low)
         return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        q, k, v, probs_sm, probs_low = ctx.saved_tensors
         batch, heads, kv_heads, group, q_len, kv_len, dim = ctx.meta
         need_q, need_k, need_v = ctx.needs_input_grad[:3]
+        q, k, v, probs_sm, probs_low = ctx.saved_tensors
         go = grad_out.transpose(1, 2).reshape(batch * kv_heads, group * q_len, dim).to(q.dtype)
 
         dv = torch.bmm(probs_low.transpose(1, 2), go) if need_v else None

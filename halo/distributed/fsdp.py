@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 _MAX_ZERO2_UNIT_LAYERS = 10
-_DEFAULT_ZERO2_UNIT_MB = 512
+_DEFAULT_ZERO2_UNIT_MB = 1024
 
 
 class IdentityParamSet:
