@@ -5,6 +5,8 @@ fused query-conditioned sinks inside the softmax normalizer, packed-document and
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 import triton
 import triton.language as tl
@@ -12,11 +14,13 @@ import triton.language as tl
 _LOG2E = tl.constexpr(1.4426950408889634)
 # Cap transient [B, q_chunk, H, extent] relative bias buffer at ~384 MiB (or L2-tuned below).
 _REL_BIAS_BUDGET_BYTES = 384 * 1024 * 1024
-_rp_rev_cache: dict[int, tuple[int, int, tuple[int, ...], torch.dtype, torch.device, torch.Tensor]] = {}
+_rp_rev_cache: dict[
+    int, tuple[weakref.ref[torch.Tensor], int, int, tuple[int, ...], torch.dtype, torch.device, torch.Tensor]
+] = {}
 
 
 def _get_reversed_rel_proj(rp_c: torch.Tensor) -> torch.Tensor:
-    """Cache ``rp_c.flip(-1).contiguous()`` for frozen weights (32 KiB) to skip per-call flip launches."""
+    """Cache ``rp_c.flip(-1).contiguous()`` for frozen weights (32 KiB) using a weakref guard against id/ptr reuse."""
     if rp_c.requires_grad:
         return rp_c.flip(-1).contiguous()
     key = id(rp_c)
@@ -26,18 +30,124 @@ def _get_reversed_rel_proj(rp_c: torch.Tensor) -> torch.Tensor:
     entry = _rp_rev_cache.get(key)
     if (
         entry is not None
-        and entry[0] == ptr
-        and entry[1] == ver
-        and entry[2] == shape
-        and entry[3] == rp_c.dtype
-        and entry[4] == rp_c.device
+        and entry[0]() is rp_c
+        and entry[1] == ptr
+        and entry[2] == ver
+        and entry[3] == shape
+        and entry[4] == rp_c.dtype
+        and entry[5] == rp_c.device
     ):
-        return entry[5]
+        return entry[6]
     rev = rp_c.flip(-1).contiguous()
     if len(_rp_rev_cache) > 256:
         _rp_rev_cache.clear()
-    _rp_rev_cache[key] = (ptr, ver, shape, rp_c.dtype, rp_c.device, rev)
+    _rp_rev_cache[key] = (weakref.ref(rp_c), ptr, ver, shape, rp_c.dtype, rp_c.device, rev)
     return rev
+
+
+@triton.jit(do_not_specialize=["q_start", "q_len", "batch"])
+def _rb_skew_build_kernel(
+    rs_ptr,
+    rp_ptr,
+    out_ptr,
+    q_start,
+    q_len,
+    batch,
+    srs_b,
+    srs_q,
+    srs_h,
+    srp_r,
+    so_b,
+    so_h,
+    so_q,
+    NUM_HEADS: tl.constexpr,
+    R: tl.constexpr,
+    EXTENT: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+):
+    """Build circular-skewed ``rb_skew[b, ql, h, slot] = sum_r rs[b, ql, h, r] * rp[r, (q - slot) & (EXTENT-1)]`` so
+    every ``BLOCK_N`` attention tile reads contiguous 128-bit aligned slices at ``slot = (kv0 & (EXTENT-1)) + lane``."""
+    first_ql = tl.program_id(0)
+    if first_ql >= q_len:
+        return
+    s_blk = tl.program_id(1)
+    r_blk = tl.program_id(2)
+
+    q_mod = (q_start + first_ql) & (EXTENT - 1)
+    slot = s_blk * BLOCK_S + tl.arange(0, BLOCK_S)
+    rk = tl.arange(0, R)
+    dist = (q_mod - slot) & (EXTENT - 1)
+    rp_tile = tl.load(rp_ptr + rk[:, None] * srp_r + dist[None, :])
+
+    n_reps = (q_len - 1 - first_ql) // EXTENT + 1
+    total_rows = batch * n_reps * NUM_HEADS
+    row_idx = r_blk * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    row_ok = row_idx < total_rows
+    safe_row = tl.where(row_ok, row_idx, 0)
+    h = safe_row % NUM_HEADS
+    tmp = safe_row // NUM_HEADS
+    rep = tmp % n_reps
+    b = tmp // n_reps
+    ql = first_ql + rep * EXTENT
+
+    rs_off = b.to(tl.int64) * srs_b + ql.to(tl.int64) * srs_q + h.to(tl.int64) * srs_h
+    rs_tile = tl.load(rs_ptr + rs_off[:, None] + rk[None, :], mask=row_ok[:, None], other=0.0)
+    out_tile = tl.dot(rs_tile, rp_tile)
+    out_off = b.to(tl.int64) * so_b + h.to(tl.int64) * so_h + ql.to(tl.int64) * so_q
+    tl.store(out_ptr + out_off[:, None] + slot[None, :], out_tile.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["q_start", "q_len", "batch"])
+def _drs_from_dbskew_kernel(
+    db_ptr,
+    rp_ptr,
+    drs_ptr,
+    q_start,
+    q_len,
+    batch,
+    sdb_b,
+    sdb_h,
+    sdb_q,
+    srp_r,
+    sdrs_b,
+    sdrs_q,
+    sdrs_h,
+    NUM_HEADS: tl.constexpr,
+    R: tl.constexpr,
+    EXTENT: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+):
+    """Contract circular-skewed ``db_skew[b, ql, h, slot]`` against ``rp[r, (q - slot) & (EXTENT-1)]`` into ``drs``."""
+    first_ql = tl.program_id(0)
+    if first_ql >= q_len:
+        return
+    r_blk = tl.program_id(1)
+
+    q_mod = (q_start + first_ql) & (EXTENT - 1)
+    n_reps = (q_len - 1 - first_ql) // EXTENT + 1
+    total_rows = batch * n_reps * NUM_HEADS
+    row_idx = r_blk * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    row_ok = row_idx < total_rows
+    safe_row = tl.where(row_ok, row_idx, 0)
+    h = safe_row % NUM_HEADS
+    tmp = safe_row // NUM_HEADS
+    rep = tmp % n_reps
+    b = tmp // n_reps
+    ql = first_ql + rep * EXTENT
+
+    db_off = b.to(tl.int64) * sdb_b + h.to(tl.int64) * sdb_h + ql.to(tl.int64) * sdb_q
+    rk = tl.arange(0, R)
+    acc = tl.zeros((BLOCK_ROW, R), dtype=tl.float32)
+    for s0 in range(0, EXTENT, BLOCK_S):
+        slot = s0 + tl.arange(0, BLOCK_S)
+        dist = (q_mod - slot) & (EXTENT - 1)
+        db_tile = tl.load(db_ptr + db_off[:, None] + slot[None, :], mask=row_ok[:, None], other=0.0)
+        rp_t = tl.load(rp_ptr + rk[None, :] * srp_r + dist[:, None])
+        acc = tl.dot(db_tile, rp_t, acc)
+    drs_off = b.to(tl.int64) * sdrs_b + ql.to(tl.int64) * sdrs_q + h.to(tl.int64) * sdrs_h
+    tl.store(drs_ptr + drs_off[:, None] + rk[None, :], acc.to(drs_ptr.dtype.element_ty), mask=row_ok[:, None])
 
 
 @triton.jit(do_not_specialize=["seq_len", "q_start", "q_end"])
@@ -88,8 +198,11 @@ def _inkling2_attn_fwd_kernel(
     REVERSED_RB: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SKEW_RB: tl.constexpr = False,
+    LPT: tl.constexpr = False,
 ):
-    q_blk = tl.program_id(0)
+    q_blk_raw = tl.program_id(0)
+    q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
     bh = tl.program_id(1).to(tl.int64)
     b = bh // NUM_HEADS
     hq = bh % NUM_HEADS
@@ -180,17 +293,39 @@ def _inkling2_attn_fwd_kernel(
             and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
         )
         if interior:
-            idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-            rb = tl.load(rb_base + qm_local[:, None] * srq + idx_d, eviction_policy="evict_first").to(tl.float32)
+            if SKEW_RB:
+                slot = (kv0 & (EXTENT - 1)) + lane_n
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :], eviction_policy="evict_first"
+                ).to(tl.float32)
+            else:
+                idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + idx_d, eviction_policy="evict_first"
+                ).to(tl.float32)
             qk = qk + rb * _LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
             alpha = tl.where(m_i == -float("inf"), 0.0, tl.math.exp2(m_i - m_ij))
             p = tl.math.exp2(qk - m_ij[:, None])
         else:
             in_ext = (dist >= 0) & (dist < EXTENT) & q_valid[:, None] & k_in[None, :]
-            raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-            safe_d = tl.where(in_ext, raw_d, 0)
-            rb = tl.load(rb_base + qm_local[:, None] * srq + safe_d, mask=in_ext, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if SKEW_RB:
+                slot = (kv0 & (EXTENT - 1)) + lane_n
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :],
+                    mask=q_valid[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                safe_d = tl.where(in_ext, raw_d, 0)
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + safe_d,
+                    mask=in_ext,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
             qk = qk + tl.where(in_ext, rb * _LOG2E, 0.0)
             keep = (dist >= 0) & k_in[None, :] & q_valid[:, None]
             if IS_SLIDING:
@@ -342,6 +477,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     REVERSED_RB: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SKEW_RB: tl.constexpr = False,
 ):
     kv0 = tl.program_id(0) * BLOCK_N
     bh_kv = tl.program_id(1).to(tl.int64)
@@ -431,16 +567,28 @@ def _inkling2_attn_bwd_dkv_kernel(
                 and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
             )
             if interior:
-                idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-                rb = tl.load(rb_base + qm_local[:, None] * srq + idx_d).to(tl.float32)
+                if SKEW_RB:
+                    slot = (kv0 & (EXTENT - 1)) + tl.arange(0, BLOCK_N)
+                    rb = tl.load(rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :]).to(tl.float32)
+                else:
+                    idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                    rb = tl.load(rb_base + qm_local[:, None].to(tl.int64) * srq + idx_d).to(tl.float32)
                 p = tl.math.exp2(qk + rb * _LOG2E - lse_i[:, None])
             else:
                 in_ext = (dist >= 0) & (dist < EXTENT) & q_in[:, None] & k_in[None, :]
-                raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-                safe_d = tl.where(in_ext, raw_d, 0)
-                rb = tl.load(
-                    rb_base + qm_local[:, None] * srq + safe_d, mask=in_ext, other=0.0
-                ).to(tl.float32)
+                if SKEW_RB:
+                    slot = (kv0 & (EXTENT - 1)) + tl.arange(0, BLOCK_N)
+                    rb = tl.load(
+                        rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :],
+                        mask=q_in[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                    safe_d = tl.where(in_ext, raw_d, 0)
+                    rb = tl.load(
+                        rb_base + qm_local[:, None].to(tl.int64) * srq + safe_d, mask=in_ext, other=0.0
+                    ).to(tl.float32)
                 qk = qk + tl.where(in_ext, rb * _LOG2E, 0.0)
                 keep = (dist >= 0) & q_in[:, None] & k_in[None, :]
                 if IS_SLIDING:
@@ -561,8 +709,11 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     REVERSED_RB: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SKEW_RB: tl.constexpr = False,
+    LPT: tl.constexpr = False,
 ):
-    q_blk = tl.program_id(0)
+    q_blk_raw = tl.program_id(0)
+    q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
     bh = tl.program_id(1).to(tl.int64)
     b = bh // NUM_HEADS
     hq = bh % NUM_HEADS
@@ -656,20 +807,45 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
         )
         if interior:
-            idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-            rb = tl.load(rb_base + qm_local[:, None] * srq + idx_d, eviction_policy="evict_first").to(tl.float32)
-            p = tl.math.exp2(qk + rb * _LOG2E - lse_i[:, None])
-            dp = tl.dot(do_tile, tl.trans(v_tile))
-            ds = p * (dp - del_i[:, None])
-            if WRITE_DBIAS:
-                tl.store(db_base + qm_local[:, None] * sdbq + idx_d, ds)
+            if SKEW_RB:
+                slot = (kv0 & (EXTENT - 1)) + lane_n
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :], eviction_policy="evict_first"
+                ).to(tl.float32)
+                p = tl.math.exp2(qk + rb * _LOG2E - lse_i[:, None])
+                dp = tl.dot(do_tile, tl.trans(v_tile))
+                ds = p * (dp - del_i[:, None])
+                if WRITE_DBIAS:
+                    tl.store(db_base + qm_local[:, None].to(tl.int64) * sdbq + slot[None, :], ds)
+            else:
+                idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + idx_d, eviction_policy="evict_first"
+                ).to(tl.float32)
+                p = tl.math.exp2(qk + rb * _LOG2E - lse_i[:, None])
+                dp = tl.dot(do_tile, tl.trans(v_tile))
+                ds = p * (dp - del_i[:, None])
+                if WRITE_DBIAS:
+                    tl.store(db_base + qm_local[:, None].to(tl.int64) * sdbq + idx_d, ds)
         else:
             in_ext = (dist >= 0) & (dist < EXTENT) & q_valid[:, None] & k_in[None, :]
-            raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
-            safe_d = tl.where(in_ext, raw_d, 0)
-            rb = tl.load(
-                rb_base + qm_local[:, None] * srq + safe_d, mask=in_ext, other=0.0, eviction_policy="evict_first"
-            ).to(tl.float32)
+            if SKEW_RB:
+                slot = (kv0 & (EXTENT - 1)) + lane_n
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :],
+                    mask=q_valid[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                safe_d = tl.where(in_ext, raw_d, 0)
+                rb = tl.load(
+                    rb_base + qm_local[:, None].to(tl.int64) * srq + safe_d,
+                    mask=in_ext,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
             qk = qk + tl.where(in_ext, rb * _LOG2E, 0.0)
             keep = (dist >= 0) & q_valid[:, None] & k_in[None, :]
             if IS_SLIDING:
@@ -683,7 +859,13 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             dp = tl.dot(do_tile, tl.trans(v_tile))
             ds = tl.where(keep, p * (dp - del_i[:, None]), 0.0)
             if WRITE_DBIAS:
-                tl.store(db_base + qm_local[:, None] * sdbq + safe_d, ds, mask=in_ext)
+                if SKEW_RB:
+                    slot = (kv0 & (EXTENT - 1)) + lane_n
+                    tl.store(db_base + qm_local[:, None].to(tl.int64) * sdbq + slot[None, :], ds, mask=in_ext)
+                else:
+                    raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
+                    safe_d = tl.where(in_ext, raw_d, 0)
+                    tl.store(db_base + qm_local[:, None].to(tl.int64) * sdbq + safe_d, ds, mask=in_ext)
         dq = tl.dot(ds.to(k_tile.dtype), k_tile, dq)
 
     dq = dq * scaling
@@ -771,17 +953,58 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         lse = torch.empty((batch, num_heads, seq_len), device=q.device, dtype=torch.float32)
 
         q_chunk = _q_chunk_len(batch, seq_len, num_heads, extent, rs_c.element_size())
-        rb_buf = torch.empty((batch, q_chunk, num_heads, extent), device=q.device, dtype=rs_c.dtype)
-        # Reversing rel_proj along extent turns (q - kv) into forward (+1 stride) indexing (extent - 1 - q) + kv.
-        rp_rev = _get_reversed_rel_proj(rp_c)
-        block_m, block_n, nw_fwd = (64, 32, 4) if is_sliding else (64, 64, 8)
+        # Flat 1D backing keeps rb_view contiguous even when batch > 1 and ql < q_chunk (last tail chunk).
+        rb_flat = torch.empty((batch * q_chunk * num_heads * extent,), device=q.device, dtype=rs_c.dtype)
+        d_rel = rp_c.shape[0]
+        use_skew = (
+            extent >= 64
+            and (extent & (extent - 1)) == 0
+            and d_rel >= 16
+            and (d_rel & (d_rel - 1)) == 0
+            and not rp_c.requires_grad
+        )
+        rp_rev = None if use_skew else _get_reversed_rel_proj(rp_c)
+        if use_skew:
+            block_m, block_n, nw_fwd = 64, 64, 4
+            block_s = 128 if extent >= 128 else 64
+        else:
+            block_m, block_n, nw_fwd = (64, 32, 4) if is_sliding else (64, 64, 8)
+            block_s = 64
         qk_scale_log2 = float(scaling) * 1.4426950408889634
 
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(seq_len, q0 + q_chunk)
             ql = q1 - q0
-            rb_view = rb_buf[:, :ql]
-            torch.mm(rs_c[:, q0:q1].reshape(-1, rs_c.shape[-1]), rp_rev, out=rb_view.reshape(-1, extent))
+            rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+            rs_chunk = rs_c[:, q0:q1]
+            if use_skew:
+                n_reps_max = (ql + extent - 1) // extent
+                brow = 32 if (batch * n_reps_max * num_heads) <= 64 else 64
+                _rb_skew_build_kernel[
+                    (min(ql, extent), extent // block_s, triton.cdiv(batch * n_reps_max * num_heads, brow))
+                ](
+                    rs_chunk,
+                    rp_c,
+                    rb_view,
+                    q0,
+                    ql,
+                    batch,
+                    rs_chunk.stride(0),
+                    rs_chunk.stride(1),
+                    rs_chunk.stride(2),
+                    rp_c.stride(0),
+                    rb_view.stride(0),
+                    rb_view.stride(2),
+                    rb_view.stride(1),
+                    NUM_HEADS=num_heads,
+                    R=d_rel,
+                    EXTENT=extent,
+                    BLOCK_S=block_s,
+                    BLOCK_ROW=brow,
+                    num_warps=4,
+                )
+            else:
+                torch.mm(rs_chunk.reshape(-1, d_rel), rp_rev, out=rb_view.view(-1, extent))
             grid = (triton.cdiv(ql, block_m), batch * num_heads)
             _inkling2_attn_fwd_kernel[grid](
                 q_c,
@@ -827,13 +1050,15 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                 IS_SLIDING=is_sliding,
                 HAS_FIRST_KEY=has_first,
                 HAS_PADDING=has_pad,
-                REVERSED_RB=True,
+                REVERSED_RB=(not use_skew),
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
+                SKEW_RB=use_skew,
+                LPT=(use_skew and not is_sliding),
                 num_warps=nw_fwd,
                 num_stages=2,
             )
-        del rb_buf
+        del rb_flat
 
         ctx.save_for_backward(
             q_c, k_c, v_c, rs_c, rp_c, sinks_3d, out, lse, fk_c if has_first else None, vk_c if has_pad else None
@@ -905,26 +1130,77 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         q_chunk = ctx.q_chunk
         multi_chunk = q_chunk < seq_len
         dq = torch.empty_like(q_c) if (need_q or need_dbias) else None
+        kv_alloc = torch.zeros if multi_chunk else torch.empty
         kv_acc_dtype = torch.float32 if multi_chunk else k_c.dtype
-        dk = torch.zeros((batch, num_kv_heads, seq_len, head_dim), device=q_c.device, dtype=kv_acc_dtype) if (need_k or need_v) else None
-        dv = torch.zeros((batch, num_kv_heads, seq_len, head_dim), device=q_c.device, dtype=kv_acc_dtype) if (need_k or need_v) else None
+        dk = (
+            kv_alloc((batch, num_kv_heads, seq_len, head_dim), device=q_c.device, dtype=kv_acc_dtype)
+            if (need_k or need_v)
+            else None
+        )
+        dv = (
+            kv_alloc((batch, num_kv_heads, seq_len, head_dim), device=q_c.device, dtype=kv_acc_dtype)
+            if (need_k or need_v)
+            else None
+        )
         drs = torch.empty_like(rs_c) if need_rs else None
         drp = torch.zeros((d_rel, extent), device=q_c.device, dtype=torch.float32) if need_rp else None
 
-        rb_buf = torch.empty((batch, q_chunk, num_heads, extent), device=q_c.device, dtype=rs_c.dtype)
-        db_buf = torch.empty_like(rb_buf) if need_dbias else None
-        rp_rev = _get_reversed_rel_proj(rp_c)
+        use_skew = (
+            extent >= 64
+            and (extent & (extent - 1)) == 0
+            and d_rel >= 16
+            and (d_rel & (d_rel - 1)) == 0
+            and not need_rp
+        )
+        # Flat 1D backing keeps chunk views contiguous even when batch > 1 and ql < q_chunk.
+        rb_flat = torch.empty((batch * q_chunk * num_heads * extent,), device=q_c.device, dtype=rs_c.dtype)
+        db_flat = torch.empty_like(rb_flat) if need_dbias else None
+        rp_rev = None if use_skew else _get_reversed_rel_proj(rp_c)
         fk_arg = fk_c if has_first else q_c
         vk_arg = vk_c if has_pad else q_c
         bm_kv, bn_kv = 64, 64
         bm_q, bn_q = 64, 64
+        nw_bwd = 4 if use_skew else 8
+        block_s = 128 if extent >= 128 else 64
+        drs_tmp_flat = (
+            torch.empty((batch * q_chunk * num_heads * d_rel,), device=q_c.device, dtype=rs_c.dtype)
+            if (need_rs and not use_skew and batch > 1 and multi_chunk)
+            else None
+        )
 
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(seq_len, q0 + q_chunk)
             ql = q1 - q0
-            rb_view = rb_buf[:, :ql]
+            rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
             rs_chunk = rs_c[:, q0:q1]
-            torch.mm(rs_chunk.reshape(-1, d_rel), rp_rev, out=rb_view.reshape(-1, extent))
+            if use_skew:
+                n_reps_max = (ql + extent - 1) // extent
+                brow = 32 if (batch * n_reps_max * num_heads) <= 64 else 64
+                _rb_skew_build_kernel[
+                    (min(ql, extent), extent // block_s, triton.cdiv(batch * n_reps_max * num_heads, brow))
+                ](
+                    rs_chunk,
+                    rp_c,
+                    rb_view,
+                    q0,
+                    ql,
+                    batch,
+                    rs_chunk.stride(0),
+                    rs_chunk.stride(1),
+                    rs_chunk.stride(2),
+                    rp_c.stride(0),
+                    rb_view.stride(0),
+                    rb_view.stride(2),
+                    rb_view.stride(1),
+                    NUM_HEADS=num_heads,
+                    R=d_rel,
+                    EXTENT=extent,
+                    BLOCK_S=block_s,
+                    BLOCK_ROW=brow,
+                    num_warps=4,
+                )
+            else:
+                torch.mm(rs_chunk.reshape(-1, d_rel), rp_rev, out=rb_view.view(-1, extent))
 
             if need_k or need_v:
                 grid_kv = (triton.cdiv(q1, bn_kv), batch * num_kv_heads)
@@ -981,19 +1257,27 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     HAS_FIRST_KEY=has_first,
                     HAS_PADDING=has_pad,
                     ACCUMULATE=(q0 > 0),
-                    REVERSED_RB=True,
+                    REVERSED_RB=(not use_skew),
                     BLOCK_M=bm_kv,
                     BLOCK_N=bn_kv,
-                    num_warps=8,
+                    SKEW_RB=use_skew,
+                    num_warps=nw_bwd,
                     num_stages=2,
                 )
 
             if need_q or need_dbias:
-                db_view = db_buf[:, :ql] if need_dbias else rb_view
-                if need_dbias and q0 < extent:
-                    # Only rows q < extent have unvisited columns dist > q (kv < 0).
-                    zero_rows = min(ql, extent - q0)
-                    db_view[:, :zero_rows].zero_()
+                db_view = (
+                    db_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+                    if need_dbias
+                    else rb_view
+                )
+                if need_dbias:
+                    if has_first or has_pad or (is_sliding and win_val < extent):
+                        db_view.zero_()
+                    elif q0 < extent:
+                        # Only rows q < extent have unvisited columns dist > q (kv < 0).
+                        zero_rows = min(ql, extent - q0)
+                        db_view[:, :zero_rows].zero_()
                 grid_q = (triton.cdiv(ql, bm_q), batch * num_heads)
                 _inkling2_attn_bwd_dq_dbias_kernel[grid_q](
                     q_c,
@@ -1048,18 +1332,52 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     HAS_FIRST_KEY=has_first,
                     HAS_PADDING=has_pad,
                     WRITE_DBIAS=need_dbias,
-                    REVERSED_RB=True,
+                    REVERSED_RB=(not use_skew),
                     BLOCK_M=bm_q,
                     BLOCK_N=bn_q,
-                    num_warps=8,
+                    SKEW_RB=use_skew,
+                    LPT=(use_skew and not is_sliding),
+                    num_warps=nw_bwd,
                     num_stages=2,
                 )
                 if need_rs:
-                    torch.mm(db_view.reshape(-1, extent), rp_rev.t(), out=drs[:, q0:q1].reshape(-1, d_rel))
+                    drs_slice = drs[:, q0:q1]
+                    if use_skew:
+                        n_reps_max = (ql + extent - 1) // extent
+                        brow = 32 if (batch * n_reps_max * num_heads) <= 64 else 64
+                        _drs_from_dbskew_kernel[
+                            (min(ql, extent), triton.cdiv(batch * n_reps_max * num_heads, brow))
+                        ](
+                            db_view,
+                            rp_c,
+                            drs_slice,
+                            q0,
+                            ql,
+                            batch,
+                            db_view.stride(0),
+                            db_view.stride(2),
+                            db_view.stride(1),
+                            rp_c.stride(0),
+                            drs_slice.stride(0),
+                            drs_slice.stride(1),
+                            drs_slice.stride(2),
+                            NUM_HEADS=num_heads,
+                            R=d_rel,
+                            EXTENT=extent,
+                            BLOCK_S=block_s,
+                            BLOCK_ROW=brow,
+                            num_warps=4,
+                        )
+                    elif drs_tmp_flat is not None:
+                        tmp_out = drs_tmp_flat[: batch * ql * num_heads * d_rel].view(batch, ql, num_heads, d_rel)
+                        torch.mm(db_view.view(-1, extent), rp_rev.t(), out=tmp_out.view(-1, d_rel))
+                        drs_slice.copy_(tmp_out)
+                    else:
+                        torch.mm(db_view.view(-1, extent), rp_rev.t(), out=drs_slice.view(-1, d_rel))
                 if need_rp:
-                    drp = drp + torch.mm(rs_chunk.reshape(-1, d_rel).float().t(), db_view.reshape(-1, extent).float()).flip(-1)
+                    drp = drp + torch.mm(rs_chunk.reshape(-1, d_rel).float().t(), db_view.view(-1, extent).float()).flip(-1)
 
-        del rb_buf, db_buf
+        del rb_flat, db_flat, drs_tmp_flat
         return (
             dq if need_q else None,
             dk.to(k_c.dtype) if need_k else None,
@@ -1111,7 +1429,12 @@ def inkling2_triton_relative_attention_compact(
     """Rank-factorized Triton FlashAttention returning contiguous ``[B, S, H, D]``."""
     batch, _, seq_len, _ = q.shape
     first_key = _cached_first_key(position_ids, sliding_window, batch, seq_len, q.device)
-    valid_kv = attention_mask.bool().to(torch.int8) if attention_mask is not None else None
+    if attention_mask is None:
+        valid_kv = None
+    elif attention_mask.dtype == torch.int8:
+        valid_kv = attention_mask
+    else:
+        valid_kv = attention_mask.bool().to(torch.int8)
     return _Inkling2RelativeAttnCompact.apply(
         q, k, v, rel_states, rel_proj, sinks, first_key, valid_kv, float(scaling), sliding_window
     )
@@ -1141,7 +1464,14 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
         k_c = k if k.is_contiguous() else k.contiguous()
         v_c = v if v.is_contiguous() else v.contiguous()
         rb_c = pos_bias if pos_bias.stride(-1) == 1 else pos_bias.contiguous()
-        sinks_3d = sinks.squeeze(-1) if sinks.ndim == 4 else sinks
+        if sinks.ndim == 4:
+            sinks_3d = sinks.squeeze(-1)  # [B, H, S]
+            sinks_is_bsh = False
+            ssb, ssh, sss = sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2)
+        else:
+            sinks_3d = sinks  # [B, S, H]
+            sinks_is_bsh = True
+            ssb, ssh, sss = sinks_3d.stride(0), sinks_3d.stride(2), sinks_3d.stride(1)
         is_sliding = sliding_window is not None
         win_val = int(sliding_window) if is_sliding else 1
         has_first = first_key is not None
@@ -1177,9 +1507,9 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
             rb_c.stride(0),
             rb_c.stride(1),
             rb_c.stride(2),
-            sinks_3d.stride(0),
-            sinks_3d.stride(1),
-            sinks_3d.stride(2),
+            ssb,
+            ssh,
+            sss,
             fk_c.stride(0) if has_first else 0,
             vk_c.stride(0) if has_pad else 0,
             out.stride(0),
@@ -1204,6 +1534,8 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
         )
         ctx.save_for_backward(q_c, k_c, v_c, rb_c, sinks_3d, out, lse, fk_c if has_first else None, vk_c if has_pad else None)
         ctx.sinks_shape = sinks.shape
+        ctx.sinks_is_bsh = sinks_is_bsh
+        ctx.sinks_strides = (ssb, ssh, sss)
         ctx.scaling = float(scaling)
         ctx.sliding_window = sliding_window
         return out
@@ -1225,6 +1557,12 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
 
         delta = torch.empty((batch, num_heads, seq_len), device=q_c.device, dtype=torch.float32)
         dsinks_3d = torch.empty_like(sinks_3d) if need_sink else sinks_3d
+        ssb, ssh, sss = ctx.sinks_strides
+        sdsb, sdsh, sdss = (
+            (dsinks_3d.stride(0), dsinks_3d.stride(2), dsinks_3d.stride(1))
+            if ctx.sinks_is_bsh
+            else (dsinks_3d.stride(0), dsinks_3d.stride(1), dsinks_3d.stride(2))
+        )
         _inkling2_attn_bwd_prep_kernel[(triton.cdiv(seq_len, 64), batch * num_heads)](
             out,
             do_c,
@@ -1241,14 +1579,14 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
             do_c.stride(2),
             lse.stride(0),
             lse.stride(1),
-            sinks_3d.stride(0),
-            sinks_3d.stride(1),
-            sinks_3d.stride(2),
+            ssb,
+            ssh,
+            sss,
             delta.stride(0),
             delta.stride(1),
-            dsinks_3d.stride(0),
-            dsinks_3d.stride(1),
-            dsinks_3d.stride(2),
+            sdsb,
+            sdsh,
+            sdss,
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
             WRITE_DSINK=need_sink,

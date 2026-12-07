@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.inkling2 import fused_sigmoid_biased_topk
+from halo.kernels.inkling2 import fused_linear_sigmoid_biased_topk, fused_sigmoid_biased_topk
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -41,6 +41,35 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             self._fused_glu_mul = GluCombine.softcapped_silu(float(gate_cap), float(up_cap))
         else:
             self._fused_glu_mul = experts.act_fn.forward
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        """Use fused tf32x3 fwd + exact IEEE sparse top-k bwd when the router weight is frozen and plain CUDA."""
+        w = getattr(self.gate, "weight", None)
+        if (
+            flat.is_cuda
+            and w is not None
+            and w.is_cuda
+            and not w.requires_grad
+            and getattr(self.gate, "bias", None) is None
+            and not hasattr(self.gate, "lora_A")
+            and type(flat.data) is torch.Tensor
+            and type(w.data) is torch.Tensor
+            and w.dtype in (torch.float32, torch.bfloat16)
+            and self.n_group == 1
+            and self.norm_topk_prob
+            and self._forced_topk_indices is None
+            and w.shape[0] <= 256
+            and self.top_k <= 16
+            and self._transient_balancing_bias(flat) is None
+        ):
+            target = self._native_balancing_target()
+            if target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal():
+                bias = getattr(*target) if target is not None else None
+                if bias is None or (bias.is_cuda and type(bias.data) is torch.Tensor):
+                    return fused_linear_sigmoid_biased_topk(
+                        flat, w, bias, self.top_k, self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS
+                    )
+        return super()._route_hidden_states(flat, **kwargs)
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Single-kernel register sigmoid + selection-only bias + top-k + unbiased renorm on CUDA (E <= 256)."""

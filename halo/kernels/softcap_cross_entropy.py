@@ -181,10 +181,15 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
         logit_scale: float | None,
         softcap: float | None,
         num_items_in_batch: torch.Tensor | int | None,
+        precomputed_valid_idx: torch.Tensor | None = None,
     ):
         h_shift = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
         t_shift = labels[:, 1:].reshape(-1)
-        valid_idx = torch.nonzero(t_shift != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+        valid_idx = (
+            precomputed_valid_idx
+            if precomputed_valid_idx is not None
+            else torch.nonzero(t_shift != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+        )
         n_valid = valid_idx.numel()
 
         if n_valid == 0:
@@ -312,7 +317,7 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
                 grad_w = (dw * grad_loss.float()).to(ctx.w_dtype)
             else:
                 grad_w = torch.zeros(ctx.w_shape, device=valid_idx.device, dtype=ctx.w_dtype)
-        return grad_h, grad_w, None, None, None, None
+        return grad_h, grad_w, None, None, None, None, None
 
 
 def fused_masked_softcap_ce(
@@ -323,13 +328,14 @@ def fused_masked_softcap_ce(
     logit_scale: float | None = None,
     softcap: float | None = None,
     num_items_in_batch: torch.Tensor | int | None = None,
+    valid_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Next-token CE loss and token accuracy over non-ignored positions of ``hidden [B, S, H]`` against ``weight [V, H]``
     under ``softcap(logit_scale * (hidden @ weight.T))``, never materializing full ``[B, S, V]`` logits."""
     # Guard fp16 against in-place gradient underflow when inv_denom is small (e.g., 16k-32k tokens).
     if not hidden.is_cuda or not weight.is_cuda or hidden.dtype == torch.float16 or hidden.dtype != weight.dtype:
         return _eager_masked_softcap_ce(hidden, weight, labels, logit_scale, softcap, num_items_in_batch)
-    return _FusedMaskedSoftcapCE.apply(hidden, weight, labels, logit_scale, softcap, num_items_in_batch)
+    return _FusedMaskedSoftcapCE.apply(hidden, weight, labels, logit_scale, softcap, num_items_in_batch, valid_idx)
 
 
 def warm_softcap_ce_kernel(

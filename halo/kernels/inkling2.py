@@ -154,7 +154,10 @@ def _block_attn_res_fwd_kernel(
     b3_ptr,
     p_ptr,
     q_ptr,
-    out_ptr,
+    out0_ptr,
+    out1_ptr,
+    out2_ptr,
+    out3_ptr,
     rstd_ptr,
     w_ptr,
     n_rows,
@@ -164,7 +167,6 @@ def _block_attn_res_fwd_kernel(
     sb3,
     sp,
     sq,
-    so_q,
     so_r,
     eps,
     inv_sqrt_h,
@@ -282,13 +284,13 @@ def _block_attn_res_fwd_kernel(
                 o2 += _pick5(k, c20, c21, c22, c23, c24) * x
             if N_QUERIES >= 4:
                 o3 += _pick5(k, c30, c31, c32, c33, c34) * x
-        tl.store(out_ptr + row * so_r + cols, o0)
+        tl.store(out0_ptr + row * so_r + cols, o0)
         if N_QUERIES >= 2:
-            tl.store(out_ptr + so_q + row * so_r + cols, o1)
+            tl.store(out1_ptr + row * so_r + cols, o1)
         if N_QUERIES >= 3:
-            tl.store(out_ptr + 2 * so_q + row * so_r + cols, o2)
+            tl.store(out2_ptr + row * so_r + cols, o2)
         if N_QUERIES >= 4:
-            tl.store(out_ptr + 3 * so_q + row * so_r + cols, o3)
+            tl.store(out3_ptr + row * so_r + cols, o3)
     if not EXACT_H:
         cols = n_full + lane
         cmask = cols < H
@@ -307,13 +309,13 @@ def _block_attn_res_fwd_kernel(
                 o2 += _pick5(k, c20, c21, c22, c23, c24) * x
             if N_QUERIES >= 4:
                 o3 += _pick5(k, c30, c31, c32, c33, c34) * x
-        tl.store(out_ptr + row * so_r + cols, o0, mask=cmask)
+        tl.store(out0_ptr + row * so_r + cols, o0, mask=cmask)
         if N_QUERIES >= 2:
-            tl.store(out_ptr + so_q + row * so_r + cols, o1, mask=cmask)
+            tl.store(out1_ptr + row * so_r + cols, o1, mask=cmask)
         if N_QUERIES >= 3:
-            tl.store(out_ptr + 2 * so_q + row * so_r + cols, o2, mask=cmask)
+            tl.store(out2_ptr + row * so_r + cols, o2, mask=cmask)
         if N_QUERIES >= 4:
-            tl.store(out_ptr + 3 * so_q + row * so_r + cols, o3, mask=cmask)
+            tl.store(out3_ptr + row * so_r + cols, o3, mask=cmask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -324,7 +326,10 @@ def _block_attn_res_bwd_kernel(
     b3_ptr,
     p_ptr,
     q_ptr,
-    dout_ptr,
+    do0_ptr,
+    do1_ptr,
+    do2_ptr,
+    do3_ptr,
     rstd_ptr,
     w_ptr,
     db0_ptr,
@@ -340,7 +345,6 @@ def _block_attn_res_bwd_kernel(
     sb3,
     sp,
     sq,
-    sdo_q,
     sdo_r,
     sdb0,
     sdb1,
@@ -360,6 +364,10 @@ def _block_attn_res_bwd_kernel(
     WRITE_DB3: tl.constexpr,
     WRITE_DP: tl.constexpr,
     WRITE_DLOGIT: tl.constexpr,
+    HAS_DO0: tl.constexpr = True,
+    HAS_DO1: tl.constexpr = True,
+    HAS_DO2: tl.constexpr = True,
+    HAS_DO3: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
@@ -408,16 +416,20 @@ def _block_attn_res_bwd_kernel(
             x = _load_bar_row(
                 k, row, cols, cmask, b0_ptr, b1_ptr, b2_ptr, b3_ptr, p_ptr, sb0, sb1, sb2, sb3, sp, N_BLOCKS, True
             )
-            u0 += x * tl.load(dout_ptr + row * sdo_r + cols).to(tl.float32)
+            if HAS_DO0:
+                u0 += x * tl.load(do0_ptr + row * sdo_r + cols).to(tl.float32)
             c0 += x * tl.load(q_ptr + cols).to(tl.float32)
             if N_QUERIES >= 2:
-                u1 += x * tl.load(dout_ptr + sdo_q + row * sdo_r + cols).to(tl.float32)
+                if HAS_DO1:
+                    u1 += x * tl.load(do1_ptr + row * sdo_r + cols).to(tl.float32)
                 c1 += x * tl.load(q_ptr + sq + cols).to(tl.float32)
             if N_QUERIES >= 3:
-                u2 += x * tl.load(dout_ptr + 2 * sdo_q + row * sdo_r + cols).to(tl.float32)
+                if HAS_DO2:
+                    u2 += x * tl.load(do2_ptr + row * sdo_r + cols).to(tl.float32)
                 c2 += x * tl.load(q_ptr + 2 * sq + cols).to(tl.float32)
             if N_QUERIES >= 4:
-                u3 += x * tl.load(dout_ptr + 3 * sdo_q + row * sdo_r + cols).to(tl.float32)
+                if HAS_DO3:
+                    u3 += x * tl.load(do3_ptr + row * sdo_r + cols).to(tl.float32)
                 c3 += x * tl.load(q_ptr + 3 * sq + cols).to(tl.float32)
         if not EXACT_H:
             cols = n_full + lane
@@ -425,16 +437,20 @@ def _block_attn_res_bwd_kernel(
             x = _load_bar_row(
                 k, row, cols, cmask, b0_ptr, b1_ptr, b2_ptr, b3_ptr, p_ptr, sb0, sb1, sb2, sb3, sp, N_BLOCKS, False
             )
-            u0 += x * tl.load(dout_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
+            if HAS_DO0:
+                u0 += x * tl.load(do0_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
             c0 += x * tl.load(q_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
             if N_QUERIES >= 2:
-                u1 += x * tl.load(dout_ptr + sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
+                if HAS_DO1:
+                    u1 += x * tl.load(do1_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 c1 += x * tl.load(q_ptr + sq + cols, mask=cmask, other=0.0).to(tl.float32)
             if N_QUERIES >= 3:
-                u2 += x * tl.load(dout_ptr + 2 * sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
+                if HAS_DO2:
+                    u2 += x * tl.load(do2_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 c2 += x * tl.load(q_ptr + 2 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
             if N_QUERIES >= 4:
-                u3 += x * tl.load(dout_ptr + 3 * sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
+                if HAS_DO3:
+                    u3 += x * tl.load(do3_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 c3 += x * tl.load(q_ptr + 3 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
         su0, sc0 = tl.sum(u0, axis=0), tl.sum(c0, axis=0)
         su1 = tl.sum(u1, axis=0) if N_QUERIES >= 2 else 0.0
@@ -548,21 +564,21 @@ def _block_attn_res_bwd_kernel(
                 x = _load_bar_row(
                     k, row, cols, cmask, b0_ptr, b1_ptr, b2_ptr, b3_ptr, p_ptr, sb0, sb1, sb2, sb3, sp, N_BLOCKS, True
                 )
-                gk = w0 * tl.load(dout_ptr + row * sdo_r + cols).to(tl.float32) + l0 * tl.load(q_ptr + cols).to(
-                    tl.float32
-                )
+                gk = l0 * tl.load(q_ptr + cols).to(tl.float32)
+                if HAS_DO0:
+                    gk += w0 * tl.load(do0_ptr + row * sdo_r + cols).to(tl.float32)
                 if N_QUERIES >= 2:
-                    gk += w1 * tl.load(dout_ptr + sdo_q + row * sdo_r + cols).to(tl.float32) + l1 * tl.load(
-                        q_ptr + sq + cols
-                    ).to(tl.float32)
+                    gk += l1 * tl.load(q_ptr + sq + cols).to(tl.float32)
+                    if HAS_DO1:
+                        gk += w1 * tl.load(do1_ptr + row * sdo_r + cols).to(tl.float32)
                 if N_QUERIES >= 3:
-                    gk += w2 * tl.load(dout_ptr + 2 * sdo_q + row * sdo_r + cols).to(tl.float32) + l2 * tl.load(
-                        q_ptr + 2 * sq + cols
-                    ).to(tl.float32)
+                    gk += l2 * tl.load(q_ptr + 2 * sq + cols).to(tl.float32)
+                    if HAS_DO2:
+                        gk += w2 * tl.load(do2_ptr + row * sdo_r + cols).to(tl.float32)
                 if N_QUERIES >= 4:
-                    gk += w3 * tl.load(dout_ptr + 3 * sdo_q + row * sdo_r + cols).to(tl.float32) + l3 * tl.load(
-                        q_ptr + 3 * sq + cols
-                    ).to(tl.float32)
+                    gk += l3 * tl.load(q_ptr + 3 * sq + cols).to(tl.float32)
+                    if HAS_DO3:
+                        gk += w3 * tl.load(do3_ptr + row * sdo_r + cols).to(tl.float32)
                 _store_bar_row(
                     k,
                     row,
@@ -588,21 +604,21 @@ def _block_attn_res_bwd_kernel(
                 x = _load_bar_row(
                     k, row, cols, cmask, b0_ptr, b1_ptr, b2_ptr, b3_ptr, p_ptr, sb0, sb1, sb2, sb3, sp, N_BLOCKS, False
                 )
-                gk = w0 * tl.load(dout_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32) + l0 * tl.load(
-                    q_ptr + cols, mask=cmask, other=0.0
-                ).to(tl.float32)
+                gk = l0 * tl.load(q_ptr + cols, mask=cmask, other=0.0).to(tl.float32)
+                if HAS_DO0:
+                    gk += w0 * tl.load(do0_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 if N_QUERIES >= 2:
-                    gk += w1 * tl.load(dout_ptr + sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(
-                        tl.float32
-                    ) + l1 * tl.load(q_ptr + sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    gk += l1 * tl.load(q_ptr + sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    if HAS_DO1:
+                        gk += w1 * tl.load(do1_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 if N_QUERIES >= 3:
-                    gk += w2 * tl.load(dout_ptr + 2 * sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(
-                        tl.float32
-                    ) + l2 * tl.load(q_ptr + 2 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    gk += l2 * tl.load(q_ptr + 2 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    if HAS_DO2:
+                        gk += w2 * tl.load(do2_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 if N_QUERIES >= 4:
-                    gk += w3 * tl.load(dout_ptr + 3 * sdo_q + row * sdo_r + cols, mask=cmask, other=0.0).to(
-                        tl.float32
-                    ) + l3 * tl.load(q_ptr + 3 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    gk += l3 * tl.load(q_ptr + 3 * sq + cols, mask=cmask, other=0.0).to(tl.float32)
+                    if HAS_DO3:
+                        gk += w3 * tl.load(do3_ptr + row * sdo_r + cols, mask=cmask, other=0.0).to(tl.float32)
                 _store_bar_row(
                     k,
                     row,
@@ -648,6 +664,7 @@ class _FusedBlockAttnRes(torch.autograd.Function):
         total_k = n_blocks + 1
         k_pad = max(2, triton.next_power_of_2(total_k))
         out = torch.empty((n_queries, n_rows, hidden), device=partial.device, dtype=torch.float32)
+        o_ptrs = [out[i] if i < n_queries else out[0] for i in range(4)]
         rstd = torch.empty((n_rows, total_k), device=partial.device, dtype=torch.float32)
         weights = torch.empty((n_rows, n_queries, total_k), device=partial.device, dtype=torch.float32)
 
@@ -659,7 +676,10 @@ class _FusedBlockAttnRes(torch.autograd.Function):
                 b_pad[3],
                 p2d,
                 q2d,
-                out,
+                o_ptrs[0],
+                o_ptrs[1],
+                o_ptrs[2],
+                o_ptrs[3],
                 rstd,
                 weights,
                 n_rows,
@@ -669,7 +689,6 @@ class _FusedBlockAttnRes(torch.autograd.Function):
                 b_pad[3].stride(0),
                 p2d.stride(0),
                 q2d.stride(0),
-                out.stride(0),
                 out.stride(1),
                 float(eps),
                 hidden**-0.5,
@@ -713,6 +732,7 @@ class _FusedBlockAttnRes(torch.autograd.Function):
 
         if n_rows > 0 and (need_p or need_q or any(need_b)):
             do = grad_out.float().contiguous().view(n_queries, n_rows, hidden)
+            do_ptrs = [do[i] if i < n_queries else do[0] for i in range(4)]
             dummy_in = b2d[0] if n_blocks > 0 else p2d
             b_pad = [b2d[i] if i < n_blocks else dummy_in for i in range(_MAX_TUPLE_BLOCKS)]
             dummy_db = next((g for g in grad_b if g is not None), grad_p if grad_p is not None else p2d)
@@ -729,7 +749,10 @@ class _FusedBlockAttnRes(torch.autograd.Function):
                 b_pad[3],
                 p2d,
                 q2d,
-                do,
+                do_ptrs[0],
+                do_ptrs[1],
+                do_ptrs[2],
+                do_ptrs[3],
                 rstd,
                 weights,
                 db_pad[0],
@@ -745,7 +768,6 @@ class _FusedBlockAttnRes(torch.autograd.Function):
                 b_pad[3].stride(0),
                 p2d.stride(0),
                 q2d.stride(0),
-                do.stride(0),
                 do.stride(1),
                 db_pad[0].stride(0),
                 db_pad[1].stride(0),
@@ -783,6 +805,198 @@ class _FusedBlockAttnRes(torch.autograd.Function):
             None,
             *(g.view(orig_shape) if g is not None else None for g in grad_b),
         )
+
+
+class _FusedBlockAttnResTuple(torch.autograd.Function):
+    """Multi-output variant writing independent ``[*orig_shape]`` fp32 tensors so saving one output (e.g.
+    ``mlp_msg`` across an ``attn_only`` checkpoint) never pins sibling storages or triggers ``torch.stack`` in bwd."""
+
+    @staticmethod
+    def forward(ctx, partial: torch.Tensor, query: torch.Tensor, eps: float, *blocks: torch.Tensor):
+        orig_shape = partial.shape
+        hidden = orig_shape[-1]
+        n_blocks = len(blocks)
+        q_orig_shape = query.shape
+        q2d = query.float().contiguous().view(-1, hidden)
+        n_queries = q2d.shape[0]
+        p2d = _as_2d_rows(partial, hidden)
+        n_rows = p2d.shape[0]
+        b2d = tuple(_as_2d_rows(b, hidden) for b in blocks)
+        dummy = b2d[0] if n_blocks > 0 else p2d
+        b_pad = [b2d[i] if i < n_blocks else dummy for i in range(_MAX_TUPLE_BLOCKS)]
+
+        total_k = n_blocks + 1
+        k_pad = max(2, triton.next_power_of_2(total_k))
+        outs = [torch.empty((n_rows, hidden), device=partial.device, dtype=torch.float32) for _ in range(n_queries)]
+        o_ptrs = [outs[i] if i < n_queries else outs[0] for i in range(4)]
+        rstd = torch.empty((n_rows, total_k), device=partial.device, dtype=torch.float32)
+        weights = torch.empty((n_rows, n_queries, total_k), device=partial.device, dtype=torch.float32)
+
+        if n_rows > 0:
+            _block_attn_res_fwd_kernel[(n_rows,)](
+                b_pad[0],
+                b_pad[1],
+                b_pad[2],
+                b_pad[3],
+                p2d,
+                q2d,
+                o_ptrs[0],
+                o_ptrs[1],
+                o_ptrs[2],
+                o_ptrs[3],
+                rstd,
+                weights,
+                n_rows,
+                b_pad[0].stride(0),
+                b_pad[1].stride(0),
+                b_pad[2].stride(0),
+                b_pad[3].stride(0),
+                p2d.stride(0),
+                q2d.stride(0),
+                outs[0].stride(0),
+                float(eps),
+                hidden**-0.5,
+                H=hidden,
+                N_BLOCKS=n_blocks,
+                N_QUERIES=n_queries,
+                K_PAD=k_pad,
+                BLOCK_H=_BAR_BLOCK_H,
+                EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                num_warps=4,
+            )
+
+        ctx.save_for_backward(p2d, q2d, rstd, weights, *b2d)
+        ctx.orig_shape = orig_shape
+        ctx.q_orig_shape = q_orig_shape
+        ctx.q_dtype = query.dtype
+        ctx.n_blocks = n_blocks
+        ctx.n_queries = n_queries
+        return tuple(o.view(orig_shape) for o in outs)
+
+    @staticmethod
+    def backward(ctx, *grad_outs: torch.Tensor | None):
+        saved = ctx.saved_tensors
+        p2d, q2d, rstd, weights = saved[:4]
+        b2d = saved[4:]
+        n_blocks = ctx.n_blocks
+        n_queries = ctx.n_queries
+        orig_shape = ctx.orig_shape
+        hidden = orig_shape[-1]
+        n_rows = p2d.shape[0]
+        total_k = n_blocks + 1
+        k_pad = max(2, triton.next_power_of_2(total_k))
+
+        need_p = ctx.needs_input_grad[0]
+        need_q = ctx.needs_input_grad[1]
+        need_b = [ctx.needs_input_grad[3 + i] for i in range(n_blocks)]
+
+        grad_p = torch.empty_like(p2d) if need_p else None
+        grad_b = [torch.empty_like(b2d[i]) if need_b[i] else None for i in range(n_blocks)]
+        grad_q = None
+
+        dos = [
+            _as_2d_rows(g.float() if g.dtype != torch.float32 else g, hidden) if g is not None else None
+            for g in grad_outs[:n_queries]
+        ]
+        any_do = any(d is not None for d in dos)
+        if n_rows > 0 and any_do and (need_p or need_q or any(need_b)):
+            first_do = next(d for d in dos if d is not None)
+            do_ptrs = [dos[i] if (i < n_queries and dos[i] is not None) else first_do for i in range(4)]
+            has_do = [i < n_queries and dos[i] is not None for i in range(4)]
+            dummy_in = b2d[0] if n_blocks > 0 else p2d
+            b_pad = [b2d[i] if i < n_blocks else dummy_in for i in range(_MAX_TUPLE_BLOCKS)]
+            dummy_db = next((g for g in grad_b if g is not None), grad_p if grad_p is not None else p2d)
+            db_pad = [
+                grad_b[i] if (i < n_blocks and grad_b[i] is not None) else dummy_db for i in range(_MAX_TUPLE_BLOCKS)
+            ]
+            dp_arg = grad_p if grad_p is not None else dummy_db
+            dlogit = (
+                torch.empty((n_rows, n_queries, total_k), device=p2d.device, dtype=torch.float32) if need_q else weights
+            )
+            _block_attn_res_bwd_kernel[(n_rows,)](
+                b_pad[0],
+                b_pad[1],
+                b_pad[2],
+                b_pad[3],
+                p2d,
+                q2d,
+                do_ptrs[0],
+                do_ptrs[1],
+                do_ptrs[2],
+                do_ptrs[3],
+                rstd,
+                weights,
+                db_pad[0],
+                db_pad[1],
+                db_pad[2],
+                db_pad[3],
+                dp_arg,
+                dlogit,
+                n_rows,
+                b_pad[0].stride(0),
+                b_pad[1].stride(0),
+                b_pad[2].stride(0),
+                b_pad[3].stride(0),
+                p2d.stride(0),
+                q2d.stride(0),
+                first_do.stride(0),
+                db_pad[0].stride(0),
+                db_pad[1].stride(0),
+                db_pad[2].stride(0),
+                db_pad[3].stride(0),
+                dp_arg.stride(0),
+                hidden**-0.5,
+                H=hidden,
+                N_BLOCKS=n_blocks,
+                N_QUERIES=n_queries,
+                K_PAD=k_pad,
+                BLOCK_H=_BAR_BLOCK_H,
+                EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                WRITE_DB0=(n_blocks > 0 and need_b[0]),
+                WRITE_DB1=(n_blocks > 1 and need_b[1]),
+                WRITE_DB2=(n_blocks > 2 and need_b[2]),
+                WRITE_DB3=(n_blocks > 3 and need_b[3]),
+                WRITE_DP=need_p,
+                WRITE_DLOGIT=need_q,
+                HAS_DO0=has_do[0],
+                HAS_DO1=has_do[1],
+                HAS_DO2=has_do[2],
+                HAS_DO3=has_do[3],
+                num_warps=4,
+            )
+            if need_q:
+                dq_acc = torch.zeros((n_queries, hidden), device=p2d.device, dtype=torch.float32)
+                for k in range(total_k):
+                    xk = p2d if k == n_blocks else b2d[k]
+                    coeff = (dlogit[:, :, k] * rstd[:, k : k + 1]).t()
+                    dq_acc = dq_acc + coeff @ xk.float()
+                grad_q = dq_acc.view(ctx.q_orig_shape).to(ctx.q_dtype)
+        else:
+            if grad_p is not None:
+                grad_p.zero_()
+            for g in grad_b:
+                if g is not None:
+                    g.zero_()
+            if need_q:
+                grad_q = torch.zeros(ctx.q_orig_shape, device=p2d.device, dtype=ctx.q_dtype)
+
+        return (
+            grad_p.view(orig_shape) if grad_p is not None else None,
+            grad_q,
+            None,
+            *(g.view(orig_shape) if g is not None else None for g in grad_b),
+        )
+
+
+def fused_block_attn_res_tuple(
+    blocks: tuple[torch.Tensor, ...],
+    partial: torch.Tensor,
+    query: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, ...]:
+    """Return independent ``[*partial.shape]`` fp32 outputs (no ``unbind`` aliasing or backward ``torch.stack``)."""
+    return _FusedBlockAttnResTuple.apply(partial, query, float(eps), *blocks)
 
 
 def fused_block_attn_res(
@@ -2145,7 +2359,8 @@ class _FusedMessageGate(torch.autograd.Function):
                 EXACT_H=(hidden % _BAR_BLOCK_H == 0),
                 num_warps=4,
             )
-        g = F.linear(hm_cat, w_down).to(w_forget.dtype).float().contiguous()
+        # Keep g at w_forget.dtype; _message_gate_mix_{fwd,bwd}_kernel widens g to fp32 on load (bitwise identical).
+        g = F.linear(hm_cat, w_down).to(w_forget.dtype).contiguous()
         del hm_cat
 
         wf = w_forget.contiguous()
@@ -2951,6 +3166,188 @@ def fused_sigmoid_biased_topk(
     return _FusedSigmoidBiasedTopK.apply(logits, bias, top_k, route_scale, eps)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _router_fwd_tf32x3_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    n_rows,
+    sx_m,
+    sw_e,
+    so_m,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    rm = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    re = tl.arange(0, E)
+    m_ok = rm < n_rows
+    acc = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    for k0 in range(0, H, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        x_t = tl.load(x_ptr + rm[:, None] * sx_m + rk[None, :], mask=m_ok[:, None], other=0.0).to(tl.float32)
+        w_t = tl.load(w_ptr + re[None, :] * sw_e + rk[:, None]).to(tl.float32)
+        acc = tl.dot(x_t, w_t, acc, input_precision="tf32x3")
+    tl.store(out_ptr + rm[:, None] * so_m + re[None, :], acc, mask=m_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _sparse_topk_router_bwd_kernel(
+    dw_ptr,
+    idx_ptr,
+    sc_ptr,
+    sum_ptr,
+    w_ptr,
+    dflat_ptr,
+    n_rows,
+    sw_e,
+    sdf_m,
+    route_scale,
+    eps,
+    H: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Exact IEEE fp32 sparse gather-sum backward over the ``TOP_K`` nonzero router gradients (skips dense dlogits)."""
+    row = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    if row >= n_rows:
+        return
+    rh = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_ok = rh < H
+    denom = tl.load(sum_ptr + row) + eps
+    inv_denom = route_scale / denom
+    idx_base = idx_ptr + row * TOP_K
+    sc_base = sc_ptr + row * TOP_K
+    dw_base = dw_ptr + row * TOP_K
+    dot = 0.0
+    for k in tl.static_range(TOP_K):
+        dot += tl.load(dw_base + k).to(tl.float32) * tl.load(sc_base + k)
+    mean_term = dot / denom
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        e_id = tl.load(idx_base + k).to(tl.int64)
+        s_val = tl.load(sc_base + k)
+        ds = (tl.load(dw_base + k).to(tl.float32) - mean_term) * inv_denom
+        dl = ds * s_val * (1.0 - s_val)
+        w_vec = tl.load(w_ptr + e_id * sw_e + rh, mask=h_ok, other=0.0).to(tl.float32)
+        acc += dl * w_vec
+    tl.store(dflat_ptr + row * sdf_m + rh, acc.to(dflat_ptr.dtype.element_ty), mask=h_ok)
+
+
+class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
+    """Fused frozen-weight fp32 router projection + sigmoid biased top-k with sparse exact IEEE fp32 backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        flat: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        top_k: int,
+        route_scale: float,
+        eps: float,
+    ):
+        n_rows, hidden = flat.shape
+        n_experts = weight.shape[0]
+        x_c = flat if flat.is_contiguous() else flat.contiguous()
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
+        e_pad = triton.next_power_of_2(n_experts)
+        if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
+            logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
+            _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
+                x_c,
+                w_c,
+                logits,
+                n_rows,
+                x_c.stride(0),
+                w_c.stride(0),
+                logits.stride(0),
+                H=hidden,
+                E=n_experts,
+                BLOCK_M=32,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=2,
+            )
+        else:
+            with torch.amp.autocast("cuda", enabled=False):
+                logits = F.linear(x_c.float(), w_c.float())
+        b1d = bias.float().contiguous() if bias is not None else logits
+        indices = torch.empty((n_rows, top_k), device=flat.device, dtype=torch.long)
+        weights = torch.empty((n_rows, top_k), device=flat.device, dtype=torch.float32)
+        scores_sel = torch.empty((n_rows, top_k), device=flat.device, dtype=torch.float32)
+        sum_sel = torch.empty((n_rows,), device=flat.device, dtype=torch.float32)
+        if n_rows > 0:
+            _sigmoid_biased_topk_fwd_kernel[(n_rows,)](
+                logits,
+                b1d,
+                indices,
+                weights,
+                scores_sel,
+                sum_sel,
+                n_rows,
+                logits.stride(0),
+                float(route_scale),
+                float(eps),
+                HAS_BIAS=(bias is not None),
+                N_EXPERTS=n_experts,
+                E_PAD=e_pad,
+                TOP_K=top_k,
+                num_warps=2 if e_pad <= 128 else 4,
+            )
+        ctx.save_for_backward(indices, scores_sel, sum_sel, w_c)
+        ctx.hidden = hidden
+        ctx.in_dtype = flat.dtype
+        ctx.top_k = top_k
+        ctx.route_scale = float(route_scale)
+        ctx.eps = float(eps)
+        ctx.mark_non_differentiable(indices)
+        return indices, weights
+
+    @staticmethod
+    def backward(ctx, _d_idx, dw: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None
+        indices, scores_sel, sum_sel, w_c = ctx.saved_tensors
+        n_rows = indices.shape[0]
+        dflat = torch.empty((n_rows, ctx.hidden), device=dw.device, dtype=ctx.in_dtype)
+        if n_rows > 0:
+            dw_c = dw.float().contiguous()
+            block_h = 256
+            _sparse_topk_router_bwd_kernel[(n_rows, triton.cdiv(ctx.hidden, block_h))](
+                dw_c,
+                indices,
+                scores_sel,
+                sum_sel,
+                w_c,
+                dflat,
+                n_rows,
+                w_c.stride(0),
+                dflat.stride(0),
+                ctx.route_scale,
+                ctx.eps,
+                H=ctx.hidden,
+                TOP_K=ctx.top_k,
+                BLOCK_H=block_h,
+                num_warps=2,
+            )
+        return dflat, None, None, None, None, None
+
+
+def fused_linear_sigmoid_biased_topk(
+    flat: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    top_k: int,
+    route_scale: float,
+    eps: float = 1e-20,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused frozen-weight ``flat @ weight.T`` (``tf32x3``) + sigmoid biased top-k with exact IEEE sparse backward."""
+    return _FusedLinearSigmoidBiasedTopK.apply(flat, weight, bias, top_k, route_scale, eps)
+
+
 def warm_inkling2_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -3036,9 +3433,13 @@ def warm_inkling2_kernels(
     g_g = torch.zeros_like(a_g, requires_grad=True)
     sigmoid_gate(a_g, g_g).sum().backward()
 
-    # Sigmoid biased top-k router.
+    # Sigmoid biased top-k router (standalone + frozen-weight sparse-backward).
     if num_experts <= 256 and top_k <= 16:
         rl = torch.zeros((t, num_experts), device=device, dtype=torch.float32, requires_grad=True)
         rb = torch.zeros((num_experts,), device=device, dtype=torch.float32)
         _, rw = fused_sigmoid_biased_topk(rl, rb, top_k, 8.0)
         rw.sum().backward()
+        rx = torch.zeros((t, hidden_size), device=device, dtype=dtype, requires_grad=True)
+        rw_mat = torch.zeros((num_experts, hidden_size), device=device, dtype=torch.float32)
+        _, rwf = fused_linear_sigmoid_biased_topk(rx, rw_mat, rb, top_k, 8.0)
+        rwf.sum().backward()

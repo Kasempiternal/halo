@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -152,15 +153,18 @@ def test_selective_gc_planner_regimes_and_disable():
 
         plan_4k = _plan_inkling2_selective_gc(model, call_specs, 4096, dev)
         n_full_ckpt_4k = sum(1 for m in plan_4k if m in ("full", "offload"))
-        assert n_full_ckpt_4k < 16, f"4k should uncheckpoint most calls/MoEs: {plan_4k}"
-        # Every full-attention call should keep its attention uncheckpointed at 4k.
-        for (is_full, _), m in zip(call_specs, plan_4k, strict=True):
+        assert n_full_ckpt_4k == 0, f"4k should keep all MoE sublayers uncheckpointed: {plan_4k}"
+        # At seq <= 4 * rel_extent, weight-read-bound MoEs stay uncheckpointed ahead of loop attention.
+        assert all(m in ("none", "attn_only") for m in plan_4k), f"unexpected 4k modes: {set(plan_4k)}"
+
+        plan_8k = _plan_inkling2_selective_gc(model, call_specs, 8192, dev, seq_len=8192)
+        for (is_full, _), m in zip(call_specs, plan_8k, strict=True):
             if is_full:
-                assert m in ("none", "moe_only"), f"full-attn should uncheckpoint first at 4k: {m}"
+                assert m in ("none", "moe_only"), f"full-attn should uncheckpoint first at 8k: {m}"
 
         plan_32k = _plan_inkling2_selective_gc(model, call_specs, 32768, dev)
         assert sum(1 for m in plan_32k if m == "full") >= 36, f"32k should full-ckpt most calls: {plan_32k}"
-        assert all(m in ("full", "moe_only", "none", "offload") for m in plan_32k)
+        assert all(m in ("full", "attn_only", "moe_only", "none", "offload") for m in plan_32k)
 
         plan_96k = _plan_inkling2_selective_gc(model, call_specs, 98304, dev)
         assert any(m == "offload" for m in plan_96k), f"96k should trigger async pinned CPU offload: {set(plan_96k)}"
@@ -178,3 +182,8 @@ def test_message_gate_guard_refuses_peft_wrapped_projections():
     assert gates
     h = torch.zeros(1, 4, TINY_INKLING2_LOOP_TEXT["hidden_size"])
     assert not _can_fuse_message_gate(gates[0], h, h)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
+
