@@ -14,6 +14,8 @@ from halo.kernels.gemma4_rope import patch_gemma4_rope, warm_gemma4_rope_kernels
 from halo.kernels.grad_norm import warm_grad_norm_kernels
 from halo.kernels.masked_softcap_ce import warm_gemma4_masked_softcap_ce
 from halo.kernels.rmsnorm_fast_bwd import warm_rmsnorm_fast_bwd
+from halo.models.attention.layout import attention_calls
+from halo.models.attention.sdpa_flex_sliding import warm_exact_fwd_fa3_bwd_kernels
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, get_static_causal_masks
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -122,28 +124,21 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
     dtype = param.dtype if param.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     cfg = text_config(getattr(model, "config", sample_layer.config))
     hidden_size = getattr(cfg, "hidden_size", sample_layer.hidden_size)
-    head_dim = getattr(cfg, "head_dim", None)
-    global_head_dim = getattr(cfg, "global_head_dim", None)
     softcap = get_config_field(getattr(model, "config", cfg), "final_logit_softcapping")
+    attn_calls = attention_calls(model)
 
     with torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
         if env_flag("HALO_FUSED_GEMMA4_ROPE", True):
-            rope_shapes: list[tuple[int, int]] = []
-            n_q = getattr(cfg, "num_attention_heads", None)
-            n_kv = getattr(cfg, "num_key_value_heads", None)
-            n_gkv = getattr(cfg, "num_global_key_value_heads", None) or n_kv
-            if isinstance(head_dim, int) and head_dim > 0:
-                for h_cnt in (n_q, n_kv):
-                    if isinstance(h_cnt, int) and h_cnt > 0:
-                        rope_shapes.append((head_dim, h_cnt))
-            if isinstance(global_head_dim, int) and global_head_dim > 0:
-                for h_cnt in (n_q, n_gkv):
-                    if isinstance(h_cnt, int) and h_cnt > 0:
-                        rope_shapes.append((global_head_dim, h_cnt))
+            rope_shapes = {
+                (call.head_dim, h_cnt)
+                for call in attn_calls
+                for h_cnt in (call.heads, call.kv_heads)
+                if call.head_dim > 0 and h_cnt > 0
+            }
             warm_gemma4_rope_kernels(
                 device=device,
                 dtype=dtype,
-                shapes=tuple(rope_shapes) if rope_shapes else ((256, 16), (256, 8), (512, 16), (512, 2)),
+                shapes=tuple(sorted(rope_shapes)) if rope_shapes else ((256, 16), (256, 8), (512, 16), (512, 2)),
             )
         if env_flag("HALO_MASKED_SOFTCAP_CE", True):
             warm_gemma4_masked_softcap_ce(
@@ -153,15 +148,12 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
                 softcap=softcap,
             )
         if env_flag("HALO_FAST_RMSNORM_BWD", True):
-            warm_dims = {int(hidden_size)}
-            if isinstance(head_dim, int) and head_dim > 0:
-                warm_dims.add(head_dim)
-            if isinstance(global_head_dim, int) and global_head_dim > 0:
-                warm_dims.add(global_head_dim)
+            warm_dims = {int(hidden_size)} | {call.head_dim for call in attn_calls if call.head_dim > 0}
             for dim in sorted(warm_dims):
                 warm_rmsnorm_fast_bwd(dim, device, dtype)
         if env_flag("HALO_TRITON_GRAD_NORM", True):
             warm_grad_norm_kernels(device)
+        warm_exact_fwd_fa3_bwd_kernels(model, dtype=dtype, device=device)
 
 
 def _patch_gemma4_text_model() -> bool:

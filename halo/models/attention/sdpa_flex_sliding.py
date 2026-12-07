@@ -1011,34 +1011,43 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
-        if (
-            dtype in (torch.bfloat16, torch.float16)
-            and call.head_dim == call.v_head_dim <= FLASH_MAX_HEAD_DIM
-            and call.window
-            and not torch.are_deterministic_algorithms_enabled()
-            and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
-            and (fa3_bwd := _cached_fa3_backward_fn()) is not None
-        ):
-            kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
-            w_seq = max(call.window, FLEX_TILE) * 2
-            pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
-            bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
-            w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
-            for b_warm in (1, 2):
-                qw = torch.zeros((b_warm, call.heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-                kw = torch.zeros((b_warm, call.kv_heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-                vw = torch.zeros((b_warm, call.kv_heads, w_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
-                ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
-                ow.sum().backward()
-            qe = torch.zeros((1, call.heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            ke = torch.zeros((1, call.kv_heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
-            oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
-            oe.sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
     )
+
+
+def warm_exact_fwd_fa3_bwd_kernels(
+    model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Pre-compile the static-mask exact-forward + Hopper FA3-backward sliding kernels for Gemma 4."""
+    if (
+        effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING
+        or dtype not in (torch.bfloat16, torch.float16)
+        or torch.are_deterministic_algorithms_enabled()
+        or not env_flag("HALO_EXACT_FWD_FA3_BWD", True)
+        or (fa3_bwd := _cached_fa3_backward_fn()) is None
+    ):
+        return
+    kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
+    for call in sorted(flex_attention_calls(model), key=str):
+        if not (call.head_dim == call.v_head_dim <= FLASH_MAX_HEAD_DIM and call.window):
+            continue
+        w_seq = max(call.window, FLEX_TILE) * 2
+        pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
+        bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
+        w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
+        for b_warm in (1, 2):
+            qw = torch.zeros((b_warm, call.heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            kw = torch.zeros((b_warm, call.kv_heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            vw = torch.zeros((b_warm, call.kv_heads, w_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
+            ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
+            ow.sum().backward()
+        qe = torch.zeros((1, call.heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+        ke = torch.zeros((1, call.kv_heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+        ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
+        oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
+        oe.sum().backward()
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:
