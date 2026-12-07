@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.distributed.expert_parallel.deepep import capacity as cap_mod
@@ -423,6 +424,54 @@ def test_cudagraph_safety_guards_and_grad_sync_contract():
     # 6. grad_sync keeps complete_fsdp2_post_backward & reject_unfinished_fsdp2_backward patchable.
     assert hasattr(grad_sync, "complete_fsdp2_post_backward")
     assert hasattr(grad_sync, "reject_unfinished_fsdp2_backward")
+
+    # 7. reshard_after_backward=False (grad-accum micro-step) invalidates active graphs and clones aliasing grads.
+    exp_p2 = nn.Parameter(torch.ones(4))
+    static_eg2 = torch.full((4,), 7.0)
+    exp_p2.grad = static_eg2
+    up_param = nn.Parameter(torch.ones(4))
+    static_dg2 = torch.full((4,), 9.0)
+    up_param.grad = static_dg2
+    fake_fp = SimpleNamespace(_unsharded_param=up_param)
+    fake_group_ga = SimpleNamespace(
+        fsdp_params=[],
+        reduce_grads=True,
+        reshard_after_backward=False,
+        post_backward=lambda: None,
+    )
+    unit_ga = SimpleNamespace(
+        trainable_fsdp_params=(fake_fp,),
+        expert_params=(exp_p2,),
+        prescaled_ep_layers=(),
+        static_dense_grads=(static_dg2,),
+        static_expert_grads=(static_eg2,),
+        group=fake_group_ga,
+    )
+    runner._active_key = (1, 4, torch.bfloat16, False, 2)
+    runner._active_sliding_mask = None
+    runner._units = [unit_ga]
+    assert runner.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert runner._active_key is None and not runner._units
+    assert exp_p2.grad is not None and exp_p2.grad.data_ptr() != static_eg2.data_ptr()
+    assert torch.equal(exp_p2.grad, static_eg2)
+    assert up_param.grad is not None and up_param.grad.data_ptr() != static_dg2.data_ptr()
+    assert torch.equal(up_param.grad, static_dg2)
+
+    class _FakeFSDPLayer(nn.Module, FSDPModule):
+        def __new__(cls, *args, **kwargs):
+            return nn.Module.__new__(cls)
+
+        def __init__(self, group):
+            super().__init__()
+            self._group = group
+
+        def _get_fsdp_state(self):
+            return SimpleNamespace(_fsdp_param_group=self._group)
+
+    grp_no_reshard = SimpleNamespace(_reshard_after_forward=False, reduce_grads=True, reshard_after_backward=False)
+    grp_ok = SimpleNamespace(_reshard_after_forward=False, reduce_grads=True, reshard_after_backward=True)
+    assert runner._discover_units([_FakeFSDPLayer(grp_no_reshard)]) is None
+    assert runner._discover_units([_FakeFSDPLayer(grp_ok)]) is not None
 
 
 if __name__ == "__main__":

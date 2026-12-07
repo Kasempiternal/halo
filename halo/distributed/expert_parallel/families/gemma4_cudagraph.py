@@ -150,6 +150,14 @@ class _Gemma4UnitGraphRunner:
             ):
                 orig_free()
         self._pinned_free_fns.clear()
+        for u in self._units:
+            for p, gt in zip(u.expert_params, u.static_expert_grads, strict=True):
+                if p.grad is not None and p.grad.data_ptr() == gt.data_ptr():
+                    p.grad = gt.detach().clone()
+            for fp, gt in zip(u.trainable_fsdp_params, u.static_dense_grads, strict=True):
+                up = getattr(fp, "_unsharded_param", None)
+                if up is not None and up.grad is not None and up.grad.data_ptr() == gt.data_ptr():
+                    up.grad = gt.detach().clone()
         self._units.clear()
         self._static_pos_emb.clear()
         self._pool = None
@@ -176,7 +184,12 @@ class _Gemma4UnitGraphRunner:
                 return None
             state = layer._get_fsdp_state()
             group = state._fsdp_param_group
-            if group is None or group._reshard_after_forward or not group.reduce_grads:
+            if (
+                group is None
+                or group._reshard_after_forward
+                or not group.reduce_grads
+                or not group.reshard_after_backward
+            ):
                 return None
             for name, sub in layer.named_modules():
                 if name and isinstance(sub, FSDPModule):
@@ -491,7 +504,7 @@ class _Gemma4UnitGraphRunner:
             len(layers),
         )
         if self._active_key == key and self._units and sliding_mask is self._active_sliding_mask:
-            if all(u.group.reduce_grads for u in self._units) and not any(
+            if all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units) and not any(
                 _unit_has_existing_grads(u.group, u.expert_params) for u in self._units
             ):
                 return self._replay(hidden_states, position_embeddings)
