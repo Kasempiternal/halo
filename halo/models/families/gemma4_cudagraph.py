@@ -8,15 +8,14 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from halo.env import env_flag, env_str
 from halo.models.attention.sdpa_flex_sliding import (
-    _BLOCK_MASKS_ATTR,
-    _BLOCK_MASKS_SHARED_ATTR,
-    _SLIDING_DOCUMENTS_ATTR,
-    _STATIC_SLIDING_CAUSAL_ATTR,
-    _TILE,
+    BLOCK_MASKS_ATTR,
+    BLOCK_MASKS_SHARED_ATTR,
+    FLEX_TILE,
     SDPA_FLEX_SLIDING,
-    _flex_call,
+    SLIDING_DOCUMENTS_ATTR,
+    STATIC_SLIDING_CAUSAL_ATTR,
+    flex_call,
     interval_block_mask,
 )
 
@@ -53,11 +52,7 @@ def get_static_causal_masks(
     if sliding_window is None:
         return {"full_attention": None, "sliding_attention": None}
     dev = inputs_embeds.device
-    flex_at_window = env_flag("HALO_FLEX_AT_WINDOW", False)
-    narrow_backend = (env_str("HALO_NARROW_SDPA_BACKEND") or "off").strip().lower()
-    if seq_len <= sliding_window and not (flex_at_window and seq_len == sliding_window and seq_len > _TILE):
-        if narrow_backend in ("cudnn", "flash"):
-            return {"full_attention": None, "sliding_attention": None}
+    if seq_len <= sliding_window:
         key = (batch, seq_len, int(sliding_window), dev.index or 0)
         mask = _static_sliding_mask_cache.get(key)
         if mask is None:
@@ -68,10 +63,10 @@ def get_static_causal_masks(
                 .tril()
                 .expand(batch, 1, seq_len, seq_len)
             )
-            setattr(mask, _STATIC_SLIDING_CAUSAL_ATTR, True)
+            setattr(mask, STATIC_SLIDING_CAUSAL_ATTR, True)
             _static_sliding_mask_cache[key] = mask
         return {"full_attention": None, "sliding_attention": mask}
-    if seq_len < max(sliding_window, _TILE) or (not flex_at_window and seq_len <= max(sliding_window, _TILE)):
+    if seq_len <= max(sliding_window, FLEX_TILE):
         return None
     key = (batch, seq_len, int(sliding_window), dev.index or 0)
 
@@ -85,7 +80,7 @@ def get_static_causal_masks(
         ),
         None,
     )
-    if sample_sliding is None or _flex_call(sample_sliding) is None:
+    if sample_sliding is None or flex_call(sample_sliding) is None:
         return None
 
     sentinel = _static_sliding_mask_cache.get(key)
@@ -96,10 +91,10 @@ def get_static_causal_masks(
         bm = interval_block_mask(torch.clamp(pos - (int(sliding_window) - 1), min=0), pos, seq_len)
         cu_seqlens = torch.arange(0, (batch + 1) * seq_len, seq_len, device=dev, dtype=torch.int32)
         sentinel = torch.ones((1,), dtype=torch.bool, device=dev).expand(batch, 1, seq_len, seq_len)
-        setattr(sentinel, _BLOCK_MASKS_ATTR, [bm] * batch)
-        setattr(sentinel, _BLOCK_MASKS_SHARED_ATTR, True)
-        setattr(sentinel, _SLIDING_DOCUMENTS_ATTR, {int(sliding_window): (cu_seqlens, seq_len)})
-        setattr(sentinel, _STATIC_SLIDING_CAUSAL_ATTR, True)
+        setattr(sentinel, BLOCK_MASKS_ATTR, [bm] * batch)
+        setattr(sentinel, BLOCK_MASKS_SHARED_ATTR, True)
+        setattr(sentinel, SLIDING_DOCUMENTS_ATTR, {int(sliding_window): (cu_seqlens, seq_len)})
+        setattr(sentinel, STATIC_SLIDING_CAUSAL_ATTR, True)
         _static_sliding_mask_cache[key] = sentinel
     return {"full_attention": None, "sliding_attention": sentinel}
 

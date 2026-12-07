@@ -868,8 +868,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.pack_hdls[slot]
-            # Wait for peer to finish consuming this ping-pong slot, push only to peer over NVLink DMA, then signal.
-            hdl.barrier(channel=slot)
+            # 2-slot ping-pong: the prior collective's post-copy barrier on slot^1 already ran after both
+            # ranks consumed this slot in wait(), so one post-copy barrier enforces both WAW and RAW ordering.
             arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -920,7 +920,6 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
-            hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -952,7 +951,6 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
-            hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(g_src)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -998,7 +996,6 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl_a = arena.act_hdls[slot]
-            hdl_a.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_gx)
             if peer_gw is not None:
                 arena.w_peers[slot][my_off : my_off + n].copy_(peer_gw)

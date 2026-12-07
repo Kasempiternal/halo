@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import traceback
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,10 +16,10 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend
-from halo.distributed.expert_parallel.moe_layer.balancing_bias import BALANCING_BIASES_ATTR
 from halo.env import env_flag, env_non_negative_int
-from halo.models.attention.sdpa_flex_sliding import _STATIC_SLIDING_CAUSAL_ATTR
+from halo.models.attention.sdpa_flex_sliding import STATIC_SLIDING_CAUSAL_ATTR
 from halo.models.families.gemma4_cudagraph import register_gemma4_cudagraph_runner_factory
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,36 @@ _MIN_CAPTURE_FREE_BYTES = 4 * 1024**3
 
 def _noop() -> None:
     return None
+
+
+def _is_fsdp_hook(hook: Any) -> bool:
+    mod = getattr(hook, "__module__", "") or ""
+    return mod.startswith("torch.distributed.fsdp") or mod == "halo.distributed.fsdp"
+
+
+def _has_non_fsdp_hooks(layer: nn.Module) -> bool:
+    for attr in (
+        "_forward_pre_hooks",
+        "_forward_hooks",
+        "_backward_pre_hooks",
+        "_backward_hooks",
+    ):
+        hooks = getattr(layer, attr, None)
+        if hooks and any(not _is_fsdp_hook(fn) for fn in hooks.values()):
+            return True
+    return False
+
+
+def _unit_has_existing_grads(group: Any, expert_params: tuple[nn.Parameter, ...]) -> bool:
+    if any(p.grad is not None for p in expert_params):
+        return True
+    for fp in group.fsdp_params:
+        if fp.unsharded_accumulated_grad is not None:
+            return True
+        up = getattr(fp, "_unsharded_param", None)
+        if up is not None and up.grad is not None:
+            return True
+    return False
 
 
 @dataclass
@@ -71,9 +102,16 @@ class _UnitGraphAutogradFn(torch.autograd.Function):
             unit.static_gout.copy_(grad_out)
         unit.bwd_graph.replay()
         for fp, gt in zip(unit.trainable_fsdp_params, unit.static_dense_grads, strict=True):
-            fp._unsharded_param.grad = gt
+            up = fp._unsharded_param
+            if up.grad is None:
+                up.grad = gt
+            elif up.grad.data_ptr() != gt.data_ptr():
+                up.grad.add_(gt)
         for p, gt in zip(unit.expert_params, unit.static_expert_grads, strict=True):
-            p.grad = gt
+            if p.grad is None:
+                p.grad = gt
+            elif p.grad.data_ptr() != gt.data_ptr():
+                p.grad.add_(gt)
         unit.group.post_backward()
         return unit.static_dx.detach(), None, None
 
@@ -86,6 +124,8 @@ class _Gemma4UnitGraphRunner:
         self._warmed_keys: set[tuple] = set()
         self._failed_keys: set[tuple] = set()
         self._active_key: tuple | None = None
+        self._active_sliding_mask: torch.Tensor | None = None
+        self._in_flight_out: weakref.ReferenceType[torch.Tensor] | None = None
         self._units: list[_CapturedUnit] = []
         self._static_pos_emb: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._pinned_free_fns: list[tuple[Any, Any]] = []
@@ -114,6 +154,8 @@ class _Gemma4UnitGraphRunner:
         self._static_pos_emb.clear()
         self._pool = None
         self._active_key = None
+        self._active_sliding_mask = None
+        self._in_flight_out = None
         self._param_dtype = None
 
     def _discover_units(
@@ -130,12 +172,16 @@ class _Gemma4UnitGraphRunner:
                 return None
             if not isinstance(layer, FSDPModule):
                 return None
+            if _has_non_fsdp_hooks(layer):
+                return None
             state = layer._get_fsdp_state()
             group = state._fsdp_param_group
             if group is None or group._reshard_after_forward or not group.reduce_grads:
                 return None
             for name, sub in layer.named_modules():
                 if name and isinstance(sub, FSDPModule):
+                    return None
+                if name and _has_non_fsdp_hooks(sub):
                     return None
             gid = id(group)
             if units and id(units[-1][0]) == gid:
@@ -320,6 +366,7 @@ class _Gemma4UnitGraphRunner:
 
             self._units = [u for u in captured_units if u is not None]
             self._active_key = key
+            self._active_sliding_mask = causal_mask_mapping.get("sliding_attention")
             gc.collect()
             torch.cuda.synchronize(dev)
             if dist.is_initialized():
@@ -360,6 +407,7 @@ class _Gemma4UnitGraphRunner:
             hidden_states = hidden_states.to(self._param_dtype)
 
         def _finalize_units() -> None:
+            self._in_flight_out = None
             for u in reversed(units):
                 u.group.finalize_backward()
                 u.group._training_state = TrainingState.IDLE
@@ -383,6 +431,7 @@ class _Gemma4UnitGraphRunner:
                 nxt.group.unshard(async_op=True)
             h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
             unit.group._training_state = TrainingState.IDLE
+        self._in_flight_out = weakref.ref(h)
         return h
 
     def maybe_run_layers(
@@ -394,6 +443,8 @@ class _Gemma4UnitGraphRunner:
         per_layer_inputs: torch.Tensor | None,
         cache: Any,
         kwargs: dict[str, Any],
+        *,
+        position_ids_was_none: bool = True,
     ) -> torch.Tensor | None:
         """Run all decoder layers via FSDP2 ZeRO-2 CUDA graphs if eligible, else return ``None`` for eager fallback."""
         model = self.model
@@ -405,6 +456,8 @@ class _Gemma4UnitGraphRunner:
             env_flag("HALO_FSDP_CUDAGRAPH", True)
             and model.training
             and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and position_ids_was_none
             and hidden_states.is_cuda
             and not torch.are_deterministic_algorithms_enabled()
             and cache is None
@@ -417,7 +470,7 @@ class _Gemma4UnitGraphRunner:
             and len(layers) > 0
             and len(layers) % 2 == 0
             and full_mask is None
-            and (sliding_mask is None or bool(getattr(sliding_mask, _STATIC_SLIDING_CAUSAL_ATTR, False)))
+            and (sliding_mask is None or bool(getattr(sliding_mask, STATIC_SLIDING_CAUSAL_ATTR, False)))
             and hidden_states.shape[0] * hidden_states.shape[1] <= max_tokens
         )
         if not eligible:
@@ -425,15 +478,22 @@ class _Gemma4UnitGraphRunner:
                 self.invalidate()
             return None
 
+        # A second forward while a prior graphed forward has not run backward (DPO/SMPO/GRPO/distillation)
+        # would overwrite the live static graph pool; decline replay cleanly without invalidating the live graph.
+        if self._in_flight_out is not None and self._in_flight_out() is not None:
+            return None
+
         key = (
             hidden_states.shape[0],
             hidden_states.shape[1],
             hidden_states.dtype,
-            id(sliding_mask) if sliding_mask is not None else 0,
+            sliding_mask is not None,
             len(layers),
         )
-        if self._active_key == key and self._units:
-            if all(u.group.reduce_grads for u in self._units):
+        if self._active_key == key and self._units and sliding_mask is self._active_sliding_mask:
+            if all(u.group.reduce_grads for u in self._units) and not any(
+                _unit_has_existing_grads(u.group, u.expert_params) for u in self._units
+            ):
                 return self._replay(hidden_states, position_embeddings)
             self.invalidate()
             return None
@@ -450,6 +510,15 @@ class _Gemma4UnitGraphRunner:
         discovered = self._discover_units(layers)
         if discovered is None:
             self._failed_keys.add(key)
+            return None
+
+        if any(
+            _unit_has_existing_grads(
+                group,
+                tuple(p for layer in u_layers for p in layer.parameters() if p.requires_grad),
+            )
+            for group, u_layers in discovered[0]
+        ):
             return None
 
         if self._capture(

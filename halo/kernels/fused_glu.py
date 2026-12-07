@@ -26,8 +26,8 @@ _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
-_GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
-_GELU_TANH_COEFF = tl.constexpr(0.044715)
+GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
+GELU_TANH_COEFF = tl.constexpr(0.044715)
 
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
@@ -95,14 +95,14 @@ def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
 
 
 @triton.jit
-def _gelu_tanh_terms(gate):
+def gelu_tanh_terms(gate):
     """tanh-GELU of ``gate``, and the tanh its derivative reuses."""
-    tanh_inner = tanh(_GELU_SQRT_2_OVER_PI * (gate + _GELU_TANH_COEFF * gate * gate * gate))
+    tanh_inner = tanh(GELU_SQRT_2_OVER_PI * (gate + GELU_TANH_COEFF * gate * gate * gate))
     return 0.5 * gate * (1.0 + tanh_inner), tanh_inner
 
 
 @triton.jit
-def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr):
+def clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr):
     up_g = tl.minimum(tl.maximum(up, -limit), limit)
     if UP_PLUS_ONE:
         up_g = up_g + 1.0
@@ -144,10 +144,10 @@ def _glu_fwd_kernel(
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
+            activated, _ = gelu_tanh_terms(gate)
             out = activated * up
         else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            activated, up_g, _, _, _ = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
@@ -188,13 +188,13 @@ def _glu_bwd_kernel(
             dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
             dup = dout * activated
         elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            activated, tanh_inner = gelu_tanh_terms(gate)
+            inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
         else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            activated, up_g, gate_a, s, glu = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             dglu = s + gate_a * alpha * s * (1.0 - s)
             # As in torch, the bound itself is inside the clamp's pass-through interval.
             up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
@@ -211,7 +211,7 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _kernel_args(combine: GluCombine) -> dict:
+def glu_kernel_args(combine: GluCombine) -> dict:
     return {
         "alpha": combine.alpha,
         "limit": combine.limit,
@@ -221,11 +221,13 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **glu_kernel_args(combine), **tile
+    )
     return out
 
 
@@ -251,7 +253,7 @@ def _glu_backward(
         up.stride(0),
         dgate.stride(0),
         dup.stride(0),
-        **_kernel_args(combine),
+        **glu_kernel_args(combine),
         **tile,
     )
 
@@ -263,7 +265,7 @@ class _FusedGLU(torch.autograd.Function):
         gate2d, up2d = _as_rows(gate), _as_rows(up)
         ctx.save_for_backward(gate2d, up2d)
         ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine).view(shape)
+        return glu_forward(gate2d, up2d, combine).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -287,7 +289,7 @@ class _FusedPackedGLU(torch.autograd.Function):
         width = shape[-1] // 2
         ctx.save_for_backward(rows2d)
         ctx.combine, ctx.shape = combine, shape
-        out = _glu_forward(rows2d[:, :width], rows2d[:, width:], combine)
+        out = glu_forward(rows2d[:, :width], rows2d[:, width:], combine)
         return out.view(*shape[:-1], width)
 
     @staticmethod

@@ -10,9 +10,11 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.fsdp import (
-    finish_and_verify_fsdp2_post_backward,
+    complete_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
+    has_pending_fsdp2_post_backward,
+    reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
@@ -100,9 +102,10 @@ class GradientSyncMixin:
         if cached_model is not model:
             groups = fsdp2_param_groups(model)
             self._fsdp2_groups_of = (model, groups)
-        if not groups:
+        if not groups or not has_pending_fsdp2_post_backward(groups):
             return
-        reduced = finish_and_verify_fsdp2_post_backward(groups)
+        reduced = complete_fsdp2_post_backward(groups)
+        reject_unfinished_fsdp2_backward(groups)
         if reduced and not getattr(self, "_fsdp2_completion_logged", False) and is_global_main_process():
             self._fsdp2_completion_logged = True
             logger.info(

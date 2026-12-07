@@ -12,13 +12,13 @@ import triton
 import triton.language as tl
 
 from halo.kernels.fused_glu import (
-    _GELU_SQRT_2_OVER_PI,
-    _GELU_TANH_COEFF,
+    GELU_SQRT_2_OVER_PI,
+    GELU_TANH_COEFF,
     GluCombine,
-    _clamped_glu_terms,
-    _gelu_tanh_terms,
-    _glu_forward,
-    _kernel_args,
+    clamped_glu_terms,
+    gelu_tanh_terms,
+    glu_forward,
+    glu_kernel_args,
 )
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_quack_grouped import quack_grouped_mm
@@ -76,14 +76,14 @@ def _fused_glu_weighted_bwd_kernel(
             dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
             dup = dout * activated
         elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
+            activated, tanh_inner = gelu_tanh_terms(gate)
             act_out = activated * up
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
         else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+            activated, up_g, gate_a, s, glu = clamped_glu_terms(
                 gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
             )
             act_out = activated * up_g
@@ -144,7 +144,7 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
             sorted_tokens = tokens.index_select(0, sorted_token_idx)
             gate_up = quack_grouped_mm(sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens)
             del sorted_tokens
-            act_out = _glu_forward(gate_up[:, :width], gate_up[:, width:], combine)
+            act_out = glu_forward(gate_up[:, :width], gate_up[:, width:], combine)
             expert_out = quack_grouped_mm(act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens)
             del act_out
             out = gather_reduce_rows(expert_out, inv_map, sorted_weights)
@@ -203,7 +203,7 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
             act_weighted.stride(0),
             ctx.inv_grad_divisor,
             int(need_w),
-            **_kernel_args(ctx.combine),
+            **glu_kernel_args(ctx.combine),
             BLOCK_M=block_m,
             num_warps=num_warps,
         )
@@ -283,7 +283,7 @@ def _gather_rows_bounded_kernel(
 
 
 @triton.jit(do_not_specialize=["n_cap"])
-def _glu_fwd_bounded_kernel(
+def glu_fwd_bounded_kernel(
     gate_up_ptr,
     n_valid_ptr,
     out_ptr,
@@ -313,16 +313,16 @@ def _glu_fwd_bounded_kernel(
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
+            activated, _ = gelu_tanh_terms(gate)
             out = activated * up
         else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            activated, up_g, _, _, _ = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_cap", "inv_grad_divisor", "weight_grad"])
-def _fused_glu_weighted_bwd_bounded_kernel(
+def fused_glu_weighted_bwd_bounded_kernel(
     gate_up_ptr,
     d_act_raw_ptr,
     weights_ptr,
@@ -374,14 +374,14 @@ def _fused_glu_weighted_bwd_bounded_kernel(
             dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
             dup = dout * activated
         elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
+            activated, tanh_inner = gelu_tanh_terms(gate)
             act_out = activated * up
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
         else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+            activated, up_g, gate_a, s, glu = clamped_glu_terms(
                 gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
             )
             act_out = activated * up_g
@@ -490,14 +490,14 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             if gate_up.is_cuda:
                 block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
                 grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
-                _glu_fwd_bounded_kernel[grid](
+                glu_fwd_bounded_kernel[grid](
                     gate_up,
                     n_valid_ptr,
                     act_out,
                     n_rows_buf,
                     width,
                     gate_up.stride(0),
-                    **_kernel_args(combine),
+                    **glu_kernel_args(combine),
                     BLOCK_M=block_m,
                     ROWS=rows,
                 )
@@ -559,7 +559,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
         grad_weights_fp32 = torch.empty(n_cap if need_w else 0, device=gate_up.device, dtype=torch.float32)
         block_m, num_warps = _block_m_for_width(width)
-        _fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
+        fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
             gate_up,
             d_act_raw,
             sorted_weights,
@@ -575,7 +575,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             act_weighted.stride(0),
             ctx.inv_grad_divisor,
             int(need_w),
-            **_kernel_args(ctx.combine),
+            **glu_kernel_args(ctx.combine),
             BLOCK_M=block_m,
             num_warps=num_warps,
         )
@@ -655,11 +655,11 @@ def warm_fused_grouped_moe_kernels(
         act_weighted.stride(0),
         1.0,
         1,
-        **_kernel_args(combine),
+        **glu_kernel_args(combine),
         BLOCK_M=block_m,
         num_warps=num_warps,
     )
-    _fused_glu_weighted_bwd_bounded_kernel[(n_rows,)](
+    fused_glu_weighted_bwd_bounded_kernel[(n_rows,)](
         gate_up,
         d_act_raw,
         weights,
@@ -675,19 +675,19 @@ def warm_fused_grouped_moe_kernels(
         act_weighted.stride(0),
         1.0,
         1,
-        **_kernel_args(combine),
+        **glu_kernel_args(combine),
         BLOCK_M=block_m,
         num_warps=num_warps,
     )
     glu_bm, glu_rows = (1024, 4) if width <= 1024 else (512, 8)
-    _glu_fwd_bounded_kernel[(triton.cdiv(n_rows, glu_rows), triton.cdiv(width, glu_bm))](
+    glu_fwd_bounded_kernel[(triton.cdiv(n_rows, glu_rows), triton.cdiv(width, glu_bm))](
         gate_up,
         n_valid,
         act_weighted,
         n_rows,
         width,
         gate_up.stride(0),
-        **_kernel_args(combine),
+        **glu_kernel_args(combine),
         BLOCK_M=glu_bm,
         ROWS=glu_rows,
     )

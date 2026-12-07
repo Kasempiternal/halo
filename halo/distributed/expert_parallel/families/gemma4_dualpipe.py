@@ -13,16 +13,16 @@ import triton.language as tl
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend, EP2ZeroSyncBackend
 from halo.env import env_flag
 from halo.kernels.fused_glu import (
-    _GELU_SQRT_2_OVER_PI,
-    _GELU_TANH_COEFF,
+    GELU_SQRT_2_OVER_PI,
+    GELU_TANH_COEFF,
     GluCombine,
-    _gelu_tanh_terms,
-    _kernel_args,
+    gelu_tanh_terms,
+    glu_kernel_args,
 )
 from halo.kernels.moe_fused_grouped import (
-    _fused_glu_weighted_bwd_bounded_kernel,
-    _glu_fwd_bounded_kernel,
+    fused_glu_weighted_bwd_bounded_kernel,
     gather_rows_bounded,
+    glu_fwd_bounded_kernel,
 )
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_quack_grouped import quack_grouped_mm
@@ -55,9 +55,9 @@ def _gelu_tanh_mul_bwd_recompute_kernel(
     u = tl.load(up_ptr + row * stride_u + cols, mask=mask, other=0.0).to(tl.float32)
     do = tl.load(dout_ptr + row * stride_do + cols, mask=mask, other=0.0).to(tl.float32)
 
-    activated, tanh_inner = _gelu_tanh_terms(g)
+    activated, tanh_inner = gelu_tanh_terms(g)
     act = activated * u
-    inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (g * g))
+    inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (g * g))
     act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * g * (1.0 - tanh_inner * tanh_inner) * inner_grad
     dg = do * u * act_grad
     du = do * activated
@@ -102,8 +102,8 @@ def _gelu_tanh_mul_bwd_recompute(
     gf = gate.float()
     uf = up.float()
     dof = dout.float()
-    c0 = float(_GELU_SQRT_2_OVER_PI.value)
-    c1 = float(_GELU_TANH_COEFF.value)
+    c0 = float(GELU_SQRT_2_OVER_PI.value)
+    c1 = float(GELU_TANH_COEFF.value)
     inner = c0 * (gf + c1 * gf * gf * gf)
     t = torch.tanh(inner)
     activated = 0.5 * gf * (1.0 + t)
@@ -211,14 +211,14 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             if gate_up.is_cuda:
                 block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
                 grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
-                _glu_fwd_bounded_kernel[grid](
+                glu_fwd_bounded_kernel[grid](
                     gate_up,
                     n_valid_ptr,
                     act_out,
                     n_rows_buf,
                     width,
                     gate_up.stride(0),
-                    **_kernel_args(combine),
+                    **glu_kernel_args(combine),
                     BLOCK_M=block_m,
                     ROWS=rows,
                 )
@@ -361,7 +361,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         if gate_up.is_cuda:
             block_m = min(1024, max(16, triton.next_power_of_2(width)))
             num_warps = 8 if block_m >= 512 else 4
-            _fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
+            fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
                 gate_up,
                 d_act_raw,
                 sorted_weights,
@@ -377,7 +377,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 act_weighted.stride(0),
                 ctx.inv_grad_divisor,
                 int(need_w),
-                **_kernel_args(ctx.combine),
+                **glu_kernel_args(ctx.combine),
                 BLOCK_M=block_m,
                 num_warps=num_warps,
             )

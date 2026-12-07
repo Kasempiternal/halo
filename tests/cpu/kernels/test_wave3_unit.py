@@ -234,7 +234,7 @@ def test_fsdp_post_backward_and_modality_fail_closed(monkeypatch):
     assert called == ["c", "r"]
 
     # 2. _agree_unsharded_grad_presence fail-closed outside training_step and with pixel_values
-    monkeypatch.setattr(fsdp, "_MODALITY_STATE", None)
+    monkeypatch.setattr(fsdp, "_modality_state", None)
     ar_calls = []
     simulate_peer_missing = [False]
 

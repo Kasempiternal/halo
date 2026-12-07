@@ -9,8 +9,6 @@ import inspect
 import logging
 
 import torch
-import torch.nn.functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -60,7 +58,8 @@ _SM90_SLIDING_KERNEL_OPTIONS = {"USE_TMA": True}
 _TUNED_HEAD_DIM = 256
 
 # FlexAttention's block-sparsity tile.
-_TILE = 128
+FLEX_TILE = 128
+_TILE = FLEX_TILE
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
 # one keeps SDPA, as a head wider than FLASH_MAX_HEAD_DIM does.
 FLEX_MIN_HEAD_DIM = 16
@@ -68,13 +67,13 @@ FLEX_MIN_HEAD_DIM = 16
 _INTERVAL_ROWS = 256
 
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
-_BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
-_BLOCK_MASKS_SHARED_ATTR = "_flex_sliding_block_masks_shared"
+BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
+BLOCK_MASKS_SHARED_ATTR = "_flex_sliding_block_masks_shared"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
-_SLIDING_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
-_STATIC_SLIDING_CAUSAL_ATTR = "_halo_static_sliding_causal"
-_TRIU_MASK_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
-_EFF_CAUSAL_BIAS_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+SLIDING_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
+STATIC_SLIDING_CAUSAL_ATTR = "_halo_static_sliding_causal"
+_triu_mask_cache: dict[tuple[int, int, int], torch.Tensor] = {}
+_eff_causal_bias_cache: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -89,7 +88,7 @@ _warned_unwarmed_calls: set[tuple] = set()
 
 
 def _pad_to_tile(length: int) -> int:
-    return -length % _TILE
+    return -length % FLEX_TILE
 
 
 def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -120,9 +119,9 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
     q_pad, kv_pad = q_len + _pad_to_tile(q_len), kv_len + _pad_to_tile(kv_len)
     first = torch.nn.functional.pad(first, (0, q_pad - q_len), value=kv_pad)
     last = torch.nn.functional.pad(last, (0, q_pad - q_len), value=-1)
-    tile_first, tile_last = first.view(-1, _TILE), last.view(-1, _TILE)
-    starts = torch.arange(0, kv_pad, _TILE, device=first.device, dtype=torch.int32)
-    ends = starts + _TILE - 1
+    tile_first, tile_last = first.view(-1, FLEX_TILE), last.view(-1, FLEX_TILE)
+    starts = torch.arange(0, kv_pad, FLEX_TILE, device=first.device, dtype=torch.int32)
+    ends = starts + FLEX_TILE - 1
     full = (tile_first.amax(dim=1)[:, None] <= starts) & (tile_last.amin(dim=1)[:, None] >= ends)
     reached = (tile_first.amin(dim=1)[:, None] <= ends) & (tile_last.amax(dim=1)[:, None] >= starts)
     partial = reached & ~full
@@ -136,13 +135,13 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
         return (kv_idx >= first[q_idx]) & (kv_idx <= last[q_idx])
 
     return BlockMask.from_kv_blocks(
-        *blocks(partial), *blocks(full), BLOCK_SIZE=_TILE, mask_mod=mask_mod, seq_lengths=(q_pad, kv_pad)
+        *blocks(partial), *blocks(full), BLOCK_SIZE=FLEX_TILE, mask_mod=mask_mod, seq_lengths=(q_pad, kv_pad)
     )
 
 
 def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
     """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
-    masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
+    masks = getattr(attention_mask, BLOCK_MASKS_ATTR, None)
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
@@ -161,8 +160,8 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
                 masks = []
                 break
             masks.append(interval_block_mask(*intervals, kv_len))
-    setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
-    setattr(attention_mask, _BLOCK_MASKS_SHARED_ATTR, shared and bool(masks))
+    setattr(attention_mask, BLOCK_MASKS_ATTR, masks)
+    setattr(attention_mask, BLOCK_MASKS_SHARED_ATTR, shared and bool(masks))
     return masks or None
 
 
@@ -238,7 +237,7 @@ def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None) -> tuple | None
 def sliding_causal_documents(attention_mask: torch.Tensor, sliding_window: int) -> tuple[torch.Tensor, int] | None:
     """``(cu_seqlens, max_len)`` when each query attends its own document clipped to ``sliding_window`` keys up to
     itself; ``None`` for any other mask. Built once per ``(attention_mask, sliding_window)``."""
-    cache = getattr(attention_mask, _SLIDING_DOCUMENTS_ATTR, None)
+    cache = getattr(attention_mask, SLIDING_DOCUMENTS_ATTR, None)
     if isinstance(cache, dict) and sliding_window in cache:
         return cache[sliding_window]
     batch, _, seq, _ = attention_mask.shape
@@ -262,7 +261,7 @@ def sliding_causal_documents(attention_mask: torch.Tensor, sliding_window: int) 
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     if not isinstance(cache, dict):
         cache = {}
-        setattr(attention_mask, _SLIDING_DOCUMENTS_ATTR, cache)
+        setattr(attention_mask, SLIDING_DOCUMENTS_ATTR, cache)
     cache[sliding_window] = documents
     return documents
 
@@ -340,13 +339,13 @@ def _cached_fa3_backward_fn():
 
 def _cached_eff_causal_bias(seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     key = (seq_len, device.index if device.type == "cuda" else -1, dtype)
-    bias = _EFF_CAUSAL_BIAS_CACHE.get(key)
+    bias = _eff_causal_bias_cache.get(key)
     if bias is None:
-        if len(_EFF_CAUSAL_BIAS_CACHE) >= 8:
-            _EFF_CAUSAL_BIAS_CACHE.clear()
+        if len(_eff_causal_bias_cache) >= 8:
+            _eff_causal_bias_cache.clear()
         tril = torch.ones((1, 1, seq_len, seq_len), device=device, dtype=torch.bool).tril()
         bias = torch.zeros((1, 1, seq_len, seq_len), device=device, dtype=dtype).masked_fill(~tril, float("-inf"))
-        _EFF_CAUSAL_BIAS_CACHE[key] = bias
+        _eff_causal_bias_cache[key] = bias
     return bias
 
 
@@ -629,12 +628,12 @@ def _matmul_global_attention(
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)
     if causal:
         dev_key = (q_len, kv_len, query.device.index if query.is_cuda else -1)
-        not_allowed = _TRIU_MASK_CACHE.get(dev_key)
+        not_allowed = _triu_mask_cache.get(dev_key)
         if not_allowed is None:
-            if len(_TRIU_MASK_CACHE) >= 8:
-                _TRIU_MASK_CACHE.clear()
+            if len(_triu_mask_cache) >= 8:
+                _triu_mask_cache.clear()
             not_allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).triu(diagonal=1)
-            _TRIU_MASK_CACHE[dev_key] = not_allowed
+            _triu_mask_cache[dev_key] = not_allowed
         scores.masked_fill_(not_allowed, torch.finfo(scores.dtype).min)
     elif attention_mask is not None:
         allowed = (
@@ -729,9 +728,12 @@ def _flex_runs(call: AttentionCall) -> bool:
     return _flex_widths(call.head_dim, call.v_head_dim) and call.softcap is None
 
 
-def _flex_call(module: torch.nn.Module) -> AttentionCall | None:
+def flex_call(module: torch.nn.Module) -> AttentionCall | None:
     call = attention_call(module)
     return call if call is not None and _flex_runs(call) else None
+
+
+_flex_call = flex_call
 
 
 def _flex_serves(
@@ -746,16 +748,15 @@ def _flex_serves(
     """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
     the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
     compiles for the module, so no call compiles mid-run."""
-    min_q = max(window or 0, _TILE)
-    seq_ok = query.shape[-2] >= min_q if env_flag("HALO_FLEX_AT_WINDOW", False) else query.shape[-2] > min_q
+    min_q = max(window or 0, FLEX_TILE)
     if not (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
-        and seq_ok
+        and query.shape[-2] > min_q
     ):
         return False
-    call = _flex_call(module)
+    call = flex_call(module)
     expected = None if call is None else (call.heads, call.kv_heads, call.head_dim, call.v_head_dim, call.scaling)
     made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], scaling)
     if made == expected:
@@ -878,10 +879,10 @@ def flex_sliding_attention(
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
-            shared_mask = bool(getattr(attention_mask, _BLOCK_MASKS_SHARED_ATTR, False))
+            shared_mask = bool(getattr(attention_mask, BLOCK_MASKS_SHARED_ATTR, False))
             if (
                 shared_mask
-                and bool(getattr(attention_mask, _STATIC_SLIDING_CAUSAL_ATTR, False))
+                and bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False))
                 and sliding_window is not None
                 and sliding_window > 0
                 and query.shape[-2] == key.shape[-2]
@@ -905,7 +906,7 @@ def flex_sliding_attention(
     if (
         eligible
         and attention_mask is not None
-        and bool(getattr(attention_mask, _STATIC_SLIDING_CAUSAL_ATTR, False))
+        and bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False))
         and sliding_window is not None
         and query.shape[-2] <= sliding_window
         and query.shape[-2] == key.shape[-2]
@@ -923,32 +924,6 @@ def flex_sliding_attention(
         documents = causal_documents(attention_mask)
         if documents is not None:
             return _varlen_causal_attention(query, key, value, documents, scale), None
-    if (
-        eligible
-        and attention_mask is None
-        and (is_causal is None or is_causal)
-        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
-        and query.shape[-1] == value.shape[-1]
-        and query.dtype in (torch.bfloat16, torch.float16)
-        and not torch.are_deterministic_algorithms_enabled()
-    ):
-        narrow_raw = env_str("HALO_NARROW_SDPA_BACKEND")
-        narrow_backend = "off" if narrow_raw is None else narrow_raw.strip().lower()
-        if narrow_backend in ("cudnn", "flash"):
-            q_n, k_n, v_n = to_autocast_dtype(query, key, value)
-            backend_enum = (
-                SDPBackend.CUDNN_ATTENTION if narrow_backend == "cudnn" else SDPBackend.FLASH_ATTENTION
-            )
-            with torch.autocast(q_n.device.type, enabled=False), sdpa_kernel(backend_enum):
-                out_n = F.scaled_dot_product_attention(
-                    q_n,
-                    k_n,
-                    v_n,
-                    scale=scale,
-                    is_causal=True,
-                    enable_gqa=q_n.shape[1] != k_n.shape[1],
-                )
-            return out_n.transpose(1, 2).contiguous(), None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
@@ -1019,7 +994,7 @@ def warm_flex_sliding_kernels(
     if not calls:  # no graph for a later mode to miss
         return
     for call in sorted(calls, key=str):
-        span = max(call.window or 0, _TILE)
+        span = max(call.window or 0, FLEX_TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)
         positions = torch.arange(seq, device=device)
         document = positions >= span  # two documents
@@ -1045,7 +1020,7 @@ def warm_flex_sliding_kernels(
             and (fa3_bwd := _cached_fa3_backward_fn()) is not None
         ):
             kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
-            w_seq = max(call.window, _TILE) * 2
+            w_seq = max(call.window, FLEX_TILE) * 2
             pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
             bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
             w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
@@ -1055,9 +1030,9 @@ def warm_flex_sliding_kernels(
                 vw = torch.zeros((b_warm, call.kv_heads, w_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
                 ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
                 ow.sum().backward()
-            qe = torch.zeros((1, call.heads, _TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            ke = torch.zeros((1, call.kv_heads, _TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            ve = torch.zeros((1, call.kv_heads, _TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
+            qe = torch.zeros((1, call.heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            ke = torch.zeros((1, call.kv_heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
+            ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
             oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
             oe.sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()

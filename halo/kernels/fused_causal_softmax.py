@@ -219,7 +219,7 @@ def _causal_softmax_bwd_tiled_kernel(
         tl.store(ds_base + cols, ds.to(ds_ptr.dtype.element_ty), mask=in_kv)
 
 
-_EXACT_TRIU_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+_exact_triu_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
@@ -266,12 +266,12 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
                     scores.mul_(scaling)
                 s = scores.view(batch, kv_heads, group, q_len, kv_len)
                 dev_key = (q_len, kv_len, q.device.index if q.is_cuda else -1)
-                not_allowed = _EXACT_TRIU_CACHE.get(dev_key)
+                not_allowed = _exact_triu_cache.get(dev_key)
                 if not_allowed is None:
-                    if len(_EXACT_TRIU_CACHE) >= 8:
-                        _EXACT_TRIU_CACHE.clear()
+                    if len(_exact_triu_cache) >= 8:
+                        _exact_triu_cache.clear()
                     not_allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=q.device).triu(diagonal=1)
-                    _EXACT_TRIU_CACHE[dev_key] = not_allowed
+                    _exact_triu_cache[dev_key] = not_allowed
                 s.masked_fill_(not_allowed, torch.finfo(s.dtype).min)
             p_fp32 = torch.softmax(s, dim=-1)
             del scores, s

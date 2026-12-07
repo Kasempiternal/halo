@@ -189,3 +189,14 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
         acc = fb_sq if acc is None else acc + fb_sq
 
     return torch.zeros((), device=device, dtype=torch.float32) if acc is None else acc
+
+
+def warm_grad_norm_kernels(device: torch.device) -> None:
+    """Pre-compile the persistent multi-tensor squared L2 norm kernels at load time."""
+    if device.type != "cuda":
+        return
+    for dtype in (torch.bfloat16, torch.float32):
+        t_aligned = torch.zeros((16,), device=device, dtype=dtype)
+        multi_tensor_l2_norm_sq([t_aligned], device=device)
+        t_unaligned = torch.zeros((17,), device=device, dtype=dtype)[1:]
+        multi_tensor_l2_norm_sq([t_unaligned], device=device)

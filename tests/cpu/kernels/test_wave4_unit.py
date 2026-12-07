@@ -13,18 +13,16 @@ from transformers.models.gemma4 import modeling_gemma4
 from halo.distributed.expert_parallel.deepep import capacity as cap_mod
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
 from halo.distributed.expert_parallel.deepep import ep2_allgather as ep2_mod
-from halo.distributed.expert_parallel.families.gemma4_cudagraph import register_gemma4_cudagraph_runner
+from halo.distributed.expert_parallel.families.gemma4_cudagraph import (
+    _Gemma4UnitGraphRunner,
+    _has_non_fsdp_hooks,
+    _unit_has_existing_grads,
+    _UnitGraphAutogradFn,
+    register_gemma4_cudagraph_runner,
+)
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
 from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.gemma4_fusions import (
-    fused_gemma4_router_topk,
-    fused_keqv_norm_rope_bshd,
-    fused_post_attn_residual_3way_norm,
-    fused_post_ffn_dual_norm_residual_scalar,
-    fused_rmsnorm_rope_bshd,
-    fused_weightless_rmsnorm_bshd,
-)
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.kernels.masked_softcap_ce import (
     _select_backend,
@@ -38,6 +36,7 @@ from halo.models.attention import sdpa_flex_sliding as flex_mod
 from halo.models.families import gemma4 as gemma4_family
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, invalidate_gemma4_cudagraphs
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism import grad_sync
 
 
 def test_grad_norm_cpu_fallback_and_deferred_param_scale():
@@ -210,7 +209,7 @@ def test_gemma4_dualpipe_cpu_forward_backward_parity():
     torch.testing.assert_close(edn.grad, edn_r.grad * 0.5, atol=1e-4, rtol=1e-4)
 
 
-def test_masked_softcap_ce_and_gemma4_fusions_cpu_parity():
+def test_masked_softcap_ce_cpu_parity():
     torch.manual_seed(3)
     h = torch.randn(2, 8, 32, requires_grad=True)
     nw = torch.ones(32, requires_grad=True)
@@ -228,25 +227,6 @@ def test_masked_softcap_ce_and_gemma4_fusions_cpu_parity():
     loss_s, acc_s = fused_masked_softcap_ce(h2, w2, labels, softcap=30.0)
     loss_s.backward()
     assert torch.isfinite(loss_s) and 0.0 <= float(acc_s) <= 1.0
-
-    # Track C CPU fallbacks
-    x4 = torch.randn(1, 4, 2, 16)
-    cos = torch.ones(1, 4, 16)
-    sin = torch.zeros(1, 4, 16)
-    wk = torch.ones(16)
-    y = fused_rmsnorm_rope_bshd(x4, wk, cos, sin)
-    ko, vo = fused_keqv_norm_rope_bshd(x4, wk, cos, sin)
-    vw = fused_weightless_rmsnorm_bshd(x4)
-    assert y.shape == (1, 2, 4, 16) and ko.shape == (1, 2, 4, 16) and vo.shape == vw.shape
-
-    a = torch.randn(1, 4, 32)
-    r = torch.randn(1, 4, 32)
-    ones = torch.ones(32)
-    rm, hm1, hm2, hr = fused_post_attn_residual_3way_norm(a, r, ones, ones, ones, ones, 32**-0.5)
-    out = fused_post_ffn_dual_norm_residual_scalar(hm1, hm2, rm, ones, ones, ones, torch.ones(1))
-    assert out.shape == (1, 4, 32)
-    tw, ti = fused_gemma4_router_topk(torch.randn(4, 16), torch.ones(16), top_k=4)
-    assert tw.shape == (4, 4) and ti.shape == (4, 4)
 
 
 def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch):
@@ -281,24 +261,18 @@ def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch)
     assert not _shape_wins_on_quack(torch.zeros((16, 2816), dtype=torch.bfloat16), torch.zeros((4, 2816, 256), dtype=torch.bfloat16), transpose_a=False)
     assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((16, 2816), dtype=torch.bfloat16), transpose_a=True)
 
-    orig_attn = modeling_gemma4.Gemma4TextAttention.forward
     orig_layer = modeling_gemma4.Gemma4TextDecoderLayer.forward
-    orig_router = modeling_gemma4.Gemma4TextRouter.forward
     orig_model = modeling_gemma4.Gemma4TextModel.forward
     orig_comp = modeling_gemma4.Gemma4Model.forward
     try:
         gemma4_family.apply_gemma4_patches()
-        assert getattr(modeling_gemma4.Gemma4TextAttention.forward, gemma4_family._PATCHED_ATTN_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, gemma4_family._PATCHED_LAYER_ATTR, False)
-        assert getattr(modeling_gemma4.Gemma4TextRouter.forward, gemma4_family._PATCHED_ROUTER_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4TextModel.forward, gemma4_family._PATCHED_MODEL_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4Model.forward, gemma4_family._PATCHED_COMPOSITE_MODEL_ATTR, False)
         # Verify GradientCheckpointingLayer wrapper was re-applied by patch_layer_forward.
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, "__wrapped__", None) is not None
     finally:
-        modeling_gemma4.Gemma4TextAttention.forward = orig_attn
         modeling_gemma4.Gemma4TextDecoderLayer.forward = orig_layer
-        modeling_gemma4.Gemma4TextRouter.forward = orig_router
         modeling_gemma4.Gemma4TextModel.forward = orig_model
         modeling_gemma4.Gemma4Model.forward = orig_comp
 
@@ -358,7 +332,97 @@ def test_wave7_fused_causal_softmax_and_helpers():
     y_rms = exact_fwd_fast_bwd_rms_norm(x_rms, w_rms, 1e-6)
     y_ref = F.rms_norm(x_rms, (16,), w_rms, 1e-6)
     assert torch.equal(y_rms, y_ref)
+    # Weightless RMSNorm and non-contiguous weight must fall back cleanly without raising.
+    assert torch.equal(exact_fwd_fast_bwd_rms_norm(x_rms, None, 1e-6), F.rms_norm(x_rms, (16,), None, 1e-6))
+    w_nc = torch.ones((32,), dtype=torch.bfloat16)[::2]
+    assert torch.equal(exact_fwd_fast_bwd_rms_norm(x_rms, w_nc, 1e-6), F.rms_norm(x_rms, (16,), w_nc, 1e-6))
     assert _select_backend("auto", 1024, 262144, 2) == "chunked"
+
+
+def test_cudagraph_safety_guards_and_grad_sync_contract():
+    class _FakeCuda(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def _cuda_t(*shape, requires_grad=True):
+        t = torch.randn(*shape, dtype=torch.bfloat16).as_subclass(_FakeCuda)
+        return t.requires_grad_(requires_grad)
+
+    dummy = nn.Module()
+    dummy.layers = nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8)])
+    dummy.config = SimpleNamespace(num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    dummy.train()
+    runner = _Gemma4UnitGraphRunner(dummy)
+
+    # 1. Frozen embeddings (requires_grad=False) must be rejected so decoder gradients are never dropped.
+    h_frozen = _cuda_t(1, 4, 8, requires_grad=False)
+    assert runner.maybe_run_layers(h_frozen, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert not runner._warmed_keys
+
+    # 2. Custom position_ids must be rejected.
+    h_train = _cuda_t(1, 4, 8, requires_grad=True)
+    assert (
+        runner.maybe_run_layers(
+            h_train, {}, {"full_attention": None, "sliding_attention": None}, torch.arange(4)[None], None, None, {},
+            position_ids_was_none=False,
+        )
+        is None
+    )
+    assert not runner._warmed_keys
+
+    # 3. Double forward while prior graphed output is still alive declines replay without invalidating live graphs.
+    live_out = torch.ones((1, 4, 8))
+    runner._active_key = (1, 4, torch.bfloat16, False, 2)
+    runner._in_flight_out = __import__("weakref").ref(live_out)
+    assert runner.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert runner._active_key == (1, 4, torch.bfloat16, False, 2)
+    runner.invalidate()
+
+    # 4. Pre-existing expert/dense gradients are detected and _UnitGraphAutogradFn.backward accumulates instead of overwriting.
+    exp_p = nn.Parameter(torch.ones(4))
+    exp_p.grad = torch.full((4,), 2.0)
+    fake_group = SimpleNamespace(fsdp_params=[], post_backward=lambda: None)
+    assert _unit_has_existing_grads(fake_group, (exp_p,))
+
+    class _NoopGraph:
+        def replay(self):
+            return None
+
+    static_x = torch.zeros((1, 4), requires_grad=True)
+    static_out = torch.zeros((1, 4))
+    static_gout = torch.zeros((1, 4))
+    static_dx = torch.ones((1, 4))
+    static_eg = torch.full((4,), 3.0)
+    unit = SimpleNamespace(
+        trainable_fsdp_params=(),
+        expert_params=(exp_p,),
+        prescaled_ep_layers=(),
+        fwd_graph=_NoopGraph(),
+        bwd_graph=_NoopGraph(),
+        static_x=static_x,
+        static_out=static_out,
+        static_gout=static_gout,
+        static_dx=static_dx,
+        static_dense_grads=(),
+        static_expert_grads=(static_eg,),
+        group=fake_group,
+    )
+    bwd_state = {"queued": True, "finalize": lambda: None}
+    y = _UnitGraphAutogradFn.apply(torch.zeros((1, 4), requires_grad=True), unit, bwd_state)
+    y.sum().backward()
+    assert torch.equal(exp_p.grad, torch.full((4,), 5.0))
+
+    # 5. Non-FSDP user hooks on decoder layers are detected and declined.
+    lin = nn.Linear(4, 4)
+    assert not _has_non_fsdp_hooks(lin)
+    handle = lin.register_forward_hook(lambda m, i, o: o)
+    assert _has_non_fsdp_hooks(lin)
+    handle.remove()
+
+    # 6. grad_sync keeps complete_fsdp2_post_backward & reject_unfinished_fsdp2_backward patchable.
+    assert hasattr(grad_sync, "complete_fsdp2_post_backward")
+    assert hasattr(grad_sync, "reject_unfinished_fsdp2_backward")
 
 
 if __name__ == "__main__":

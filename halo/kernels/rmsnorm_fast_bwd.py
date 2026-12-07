@@ -29,9 +29,10 @@ def _rmsnorm_bwd_1pass_kernel(
 ):
     pid = tl.program_id(0).to(tl.int64)
     num_ctas = tl.num_programs(0).to(tl.int64)
-    rows_per_cta = (n_rows + num_ctas - 1) // num_ctas
-    r_start = pid * rows_per_cta
-    r_end = tl.minimum(r_start + rows_per_cta, n_rows)
+    base_rows = n_rows // num_ctas
+    extra_rows = n_rows % num_ctas
+    r_start = pid * base_rows + tl.minimum(pid, extra_rows)
+    r_end = r_start + base_rows + tl.where(pid < extra_rows, 1, 0)
 
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
@@ -112,7 +113,7 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
 
         block_h = max(128, triton.next_power_of_2(h_dim))
         n_ctas = min(_PERSISTENT_CTAS, n_rows)
-        num_warps = 16 if block_h >= 2048 else 8
+        num_warps = 16 if block_h >= 2048 else (8 if block_h >= 1024 else 4)
         dx2d = torch.empty((n_rows, h_dim), device=x.device, dtype=x.dtype) if needs_dx else x2d
         partial_dw = (
             torch.empty((n_ctas, h_dim), device=x.device, dtype=torch.float32)
@@ -152,15 +153,17 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
         return dx, dw, None
 
 
-def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
     """Bit-exact ``F.rms_norm`` forward with single-pass Triton backward (eliminates 2-pass GammaBetaBackward HBM reads)."""
     h_dim = x.shape[-1]
     if not (
-        x.is_cuda
+        weight is not None
+        and x.is_cuda
         and weight.is_cuda
+        and weight.is_contiguous()
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
-        and 1024 <= h_dim <= 4096
+        and 256 <= h_dim <= 4096
         and not torch.are_deterministic_algorithms_enabled()
     ):
         return F.rms_norm(x, (h_dim,), weight, eps)
@@ -168,10 +171,11 @@ def exact_fwd_fast_bwd_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: floa
 
 
 def warm_rmsnorm_fast_bwd(hidden_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
-    """Pre-compile the 1-pass RMSNorm backward kernels at load time."""
-    if device.type != "cuda" or dtype != torch.bfloat16 or not (1024 <= hidden_size <= 4096):
+    """Pre-compile the 1-pass RMSNorm backward kernels at load time across all input-grad combinations."""
+    if device.type != "cuda" or dtype != torch.bfloat16 or not (256 <= hidden_size <= 4096):
         return
-    x = torch.zeros((16, hidden_size), device=device, dtype=dtype, requires_grad=True)
-    w = torch.ones((hidden_size,), device=device, dtype=dtype, requires_grad=True)
-    y = exact_fwd_fast_bwd_rms_norm(x, w, 1e-6)
-    y.backward(torch.zeros_like(y))
+    for req_x, req_w in ((True, True), (True, False), (False, True)):
+        x = torch.zeros((16, hidden_size), device=device, dtype=dtype, requires_grad=req_x)
+        w = torch.ones((hidden_size,), device=device, dtype=dtype, requires_grad=req_w)
+        y = exact_fwd_fast_bwd_rms_norm(x, w, 1e-6)
+        y.backward(torch.zeros_like(y))

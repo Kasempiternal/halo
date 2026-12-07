@@ -168,24 +168,28 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TORCH_NUM_THREADS` | `1` | CPU threads per rank, applied with `torch.set_num_threads` at package import (one process per GPU, so 1 avoids contention); it overrides `OMP_NUM_THREADS`, PyTorch's own knob. Must be `>= 1`; a non-positive value warns and keeps the default. |
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
+| `HALO_EXACT_FWD_FA3_BWD` | `1` | `0` disables pairing bit-exact mem-efficient or FlexAttention forward with Hopper WGMMA FA3 backward on static causal/sliding masks in `sdpa_flex_sliding`. |
 | `HALO_FAST_MODEL_TRAIN` | `1` | `0` disables caching the `model.train()` recursion guard on the trainer step path. |
-| `HALO_FLASH_SLIDING` | `fa3` on Hopper, else `0` | Sliding-window attention override on `sdpa_flex_sliding`: defaults to `fa3` on Hopper GPUs (else FlexAttention); `0` forces FlexAttention and `fa2`/`fa3`/`1` selects a specific FlashAttention kernel. |
+| `HALO_FAST_RMSNORM_BWD` | `1` | `0` disables the single-pass Triton backward for `native_rms_norm_forward` (`256 <= H <= 4096`, bf16) and uses PyTorch's default two-pass backward. |
+| `HALO_FLASH_SLIDING` | `fa3` for `S >= 8192` on Hopper, else `0` | Sliding-window attention override on `sdpa_flex_sliding`: unset uses FA3 on Hopper only at `S >= 8192` (keeping exact FlexAttention forward for `S <= 4096`); `0` disables FA3/FA2 and `fa2`/`fa3`/`1` forces a specific FlashAttention kernel. |
+| `HALO_FLEX_TMA` | `1` | `0` disables passing `{"USE_TMA": True}` kernel options to compiled FlexAttention on Hopper GPUs. |
+| `HALO_FSDP_CUDAGRAPH` | `1` | `0` disables per-FSDP2-unit forward/backward CUDA graph capture and replay on Gemma 4 ZeRO-2 runs. |
+| `HALO_FSDP_CUDAGRAPH_MAX_TOKENS` | `8192` | Maximum local tokens (`batch * seq_len`) eligible for Gemma 4 FSDP2 ZeRO-2 CUDA graph capture. |
 | `HALO_FSDP_UNIT_MB` | `512` | Target ZeRO-2 shard-group byte budget (MiB, capped at 10 layers/unit) when grouping small non-expert layers on EP-sharded MoE models; `0` keeps the fixed 2-layer default. |
 | `HALO_FSDP_SKIP_TEXT_GRAD_AGREE` | `1` | `0` disables skipping repeated FSDP2 unsharded-grad presence all-reduces on verified pure text-only steps. |
-| `HALO_FUSED_GEMMA4_ROPE` | `1` | `0` disables the standalone fused Gemma 4 RoPE Triton kernel fallback. |
+| `HALO_FUSED_GEMMA4_ROPE` | `1` | `0` disables the bit-exact SM90+ PTX fused Gemma 4 RoPE kernel patch on `modeling_gemma4.apply_rotary_pos_emb`. |
+| `HALO_FUSED_GLOBAL_SOFTMAX` | `bwd` | Controls fused causal softmax in `_matmul_global_attention`: `bwd` keeps bit-exact PyTorch forward softmax with a single-pass Triton backward, `full`/`1` also fuses forward softmax, and `0`/`off` uses eager PyTorch. |
 | `HALO_FUSED_GROUPED_MOE` | `1` | `0` disables the fused grouped-MoE Triton forward/backward path (`FusedGroupedMoEFunction` / `FusedGroupedMoEStaticCapFunction`). |
 | `HALO_GEMMA4_ATOMIC_FREE_ROUTER` | `1` | `0` disables the atomic-free `per_expert_scale` gather patch on `Gemma4TextRouter`. |
 | `HALO_GEMMA4_DUALPIPE` | `1` | `0` disables DualPipe 4-collective overlap between the parallel Gemma 4 Dense MLP and EP=2 MoE branches. |
-| `HALO_GEMMA4_FUSED_ATTN_NORM_ROPE` | `1` | `0` disables the fused zero-copy BSHD Q/K/V RMSNorm + RoPE kernels on `Gemma4TextAttention`. |
-| `HALO_GEMMA4_FUSED_LAYER` | `1` | `0` disables the fused Gemma 4 decoder layer residual + multi-norm boundary kernels. |
-| `HALO_GEMMA4_FUSED_ROUTER` | `1` | `0` disables the fused Gemma 4 fp32 softmax + top-K + renorm + scale Triton router kernel. |
 | `HALO_MASKED_SOFTCAP_CE` | `1` | `0` disables the compacted masked-token fused softcap cross-entropy kernel and uses Liger FLCE instead. |
+| `HALO_QUACK_FIXED_SMALL_M` | `1` | `0` disables the fixed `128x128` pingpong SM90 config for small-M (`M <= 16384`) quack grouped GEMMs and falls back to `tuned=False`. |
 | `HALO_QUACK_GROUPED_MM` | `1` | `0` disables the Hopper SM90 CuTe DSL (quack-kernels) WGMMA+TMA grouped GEMM dispatcher and uses `F.grouped_mm` everywhere. |
 | `HALO_SYNC_FREE_FLCE_BWD` | `1` | `0` disables the sync-free Liger FLCE backward wrapper. |
 | `HALO_TRITON_GRAD_NORM` | `1` | `0` disables the persistent single-launch Triton multi-tensor squared L2 gradient norm kernel. |
 | `HALO_WIDE_FLASH_ATTN` | `1` | `0` disables the custom Hopper SM90a TMA Split-D (`D=512`) FlashAttention kernel on wide-head global layers. |
-| `HALO_WIDE_FLASH_MIN_SCORE_MB` | `512` | Minimum materialized global score-matrix footprint (MiB) above which wide-head (`D=512`) attention routes to `wide_flash_attention` instead of `_matmul_global_attention`. |
-| `HALO_WIDE_FLASH_MIN_SEQ` | `1024` | Minimum sequence length above which wide-head (`D=512`) global attention routes to `wide_flash_attention`. |
+| `HALO_WIDE_FLASH_MIN_SCORE_MB` | `2048` (`512` when `HALO_WIDE_FLASH_ATTN` is explicitly set) | Minimum materialized global score-matrix footprint (MiB) above which wide-head (`D=512`) attention routes to `wide_flash_attention` instead of `_matmul_global_attention`. |
+| `HALO_WIDE_FLASH_MIN_SEQ` | `8192` | Minimum sequence length above which wide-head (`D=512`) global attention routes to `wide_flash_attention`. |
 | `HF_HOME` / `HF_DATASETS_CACHE` | `~/.cache/huggingface` / `$HF_HOME/datasets` | Hugging Face caches; point both at the scratch volume. `HF_HOME` also anchors the two JIT kernel caches below, and one elected reader per filesystem creates the datasets cache before the dataset load. |
 | `TRITON_CACHE_DIR` / `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` | `$HF_HOME/triton_cache` / `$HF_HOME/flash_attn_cute_dsl_cache` (the temp dir without `HF_HOME`, or with a warning where that location is not writable, such as a shared cache mounted read-only; unset, leaving the library's own default, when the temp dir is not writable either) | JIT kernel caches, set at script start unless exported with a value, so a `--rm` container does not recompile every kernel on each launch. FLA's autotune picks live in the Triton cache, and different picks round differently ([Docker](../infrastructure/docker.md#baked-in-environment-variables)). |
 | `FLASH_ATTENTION_BWD_PACK_GQA` | unset (`auto`) | FA4's own switch for whether its SM100 backward packs the query heads of each KV head into one tile: `0` or `1` pins it, unset or `auto` leaves it to FA4's per-call heuristic. Read by FA4 at each backward; `warm_fa4_kernels` pins it to `0` and then `1` around its calls and restores it, and warms only the value a run sets ([Flash Attention → Known issues](../optimization/flash-attention.md#known-issues)). |

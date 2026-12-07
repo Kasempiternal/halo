@@ -25,6 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
+from halo.models.families.gemma4_cudagraph import invalidate_gemma4_cudagraphs
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -324,17 +325,17 @@ _TEXT_ONLY_INPUT_KEYS = frozenset(
         "num_items_in_batch",
     }
 )
-_MODALITY_STATE: dict[str, object] | None = None
+_modality_state: dict[str, object] | None = None
 _modality_buffers: dict[int, list] = {}
 
 
 def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window: bool) -> None:
     """Async overlap a 1-byte global check indicating whether any rank holds non-text (e.g. image) inputs."""
-    global _MODALITY_STATE
+    global _modality_state
     if not is_fsdp or not dist.is_initialized() or not env_flag("HALO_FSDP_SKIP_TEXT_GRAD_AGREE", True):
-        _MODALITY_STATE = None
+        _modality_state = None
         return
-    prev_mm = bool(_MODALITY_STATE and _MODALITY_STATE.get("window_has_mm", False))
+    prev_mm = bool(_modality_state and _modality_state.get("window_has_mm", False))
     local_text_only = isinstance(inputs, dict) and all(
         key in _TEXT_ONLY_INPUT_KEYS or value is None for key, value in inputs.items()
     )
@@ -365,7 +366,7 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
             host_pin.copy_(dev_buf, non_blocking=True)
             d2h_ev.record(d2h_stream)
         bufs[5] = True
-        _MODALITY_STATE = {
+        _modality_state = {
             "d2h_ev": d2h_ev,
             "host_pin": host_pin,
             "resolved": None,
@@ -376,7 +377,7 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
         return
     cpu_buf = torch.tensor([local_has_mm], dtype=torch.uint8)
     dist.all_reduce(cpu_buf, op=dist.ReduceOp.MAX)
-    _MODALITY_STATE = {
+    _modality_state = {
         "d2h_ev": None,
         "host_pin": cpu_buf,
         "resolved": int(cpu_buf[0].item()),
@@ -387,12 +388,12 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
 
 def end_fsdp2_step_modality_check() -> None:
     """Resolve and advance/reset window modality state at end of ``training_step``."""
-    global _MODALITY_STATE
-    state = _MODALITY_STATE
+    global _modality_state
+    state = _modality_state
     if state is None:
         return
     if state["is_last_in_window"]:
-        _MODALITY_STATE = None
+        _modality_state = None
         return
     if state["resolved"] is None:
         d2h_ev = state["d2h_ev"]
@@ -406,7 +407,7 @@ def end_fsdp2_step_modality_check() -> None:
 
 
 def _resolved_step_text_only() -> bool:
-    state = _MODALITY_STATE
+    state = _modality_state
     if state is None:
         return False
     if state["window_has_mm"]:
@@ -770,10 +771,7 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
     (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
-    for mod in model.modules():
-        runner = getattr(mod, "_halo_gemma4_cudagraph_runner", None)
-        if runner is not None:
-            runner.invalidate()
+    invalidate_gemma4_cudagraphs(model)
     for module in fsdp2_modules(model):
         module.reshard()
 
@@ -794,10 +792,14 @@ def _holds_unsharded_grad(group: FSDPParamGroup) -> bool:
     return False
 
 
+def has_pending_fsdp2_post_backward(groups: list[FSDPParamGroup]) -> bool:
+    """Whether any FSDP2 group still holds an unsharded parameter or unreduced gradient."""
+    return any(group.is_unsharded or _holds_unsharded_grad(group) for group in groups)
+
+
 def finish_and_verify_fsdp2_post_backward(groups: list[FSDPParamGroup]) -> int:
     """Single-pass post-backward completion and verification over ``groups``."""
-    pending = [group for group in groups if group.is_unsharded or _holds_unsharded_grad(group)]
-    if not pending:
+    if not has_pending_fsdp2_post_backward(groups):
         return 0
     reduced = complete_fsdp2_post_backward(groups)
     reject_unfinished_fsdp2_backward(groups)
