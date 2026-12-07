@@ -509,6 +509,7 @@ class _Gemma4UnitGraphRunner:
             ):
                 return self._replay(hidden_states, position_embeddings)
             self.invalidate()
+            self._failed_keys.add(key)
             return None
 
         if self._active_key is not None:
@@ -532,6 +533,7 @@ class _Gemma4UnitGraphRunner:
             )
             for group, u_layers in discovered[0]
         ):
+            self._failed_keys.add(key)
             return None
 
         if self._capture(

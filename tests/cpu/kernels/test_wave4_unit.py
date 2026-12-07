@@ -452,6 +452,7 @@ def test_cudagraph_safety_guards_and_grad_sync_contract():
     runner._units = [unit_ga]
     assert runner.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
     assert runner._active_key is None and not runner._units
+    assert (1, 4, torch.bfloat16, False, 2) in runner._failed_keys
     assert exp_p2.grad is not None and exp_p2.grad.data_ptr() != static_eg2.data_ptr()
     assert torch.equal(exp_p2.grad, static_eg2)
     assert up_param.grad is not None and up_param.grad.data_ptr() != static_dg2.data_ptr()
@@ -472,6 +473,20 @@ def test_cudagraph_safety_guards_and_grad_sync_contract():
     grp_ok = SimpleNamespace(_reshard_after_forward=False, reduce_grads=True, reshard_after_backward=True)
     assert runner._discover_units([_FakeFSDPLayer(grp_no_reshard)]) is None
     assert runner._discover_units([_FakeFSDPLayer(grp_ok)]) is not None
+
+    # 8. Existing grads seen before capture (Step 1 micro-step 2 of ga>1) permanently disable capture for that key.
+    layer_with_grad = _FakeFSDPLayer(SimpleNamespace(_reshard_after_forward=False, reduce_grads=True, reshard_after_backward=True, fsdp_params=[]))
+    layer_with_grad.w = nn.Parameter(torch.ones(4))
+    layer_with_grad.w.grad = torch.ones(4)
+    dummy_ga = nn.Module()
+    dummy_ga.layers = nn.ModuleList([layer_with_grad, _FakeFSDPLayer(SimpleNamespace(_reshard_after_forward=False, reduce_grads=True, reshard_after_backward=True, fsdp_params=[]))])
+    dummy_ga.config = SimpleNamespace(num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    dummy_ga.train()
+    runner_ga = _Gemma4UnitGraphRunner(dummy_ga)
+    key_ga = (1, 4, torch.bfloat16, False, 2)
+    runner_ga._warmed_keys.add(key_ga)
+    assert runner_ga.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert key_ga in runner_ga._failed_keys
 
 
 if __name__ == "__main__":
