@@ -25,6 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
+from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq, precompute_l2_norm_sq
 from halo.models.families.gemma4_cudagraph import invalidate_gemma4_cudagraphs
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -33,6 +34,7 @@ from halo.models.introspection.module_tree import (
     backbone_with_layers,
     decoder_layers,
     input_embedding_backbone,
+    media_module_names,
 )
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -48,7 +50,7 @@ logger = logging.getLogger(__name__)
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
 _MAX_ZERO2_UNIT_LAYERS = 10
-_DEFAULT_ZERO2_UNIT_MB = 1024
+_DEFAULT_ZERO2_UNIT_MB = 512
 
 
 class IdentityParamSet:
@@ -567,6 +569,44 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        media_sharded: list[nn.Module] = []
+        if (
+            config_declares_multimodality(getattr(model, "config", None))
+            and env_flag("HALO_FSDP_SHARD_MEDIA_TOWERS", True)
+        ):
+            backbone_submodules = {id(m) for m in embed_backbone.modules()}
+            for m_name in media_module_names(model):
+                media_mod = model.get_submodule(m_name)
+                if (
+                    media_mod is embed_backbone
+                    or media_mod is model
+                    or isinstance(media_mod, FSDPModule)
+                    or id(media_mod) not in backbone_submodules
+                ):
+                    continue
+                m_left_out = _left_out((media_mod,), root_reserved)
+                has_trainable = any(p.requires_grad and p not in m_left_out for p in media_mod.parameters())
+                if not has_trainable:
+                    continue
+                m_splits = _uniform_dtype_split(media_mod, m_left_out)
+                for sub_mod in m_splits:
+                    _shard(sub_mod, reserved=root_reserved)
+                    media_sharded.append(sub_mod)
+                    sharded += 1
+                _shard(media_mod, reserved=root_reserved)
+                media_sharded.append(media_mod)
+                sharded += 1
+            if media_sharded:
+
+                def _unshard_media_if_multimodal(_module: nn.Module, _args: tuple) -> None:
+                    if _resolved_step_text_only():
+                        return
+                    for m in media_sharded:
+                        if isinstance(m, FSDPModule):
+                            m.unshard()
+
+                embed_backbone.register_forward_pre_hook(_unshard_media_if_multimodal)
+
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         prefetch_k = 1 if per_unit >= 4 else 2
@@ -584,14 +624,24 @@ def apply_fsdp2_per_layer(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
                 f"dtype per group: {sorted(set(split_off))}"
             )
+    else:
+        media_sharded = []
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if layers is not None and isinstance(model, FSDPModule):
+            root_ahead: list[FSDPModule] = []
+            if isinstance(embed_backbone, FSDPModule):
+                root_ahead.append(embed_backbone)
+            if unit_heads and isinstance(unit_heads[0], FSDPModule):
+                root_ahead.append(unit_heads[0])
+            if root_ahead:
+                model.set_modules_to_forward_prefetch(root_ahead)
 
     if config_declares_multimodality(getattr(model, "config", None)):
-        for module in {embed_backbone, model}:
+        for module in {embed_backbone, model, *media_sharded}:
             _agree_grad_presence_before_reducing(module)
     return sharded
 
@@ -772,8 +822,50 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
     (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
     invalidate_gemma4_cudagraphs(model)
+    clear_precomputed_l2_norm_sq()
+    for group in fsdp2_param_groups(model):
+        if group._all_gather_result is not None:
+            group.wait_for_unshard()
     for module in fsdp2_modules(model):
         module.reshard()
+
+
+def install_root_rs_grad_norm_overlap(model: nn.Module, expert_params: Sequence[nn.Parameter]) -> bool:
+    """Overlap expert squared L2 grad-norm on the current stream with root FSDP2 ReduceScatter on its comm stream."""
+    if not (torch.cuda.is_available() and env_flag("HALO_OVERLAP_RS_GRAD_NORM", True)):
+        return False
+    if torch.are_deterministic_algorithms_enabled():
+        return False
+    if not isinstance(model, FSDPModule):
+        return False
+    root_group = model._get_fsdp_state()._fsdp_param_group
+    if root_group is None:
+        return False
+    tracked = tuple(p for p in expert_params if p is not None and p.requires_grad)
+    if not tracked or getattr(root_group, "_halo_rs_grad_norm_hooked", False):
+        return False
+    orig_post_backward = root_group.post_backward
+
+    def _post_backward_with_expert_l2(*unused) -> None:
+        should_overlap = (
+            root_group.reduce_grads
+            and root_group.is_unsharded
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+        orig_post_backward(*unused)
+        if not should_overlap:
+            return
+        rs_state = getattr(root_group.comm_ctx, "reduce_scatter_state", None)
+        if rs_state is None:
+            return
+        grads = [p.grad for p in tracked if p.grad is not None and p.grad.is_cuda]
+        if len(grads) == len(tracked):
+            clear_precomputed_l2_norm_sq(grads[0].device)
+            precompute_l2_norm_sq(grads, device=grads[0].device)
+
+    root_group.post_backward = _post_backward_with_expert_l2
+    root_group._halo_rs_grad_norm_hooked = True
+    return True
 
 
 def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:

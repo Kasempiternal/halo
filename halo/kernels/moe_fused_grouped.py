@@ -461,6 +461,70 @@ def _gather_rows_bounded_split_kernel(
             row += step
 
 
+@triton.jit(do_not_specialize=["n_cap", "in_stride", "out_stride", "grid_r"])
+def _gather_rows_bounded_2d_cs_kernel(
+    src_ptr,
+    idx_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_cap,
+    in_stride,
+    out_stride,
+    grid_r,
+    BLOCK_H: tl.constexpr,
+):
+    """2D-tiled exact-width L2-streaming gather (no masked lanes when ``HIDDEN % 256 == 0``)."""
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    step = grid_r.to(tl.int64)
+    limit = tl.minimum(tl.load(n_valid_ptr).to(tl.int64), n_cap.to(tl.int64))
+    in_stride = tl.multiple_of(in_stride, 8)
+    out_stride = tl.multiple_of(out_stride, 8)
+    cols = pid_c * BLOCK_H + tl.arange(0, BLOCK_H)
+    row = pid_r
+    while row < limit:
+        src_row = tl.load(idx_ptr + row).to(tl.int64)
+        vals = tl.load(src_ptr + src_row * in_stride + cols, cache_modifier=".ca")
+        tl.store(out_ptr + row * out_stride + cols, vals, cache_modifier=".cs")
+        row += step
+
+
+@triton.jit(do_not_specialize=["n_cap", "n_half", "in0_stride", "in1_stride", "out_stride", "grid_r"])
+def _gather_rows_bounded_split_2d_cs_kernel(
+    src0_ptr,
+    src1_ptr,
+    idx_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_cap,
+    n_half,
+    in0_stride,
+    in1_stride,
+    out_stride,
+    grid_r,
+    BLOCK_H: tl.constexpr,
+):
+    """2D-tiled exact-width L2-streaming split gather from ``(src0, src1)`` halves."""
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    step = grid_r.to(tl.int64)
+    limit = tl.minimum(tl.load(n_valid_ptr).to(tl.int64), n_cap.to(tl.int64))
+    half = n_half.to(tl.int64)
+    in0_stride = tl.multiple_of(in0_stride, 8)
+    in1_stride = tl.multiple_of(in1_stride, 8)
+    out_stride = tl.multiple_of(out_stride, 8)
+    cols = pid_c * BLOCK_H + tl.arange(0, BLOCK_H)
+    row = pid_r
+    while row < limit:
+        src_row = tl.load(idx_ptr + row).to(tl.int64)
+        if src_row < half:
+            vals = tl.load(src0_ptr + src_row * in0_stride + cols, cache_modifier=".ca")
+        else:
+            vals = tl.load(src1_ptr + (src_row - half) * in1_stride + cols, cache_modifier=".ca")
+        tl.store(out_ptr + row * out_stride + cols, vals, cache_modifier=".cs")
+        row += step
+
+
 def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch.Tensor) -> torch.Tensor:
     n_cap = idx.shape[0]
     hidden = src.shape[1]
@@ -473,10 +537,28 @@ def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch
             out[:n_v].copy_(src.index_select(0, idx[:n_v]))
         return out
     src_c = src if src.stride(-1) == 1 else src.contiguous()
+    aligned = (src_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
+    if aligned and hidden >= 1024 and hidden % 256 == 0:
+        if n_cap > 32768:
+            grid_r, num_warps = min(n_cap, 1056), 2
+        else:
+            grid_r, num_warps = min(n_cap, 528), 4
+        _gather_rows_bounded_2d_cs_kernel[(grid_r, hidden // 256)](
+            src_c,
+            idx,
+            n_valid_ptr,
+            out,
+            n_cap,
+            src_c.stride(0),
+            out.stride(0),
+            grid_r,
+            BLOCK_H=256,
+            num_warps=num_warps,
+        )
+        return out
     block_h = min(4096, max(128, triton.next_power_of_2(hidden)))
     num_warps = 8 if block_h >= 2048 else 4
     grid_size = min(n_cap, 528)
-    aligned = (src_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
     _gather_rows_bounded_kernel[(grid_size,)](
         src_c,
         idx,
@@ -515,10 +597,31 @@ def gather_rows_bounded_split(
         return out
     src0_c = src0 if src0.stride(-1) == 1 else src0.contiguous()
     src1_c = src1 if src1.stride(-1) == 1 else src1.contiguous()
+    aligned = (src0_c.stride(0) % 8 == 0) and (src1_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
+    if aligned and hidden >= 1024 and hidden % 256 == 0:
+        if n_cap > 32768:
+            grid_r, num_warps = min(n_cap, 1056), 2
+        else:
+            grid_r, num_warps = min(n_cap, 528), 4
+        _gather_rows_bounded_split_2d_cs_kernel[(grid_r, hidden // 256)](
+            src0_c,
+            src1_c,
+            idx,
+            n_valid_ptr,
+            out,
+            n_cap,
+            n_half,
+            src0_c.stride(0),
+            src1_c.stride(0),
+            out.stride(0),
+            grid_r,
+            BLOCK_H=256,
+            num_warps=num_warps,
+        )
+        return out
     block_h = min(4096, max(128, triton.next_power_of_2(hidden)))
     num_warps = 8 if block_h >= 2048 else 4
     grid_size = min(n_cap, 528)
-    aligned = (src0_c.stride(0) % 8 == 0) and (src1_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
     _gather_rows_bounded_split_kernel[(grid_size,)](
         src0_c,
         src1_c,

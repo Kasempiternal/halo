@@ -12,6 +12,12 @@ import triton.language as tl
 from triton.language.extra.libdevice import log1p as tl_log1p
 from triton.language.extra.libdevice import tanh as tl_tanh
 
+from halo.kernels.tied_embed_grad import (
+    is_tied_embed_weight_registered,
+    tied_embed_weight_key,
+    try_stash_tied_lm_head_grad,
+)
+
 LABEL_IGNORE_INDEX = -100
 
 # Tuned defaults for Hopper H100/H200 (V=262144, H=2816); updated dynamically by tuning or explicit args.
@@ -719,29 +725,39 @@ def _available_cuda_bytes(device: torch.device | None = None) -> int:
 
 
 def _chunk_rows(
-    n_valid: int, chunk_size: int | None, vocab_size: int, element_size: int, reserve_bytes: int = 0
+    n_valid: int,
+    chunk_size: int | None,
+    vocab_size: int,
+    element_size: int,
+    reserve_bytes: int = 0,
+    avail_bytes: int | None = None,
 ) -> int:
     if chunk_size is not None and chunk_size > 0:
         return min(n_valid, int(chunk_size))
     budget_bytes = 2 * 1024 * 1024 * 1024
     if torch.cuda.is_available():
-        free_bytes = _available_cuda_bytes()
+        free_bytes = _available_cuda_bytes() if avail_bytes is None else avail_bytes
         avail = max(0, free_bytes - reserve_bytes)
         if avail < _TIGHT_VRAM_BYTES:
             budget_bytes = max(256 * 1024 * 1024, min(budget_bytes, avail // 3))
+        elif avail >= 16 * 1024 * 1024 * 1024:
+            # Plenty of H200 VRAM headroom: avoid 2-chunk addmm splits on ~4k-6k valid tokens (1024x6).
+            budget_bytes = 3 * 1024 * 1024 * 1024 + 512 * 1024 * 1024
     max_rows = max(128, budget_bytes // max(1, vocab_size * max(1, element_size)))
     if max_rows >= 256:
-        max_rows = (max_rows // 64) * 64
+        max_rows = (max_rows // 256) * 256
     return min(n_valid, max_rows)
 
 
-def _select_backend(backend: str, n_valid: int, vocab_size: int, element_size: int) -> str:
+def _select_backend(
+    backend: str, n_valid: int, vocab_size: int, element_size: int, avail_bytes: int | None = None
+) -> str:
     if backend in ("chunked", "cce_exact"):
         return backend
     if backend != "auto":
         raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'chunked', or 'cce_exact'.")
     if torch.cuda.is_available():
-        free_bytes = _available_cuda_bytes()
+        free_bytes = _available_cuda_bytes() if avail_bytes is None else avail_bytes
         min_chunk_bytes = min(n_valid, 512) * vocab_size * element_size
         if free_bytes < min_chunk_bytes + 512 * 1024 * 1024:
             return "cce_exact"
@@ -909,7 +925,8 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
         cap_val = float(softcap) if has_softcap else 1.0
         inv_cap_val = 1.0 / cap_val
 
-        chosen_backend = _select_backend(backend, n_valid, vocab_size, h_valid.element_size())
+        avail_bytes = _available_cuda_bytes(device) if device.type == "cuda" else None
+        chosen_backend = _select_backend(backend, n_valid, vocab_size, h_valid.element_size(), avail_bytes=avail_bytes)
         needs_dh_valid = needs_h or needs_norm_w
         empty = hidden.new_empty(0)
 
@@ -1001,8 +1018,26 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
         else:
             accum_dtype = dw_accum_dtype if dw_accum_dtype is not None else weight.dtype
             dw_bytes = vocab_size * H * (4 if accum_dtype == torch.float32 else 2) if needs_w else 0
-            chunk = _chunk_rows(n_valid, chunk_size, vocab_size, h_valid.element_size(), reserve_bytes=dw_bytes)
-            dh_valid = torch.empty((n_valid, H), device=device, dtype=weight.dtype) if needs_dh_valid else None
+            chunk = _chunk_rows(
+                n_valid,
+                chunk_size,
+                vocab_size,
+                h_valid.element_size(),
+                reserve_bytes=dw_bytes,
+                avail_bytes=avail_bytes,
+            )
+            # Bucket M to multiples of 128 on large batches (n_valid >= 2048) so cuBLASLt caches plans across
+            # variable-completion steps; keep tight align-8 on small batches (1024x1) to avoid wasted GEMM FLOPs.
+            pad_mult = 128 if n_valid >= 2048 else 8
+            align_pad = h_valid.is_cuda and (chunk % pad_mult == 0 or chunk >= n_valid)
+            n_pad = ((n_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else n_valid
+            if n_pad > n_valid:
+                h_padded = torch.zeros((n_pad, H), device=device, dtype=weight.dtype)
+                h_padded[:n_valid].copy_(h_valid)
+                h_proj_buf = h_padded
+            else:
+                h_proj_buf = h_valid
+            dh_valid = torch.empty((n_pad, H), device=device, dtype=weight.dtype) if needs_dh_valid else None
             dw = None
 
             loss_sum = hidden.new_zeros((), dtype=torch.float32)
@@ -1010,21 +1045,23 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
             inv_denom_arg = inv_denom_t if has_inv_denom_ptr else empty
 
             for start in range(0, n_valid, chunk):
-                end = min(start + chunk, n_valid)
-                hc = h_valid[start:end]
-                tc = t_valid[start:end]
-                rows = end - start
+                end_valid = min(start + chunk, n_valid)
+                rows_valid = end_valid - start
+                rows_pad = ((rows_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else rows_valid
+                end_pad = start + rows_pad
+                hc = h_proj_buf[start:end_pad]
+                tc = t_valid[start:end_valid]
 
                 logits_c = torch.matmul(hc, weight.t())
-                row_loss = torch.empty((rows,), device=device, dtype=torch.float32)
-                row_correct = torch.empty((rows,), device=device, dtype=torch.int32)
-                _softcap_ce_inplace_kernel[(rows,)](
+                row_loss = torch.empty((rows_valid,), device=device, dtype=torch.float32)
+                row_correct = torch.empty((rows_valid,), device=device, dtype=torch.int32)
+                _softcap_ce_inplace_kernel[(rows_valid,)](
                     logits_c,
                     tc,
                     row_loss,
                     row_correct,
                     inv_denom_arg,
-                    rows,
+                    rows_valid,
                     vocab_size,
                     logits_c.stride(0),
                     scale_val,
@@ -1037,11 +1074,13 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                     BLOCK_SIZE=ce_block_size,
                     num_warps=ce_num_warps,
                 )
+                if rows_pad > rows_valid:
+                    logits_c[rows_valid:].zero_()
                 loss_sum = loss_sum + row_loss.sum()
                 correct_sum = correct_sum + row_correct.sum()
 
                 if needs_dh_valid:
-                    torch.matmul(logits_c, weight, out=dh_valid[start:end])
+                    torch.matmul(logits_c, weight, out=dh_valid[start:end_pad])
                 if needs_w:
                     if dw is None:
                         if accum_dtype == weight.dtype:
@@ -1056,10 +1095,11 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
 
             loss = loss_sum * inv_denom_t if has_inv_denom_ptr else loss_sum * inv_denom_scalar
             acc = correct_sum.float() / float(n_valid)
+            dh_out = dh_valid[:n_valid] if needs_dh_valid and dh_valid is not None else empty
 
             ctx.save_for_backward(
                 valid_idx_t,
-                dh_valid if needs_dh_valid else empty,
+                dh_out,
                 dw if needs_w else empty,
                 rstd,
                 h3 if apply_norm else empty,
@@ -1082,6 +1122,9 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
         ctx.has_norm_w = has_norm_w
         ctx.n_valid = n_valid
         ctx.seq_valid = seq_valid
+        ctx.tied_w_key = (
+            tied_embed_weight_key(weight) if (needs_w and is_tied_embed_weight_registered(weight)) else None
+        )
         ctx.mark_non_differentiable(acc)
         return loss, acc
 
@@ -1200,6 +1243,9 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                     BLOCK_SIZE=_SCALE_CAST_BLOCK_SIZE,
                     num_warps=8,
                 )
+            tied_w_key = getattr(ctx, "tied_w_key", None)
+            if tied_w_key is not None and grad_w is not None and try_stash_tied_lm_head_grad(tied_w_key, grad_w):
+                grad_w = None
 
         if ctx.needs_h or ctx.needs_norm_w:
             if ctx.apply_norm:

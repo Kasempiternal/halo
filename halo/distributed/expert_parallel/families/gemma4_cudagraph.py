@@ -17,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend
 from halo.env import env_flag, env_non_negative_int
+from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq
 from halo.models.attention.sdpa_flex_sliding import STATIC_SLIDING_CAUSAL_ATTR
 from halo.models.families.gemma4_cudagraph import register_gemma4_cudagraph_runner_factory
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -136,6 +137,7 @@ class _Gemma4UnitGraphRunner:
 
     def invalidate(self) -> None:
         """Restore FSDP2 free hooks, release pinned graphs/mempool, and unpin EP2 equal-len state."""
+        clear_precomputed_l2_norm_sq()
         for backend in self._ep_backends:
             backend.set_captured_equal_len(None)
         self._ep_backends.clear()
@@ -408,6 +410,7 @@ class _Gemma4UnitGraphRunner:
         hidden_states: torch.Tensor,
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
+        clear_precomputed_l2_norm_sq(hidden_states.device)
         units = self._units
         for lt, (cos, sin) in position_embeddings.items():
             sc, ss = self._static_pos_emb[lt]
@@ -431,7 +434,8 @@ class _Gemma4UnitGraphRunner:
         for idx, unit in enumerate(units):
             if idx == 0:
                 unit.group._training_state = TrainingState.FORWARD
-                unit.group.unshard()
+                if not unit.group.is_unsharded and unit.group._all_gather_result is None:
+                    unit.group.unshard()
             unit.group.wait_for_unshard()
             if (
                 unit.trainable_fsdp_params
@@ -441,7 +445,7 @@ class _Gemma4UnitGraphRunner:
             if idx + 1 < n_units:
                 nxt = units[idx + 1]
                 nxt.group._training_state = TrainingState.FORWARD
-                nxt.group.unshard(async_op=True)
+                nxt.group.unshard(async_op=False)
             h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
             unit.group._training_state = TrainingState.IDLE
         self._in_flight_out = weakref.ref(h)

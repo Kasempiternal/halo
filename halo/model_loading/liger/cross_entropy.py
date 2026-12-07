@@ -192,7 +192,8 @@ def _finish_async_valid_idx_d2h(
     n_valid = idx_cpu.numel()
     if n_valid == 0:
         return torch.empty((0,), device=device, dtype=torch.long)
-    out_pool = _valid_idx_out_slots.setdefault(dev_idx, [])
+    out_dev_idx = 0 if device.index is None else device.index
+    out_pool = _valid_idx_out_slots.setdefault(out_dev_idx, [])
     chosen = None
     for i, entry in enumerate(out_pool):
         if entry[0] is None or entry[0].query():

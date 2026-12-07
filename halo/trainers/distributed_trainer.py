@@ -20,6 +20,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
 from halo.distributed.fsdp import (
     begin_fsdp2_step_modality_check,
     end_fsdp2_step_modality_check,
+    install_root_rs_grad_norm_overlap,
     reshard_fsdp2_modules,
 )
 from halo.distributed.parallelism_rules import (
@@ -744,6 +745,16 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        ep_layers = self._ep_layers()
+        if self._fsdp_wrapped and ep_layers:
+            expert_params = [
+                param
+                for layer in ep_layers
+                if not layer.ep_config.experts_fsdp_managed
+                for _name, param in layer.expert_named_params()
+                if param is not None and param.requires_grad
+            ]
+            install_root_rs_grad_norm_overlap(self.model, expert_params)
         _ensure_fast_model_train(self.model)
         return self.optimizer
 

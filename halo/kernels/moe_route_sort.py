@@ -14,6 +14,7 @@ from halo.kernels.moe_permute import build_inv_map
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
+_STATIC_BLOCK_SLOTS = 256
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
@@ -293,26 +294,52 @@ def _place_static_cap_kernel(
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
     WRITE_EXPERT: tl.constexpr = True,
+    INT32_SORT: tl.constexpr = False,
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    key = tl.where(local, expert, n_local).to(tl.int64)
-    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
-    s_key = packed >> LANE_BITS
-    s_lane = packed - (s_key << LANE_BITS)
-    s_local = s_key < n_local
-    shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
-    s_dest = tl.where(s_local, shift + lane, n_cap)
-    s_row = pid * ROWS + s_lane // K_PAD
-    s_slot = s_row * TOP_K + s_lane % K_PAD
-    tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
-    tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
-    if WRITE_EXPERT:
-        tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
-    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
-    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+    if INT32_SORT:
+        lane32 = lane.to(tl.int32)
+        key32 = tl.where(local, expert, n_local).to(tl.int32)
+        packed32 = tl.sort((key32 << LANE_BITS) | lane32)
+        s_key32 = packed32 >> LANE_BITS
+        s_lane32 = packed32 - (s_key32 << LANE_BITS)
+        s_local = s_key32 < n_local
+        shift32 = tl.load(shift_ptr + pid * E_PAD + s_key32.to(tl.int64), mask=s_local, other=0).to(tl.int32)
+        s_dest32 = tl.where(s_local, shift32 + lane32, n_cap.to(tl.int32))
+        s_dest = s_dest32.to(tl.int64)
+        s_row = pid * ROWS + (s_lane32 // K_PAD).to(tl.int64)
+        s_slot = s_row * TOP_K + (s_lane32 % K_PAD).to(tl.int64)
+        tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
+        tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
+        if WRITE_EXPERT:
+            tl.store(sorted_expert_ptr + s_dest, s_key32.to(tl.int64), mask=s_local)
+        dest32 = tl.sort((s_lane32 << (31 - LANE_BITS)) | s_dest32) - (lane32 << (31 - LANE_BITS))
+        tl.store(dest_ptr + slot, dest32, mask=exists)
+        row_dest32 = tl.sort(tl.reshape(dest32, ROWS, K_PAD), dim=1)
+        tl.store(
+            inv_map_ptr + tl.reshape(slot, ROWS, K_PAD),
+            row_dest32.to(tl.int64),
+            mask=tl.reshape(exists, ROWS, K_PAD),
+        )
+    else:
+        key = tl.where(local, expert, n_local).to(tl.int64)
+        packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+        s_key = packed >> LANE_BITS
+        s_lane = packed - (s_key << LANE_BITS)
+        s_local = s_key < n_local
+        shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
+        s_dest = tl.where(s_local, shift + lane, n_cap)
+        s_row = pid * ROWS + s_lane // K_PAD
+        s_slot = s_row * TOP_K + s_lane % K_PAD
+        tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
+        tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
+        if WRITE_EXPERT:
+            tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
+        dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+        tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+        row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+        tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
 class _StaticCapCountingSort(torch.autograd.Function):
@@ -378,9 +405,12 @@ def sort_routing_static_cap_raw(
         return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
     k_pad = triton.next_power_of_2(top_k)
-    rows = _BLOCK_SLOTS // k_pad
+    block_slots = max(_STATIC_BLOCK_SLOTS, k_pad)
+    lane_bits = (block_slots - 1).bit_length()
+    rows = block_slots // k_pad
     e_pad = triton.next_power_of_2(num_local_experts)
     n_blocks = triton.cdiv(n_rows, rows)
+    use_int32_sort = (num_local_experts < (1 << (31 - lane_bits))) and (n_cap < (1 << (31 - lane_bits)))
     experts_c, weights_c = experts.contiguous(), weights.contiguous()
     hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
     shift = torch.empty_like(hist)
@@ -412,8 +442,9 @@ def sort_routing_static_cap_raw(
             n_rows,
             num_local_experts,
             n_cap,
-            LANE_BITS=_LANE_BITS,
+            LANE_BITS=lane_bits,
             WRITE_EXPERT=need_expert_ids,
+            INT32_SORT=use_int32_sort,
             **block,
         )
     else:

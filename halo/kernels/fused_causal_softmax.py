@@ -242,11 +242,73 @@ def _cast_probs_bf16_causal_kernel(
         cols = off + tl.arange(0, BLOCK_N)
         in_kv = cols < kv_len
         if off < valid_len:
-            m = cols < valid_len
+            m = (cols < valid_len) & in_kv
             p = tl.load(p_row + cols, mask=m, other=0.0)
             tl.store(out_row + cols, p.to(out_dtype), mask=in_kv)
         else:
             tl.store(out_row + cols, zeros, mask=in_kv)
+
+
+@triton.jit(do_not_specialize=["q_len", "kv_len", "stride_sr", "stride_pr", "stride_p32r", "scale"])
+def _causal_softmax_2pass_exact_kernel(
+    scores_ptr,
+    probs_low_ptr,
+    probs_fp32_ptr,
+    q_len,
+    kv_len,
+    stride_sr,
+    stride_pr,
+    stride_p32r,
+    scale,
+    HAS_SCALE: tl.constexpr,
+    SAVE_FP32: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Two-pass tiled IEEE-expf causal softmax fusing scale, mask, softmax, and bf16 cast without register spills."""
+    row_id = tl.program_id(0).to(tl.int64)
+    q_pos = row_id % q_len
+    valid_len = q_pos + 1
+    s_row = scores_ptr + row_id * stride_sr
+    pl_row = probs_low_ptr + row_id * stride_pr
+    if SAVE_FP32:
+        pf_row = probs_fp32_ptr + row_id * stride_p32r
+
+    m_i = -float("inf")
+    l_i = 0.0
+    for off in range(0, kv_len, BLOCK_N):
+        if off < valid_len:
+            cols = off + tl.arange(0, BLOCK_N)
+            m = (cols < valid_len) & (cols < kv_len)
+            x = tl.load(s_row + cols, mask=m, other=-float("inf"))
+            if HAS_SCALE:
+                x = x * scale
+            x = tl.where(m, x, -float("inf"))
+            blk_max = tl.max(x, axis=0)
+            new_m = tl.maximum(m_i, blk_max)
+            l_i = l_i * tl_exp(m_i - new_m) + tl.sum(tl.where(m, tl_exp(x - new_m), 0.0), axis=0)
+            m_i = new_m
+
+    inv_l = tl.div_rn(1.0, l_i)
+    low_dtype = probs_low_ptr.dtype.element_ty
+    zeros_l = tl.zeros((BLOCK_N,), dtype=low_dtype)
+    zeros_f = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+    for off in range(0, kv_len, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        in_kv = cols < kv_len
+        if off < valid_len:
+            m = (cols < valid_len) & in_kv
+            x = tl.load(s_row + cols, mask=m, other=-float("inf"))
+            if HAS_SCALE:
+                x = x * scale
+            p = tl.where(m, tl_exp(x - m_i) * inv_l, 0.0)
+            tl.store(pl_row + cols, p.to(low_dtype), mask=in_kv)
+            if SAVE_FP32:
+                tl.store(pf_row + cols, p, mask=in_kv)
+        else:
+            tl.store(pl_row + cols, zeros_l, mask=in_kv)
+            if SAVE_FP32:
+                tl.store(pf_row + cols, zeros_f, mask=in_kv)
 
 
 _exact_triu_cache: dict[tuple[int, int, int], torch.Tensor] = {}
@@ -345,7 +407,7 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
                     num_warps=warps,
                 )
             else:
-                _causal_softmax_fwd_tiled_kernel[(n_rows,)](
+                _causal_softmax_2pass_exact_kernel[(n_rows,)](
                     scores,
                     probs_low,
                     probs_fp32,
@@ -357,7 +419,7 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
                     float(scaling),
                     HAS_SCALE=(scaling != 1.0),
                     SAVE_FP32=save_fp32,
-                    BLOCK_N=2048,
+                    BLOCK_N=1024,
                     num_warps=8,
                 )
             del scores

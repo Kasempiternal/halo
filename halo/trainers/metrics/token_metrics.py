@@ -10,9 +10,10 @@ from typing import Any
 
 import torch
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 from halo.trainers.metrics.world_metrics import world_sums
 
 logger = logging.getLogger(__name__)
@@ -189,11 +190,69 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
-        wait_sum = self._sum_input_tokens(self._data_wait_seconds)
-        self._data_wait_seconds = 0.0
-        data_wait = (
-            wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
+        control = getattr(self, "control", None)
+        state = getattr(self, "state", None)
+        tr_loss = getattr(self, "_tr_loss", None)
+        can_coalesce = (
+            env_flag("HALO_COALESCE_STEP_LOG_SYNC", True)
+            and self.args.include_num_input_tokens_seen == "all"
+            and is_multi_rank_run()
+            and control is not None
+            and control.should_log
+            and not control.should_evaluate
+            and state is not None
+            and state.global_step > getattr(self, "_globalstep_last_logged", -1)
+            and getattr(self, "_pp_runner", None) is None
+            and isinstance(tr_loss, torch.Tensor)
+            and tr_loss.ndim == 0
         )
+        if can_coalesce:
+            unmasked_accum = getattr(self, "_local_unmasked_token_accum", None)
+            wm = None
+            wm_prepared = None
+            loss_metrics = getattr(self, "_loss_metrics", None)
+            if (
+                isinstance(loss_metrics, dict)
+                and getattr(self, "RECORDS_LOSS_METRICS", False)
+                and getattr(getattr(self, "model", None), "training", False)
+            ):
+                wm = loss_metrics.get("train")
+                if wm is not None:
+                    wm_prepared = wm.prepare_sum_only_layout()
+            payload: list = [
+                self._unsummed_input_tokens,
+                self._data_wait_seconds,
+                0 if unmasked_accum is None else unmasked_accum,
+                self.current_flos,
+                tr_loss,
+            ]
+            if wm_prepared is not None:
+                payload.extend(wm_prepared[1])
+            reduced = world_sums(payload)
+            self.state.num_input_tokens_seen += int(reduced[0])
+            self._unsummed_input_tokens = 0
+            self._data_wait_seconds = 0.0
+            self._local_unmasked_token_accum = None
+            self.current_flos = 0
+            world_size = get_global_world_size()
+            data_wait = reduced[1] / world_size
+            wm_world = None
+            if wm is not None and wm_prepared is not None:
+                wm_world = wm.finish_sum_only_layout(wm_prepared[0], reduced[5:], wm_prepared[2])
+            self._coalesced_step_log = {
+                "step": state.global_step,
+                "tr_loss_mean": reduced[4] / world_size,
+                "output_tokens": int(reduced[2]),
+                "flos": reduced[3],
+                "tokens_consumed": False,
+                "wm_world": wm_world,
+            }
+        else:
+            wait_sum = self._sum_input_tokens(self._data_wait_seconds)
+            self._data_wait_seconds = 0.0
+            data_wait = (
+                wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
+            )
         accum = getattr(self, "_local_attention_work_accum", None)
         if accum is None:
             return 0.0, 0, data_wait
@@ -225,6 +284,24 @@ class TokenMetricsMixin:
     def _drain_token_counts(self):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
         rank contributes, so sequence-level trainers log nothing."""
+        bundle = getattr(self, "_coalesced_step_log", None)
+        state = getattr(self, "state", None)
+        if (
+            bundle is not None
+            and state is not None
+            and bundle["step"] == state.global_step
+            and not bundle["tokens_consumed"]
+            and self._unsummed_input_tokens == 0
+            and self._local_unmasked_token_accum is None
+            and self.current_flos == 0
+        ):
+            bundle["tokens_consumed"] = True
+            self.state.total_flos += bundle["flos"]
+            output_tokens = int(bundle["output_tokens"]) // self.parallelism_config.non_dp_replication_factor
+            previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
+            if previous is not None or output_tokens > 0:
+                self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+            return
         accum = getattr(self, "_local_unmasked_token_accum", None)
         input_tokens, output_tokens, flos = world_sums(
             [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]

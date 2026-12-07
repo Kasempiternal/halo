@@ -89,8 +89,8 @@ def _probe_fixed_config_invoker(gemm_tuned: Any, gemm_out: Any, gemm_config_cls:
 
 
 @functools.lru_cache(maxsize=1)
-def _load_quack() -> tuple[Any, Any, Any | None] | None:
-    """Return ``(gemm_fn, GemmConfig, fixed_cfg_invoker)`` on SM90 Hopper, else ``None``."""
+def _load_quack() -> tuple[Any, Any, Any | None, bool] | None:
+    """Return ``(gemm_fn, GemmConfig, fixed_cfg_invoker, supports_alpha)`` on SM90 Hopper, else ``None``."""
     if not (torch.cuda.is_available() and is_hopper_gpu()):
         return None
     try:
@@ -103,7 +103,18 @@ def _load_quack() -> tuple[Any, Any, Any | None] | None:
     except Exception:
         return None
     invoker = _probe_fixed_config_invoker(gemm_tuned, gemm_out, gemm_config_cls)
-    return gemm_fn, gemm_config_cls, invoker
+    supports_alpha = False
+    try:
+        dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        a_k = torch.zeros((16, 64), device=dev, dtype=torch.bfloat16).transpose(-2, -1)
+        b_k = torch.zeros((16, 64), device=dev, dtype=torch.bfloat16)
+        out_k = torch.empty((1, 64, 64), device=dev, dtype=torch.bfloat16)
+        cu = torch.tensor([0, 16], device=dev, dtype=torch.int32)
+        gemm_fn(a_k, b_k, out=out_k, cu_seqlens_k=cu, dynamic_scheduler=True, alpha=0.5, tuned=False)
+        supports_alpha = True
+    except Exception:
+        supports_alpha = False
+    return gemm_fn, gemm_config_cls, invoker, supports_alpha
 
 
 def _sm90_small_m_config(gemm_config_cls: Any) -> Any:
@@ -150,14 +161,18 @@ def quack_grouped_mm(
     *,
     transpose_a: bool = False,
     cu_seqlens: torch.Tensor | None = None,
+    alpha: float = 1.0,
 ) -> torch.Tensor:
     """Bit-exact Hopper SM90 WGMMA+TMA grouped GEMM matching ``F.grouped_mm`` with automatic fallback."""
     if not can_use_quack_grouped_mm(a, b, transpose_a=transpose_a):
-        return F.grouped_mm(a.transpose(-2, -1) if transpose_a else a, b, offs=offs)
+        out = F.grouped_mm(a.transpose(-2, -1) if transpose_a else a, b, offs=offs)
+        if alpha != 1.0:
+            out.mul_(alpha)
+        return out
 
     loaded = _load_quack()
     assert loaded is not None
-    gemm_fn, gemm_config_cls, fixed_invoker = loaded
+    gemm_fn, gemm_config_cls, fixed_invoker, supports_alpha = loaded
     cu = cu_seqlens if cu_seqlens is not None else F.pad(offs, (1, 0))
     a_op = a.transpose(-2, -1) if transpose_a else a
 
@@ -166,15 +181,25 @@ def quack_grouped_mm(
         m_dim = a_op.shape[0]
         n_dim = b.shape[1]
         out = torch.empty((n_groups, m_dim, n_dim), device=a.device, dtype=a.dtype)
-        return gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, tuned=False)
+        if alpha != 1.0 and supports_alpha:
+            return gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, alpha=float(alpha), tuned=False)
+        res = gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, tuned=False)
+        if alpha != 1.0:
+            res.mul_(alpha)
+        return res
 
     m_dim = a_op.shape[0]
     n_dim = b.shape[2]
     out = torch.empty((m_dim, n_dim), device=a.device, dtype=a.dtype)
-    if fixed_invoker is not None and m_dim <= 16384 and env_flag("HALO_QUACK_FIXED_SMALL_M", True):
+    if alpha == 1.0 and fixed_invoker is not None and m_dim <= 16384 and env_flag("HALO_QUACK_FIXED_SMALL_M", True):
         fixed_invoker(a_op, b, out, cu, False, _sm90_small_m_config(gemm_config_cls))
         return out
-    return gemm_fn(a_op, b, out=out, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
+    if alpha != 1.0 and supports_alpha:
+        return gemm_fn(a_op, b, out=out, cu_seqlens_m=cu, dynamic_scheduler=False, alpha=float(alpha), tuned=False)
+    res = gemm_fn(a_op, b, out=out, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
+    if alpha != 1.0:
+        res.mul_(alpha)
+    return res
 
 
 def warm_quack_grouped_mm_kernels(
@@ -186,7 +211,7 @@ def warm_quack_grouped_mm_kernels(
     loaded = _load_quack()
     if loaded is None:
         return
-    gemm_fn, _, _ = loaded
+    gemm_fn, _, _, supports_alpha = loaded
     n_rows = 4 * num_experts
     offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * 4
     cu = F.pad(offs, (1, 0))
@@ -203,6 +228,8 @@ def warm_quack_grouped_mm_kernels(
     quack_grouped_mm(dgu, w_gu.transpose(-2, -1), offs, cu_seqlens=cu)
     quack_grouped_mm(act, x, offs, transpose_a=True, cu_seqlens=cu)
     quack_grouped_mm(x, dgu, offs, transpose_a=True, cu_seqlens=cu)
+    if supports_alpha:
+        quack_grouped_mm(x, dgu, offs, transpose_a=True, cu_seqlens=cu, alpha=0.5)
     # Warm large-M (>16384) varlen-M tuned=False path on tiny tensor to avoid mid-run JIT
     out_gu = torch.empty((n_rows, 2 * width), device=device, dtype=dtype)
     out_dn = torch.empty((n_rows, hidden), device=device, dtype=dtype)

@@ -27,8 +27,11 @@ from halo.kernels.fused_glu import GluCombine
 from halo.kernels.gemma4_ptx_ops import (
     gemma4_dual_post_ffn_norms_add,
     gemma4_parallel_pre_ffn_norms,
+    gemma4_post_attn_parallel_pre_ffn,
+    gemma4_post_ffn_residual_scale,
 )
-from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
+from halo.kernels.gemma4_router import gemma4_router_topk_scale
+from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq, multi_tensor_l2_norm_sq
 from halo.kernels.masked_softcap_ce import (
     _select_backend,
     fused_masked_softcap_ce,
@@ -45,6 +48,7 @@ from halo.models.families.gemma4_cudagraph import (
     invalidate_gemma4_cudagraphs,
 )
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.parallelism import grad_sync
 
 
@@ -271,17 +275,20 @@ def test_flash_sliding_default_off_and_dispatcher_backend_selection(monkeypatch)
     assert _shape_wins_on_quack(torch.zeros((16, 704), dtype=torch.bfloat16), torch.zeros((16, 2816), dtype=torch.bfloat16), transpose_a=True)
 
     orig_layer = modeling_gemma4.Gemma4TextDecoderLayer.forward
+    orig_attn = modeling_gemma4.Gemma4TextAttention.forward
     orig_model = modeling_gemma4.Gemma4TextModel.forward
     orig_comp = modeling_gemma4.Gemma4Model.forward
     try:
         gemma4_family.apply_gemma4_patches()
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, gemma4_family._PATCHED_LAYER_ATTR, False)
+        assert getattr(modeling_gemma4.Gemma4TextAttention.forward, gemma4_family._PATCHED_ATTN_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4TextModel.forward, gemma4_family._PATCHED_MODEL_ATTR, False)
         assert getattr(modeling_gemma4.Gemma4Model.forward, gemma4_family._PATCHED_COMPOSITE_MODEL_ATTR, False)
         # Verify GradientCheckpointingLayer wrapper was re-applied by patch_layer_forward.
         assert getattr(modeling_gemma4.Gemma4TextDecoderLayer.forward, "__wrapped__", None) is not None
     finally:
         modeling_gemma4.Gemma4TextDecoderLayer.forward = orig_layer
+        modeling_gemma4.Gemma4TextAttention.forward = orig_attn
         modeling_gemma4.Gemma4TextModel.forward = orig_model
         modeling_gemma4.Gemma4Model.forward = orig_comp
 
@@ -529,6 +536,66 @@ def test_wave11_split_gather_and_ptx_ops():
     v = torch.randn((1, 2, 8, 16), dtype=torch.float32, requires_grad=True)
     o_ref = fused_causal_matmul_global_attention(q, k, v, 0.5, save_fp32=True, exact_fwd=True)
     assert o_ref.shape == (1, 8, 4, 16)
+
+
+def test_wave12_13_router_post_ffn_grad_norm_and_world_metrics_layout():
+    torch.manual_seed(12)
+
+    # 1. Fused router CPU fallback matches exact softmax + topk + renorm + per_expert_scale.
+    scores = torch.randn((8, 16), dtype=torch.bfloat16, requires_grad=True)
+    scale = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    w_out, idx_out = gemma4_router_topk_scale(scores, scale, 4)
+    probs = F.softmax(scores, dim=-1, dtype=torch.float32)
+    w_ref, idx_ref = torch.topk(probs, k=4, dim=-1)
+    w_ref = (w_ref / w_ref.sum(dim=-1, keepdim=True)) * scale[idx_ref]
+    assert torch.equal(idx_out, idx_ref)
+    torch.testing.assert_close(w_out, w_ref)
+
+    # 2. Full post-FFN dual+outer RMSNorm + residual + layer_scalar CPU fallback matches bit-for-bit.
+    a = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    res = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    wp = torch.randn((16,), dtype=torch.bfloat16, requires_grad=True)
+    sc = torch.tensor([0.75], dtype=torch.bfloat16, requires_grad=True)
+    y = gemma4_post_ffn_residual_scale(a, b, res, w1, w2, wp, sc, 1e-6)
+    y_ref = (res + F.rms_norm(F.rms_norm(a, (16,), w1, 1e-6) + F.rms_norm(b, (16,), w2, 1e-6), (16,), wp, 1e-6)) * sc
+    assert torch.equal(y, y_ref)
+
+    rm, hm, he, hr = gemma4_post_attn_parallel_pre_ffn(a, res, wp, w1, w2, w1, 1e-6, 16**-0.5)
+    rm_ref = res + F.rms_norm(a, (16,), wp, 1e-6)
+    assert torch.equal(rm, rm_ref)
+    assert torch.equal(hm, F.rms_norm(rm_ref.reshape(-1, 16), (16,), w1, 1e-6))
+    assert torch.equal(he, F.rms_norm(rm_ref.reshape(-1, 16), (16,), w2, 1e-6))
+    assert torch.equal(hr, F.rms_norm(rm_ref.reshape(-1, 16), (16,), None, 1e-6) * w1 * (16**-0.5))
+
+    # 3. Overlapped grad norm cache clears cleanly on CPU.
+    clear_precomputed_l2_norm_sq()
+
+    # 4. WorldMetrics coalesced sum-only layout matches flush() and preserves records on schema change.
+    wm = WorldMetrics()
+    wm.mean("loss", 2.0, 4)
+    wm.fraction("acc", 3, 4)
+    first = wm.flush()
+    assert first == {"acc": 0.75, "loss": 2.0}
+
+    wm.mean("loss", 3.0, 2)
+    wm.fraction("acc", 1, 2)
+    prepared = wm.prepare_sum_only_layout()
+    assert prepared is not None
+    layout, cols, hdr_len = prepared
+    reduced = [float(c) * 2.0 for c in cols]
+    out = wm.finish_sum_only_layout(layout, reduced, hdr_len)
+    assert out == {"acc": 0.5, "loss": 3.0}
+
+    wm.mean("loss", 4.0, 1)
+    wm.sum("extra", 5.0)
+    prep2 = wm.prepare_sum_only_layout()
+    assert prep2 is not None
+    layout2, cols2, hdr_len2 = prep2
+    assert wm.finish_sum_only_layout(layout2, [float(c) for c in cols2], hdr_len2) is None
+    assert wm.flush() == {"extra": 5.0, "loss": 4.0}
 
 
 if __name__ == "__main__":

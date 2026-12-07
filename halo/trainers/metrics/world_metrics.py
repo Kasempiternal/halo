@@ -376,6 +376,45 @@ class WorldMetrics:
             raise ValueError(f"{key} was recorded as {recorded} and as {kind}")
         records.append(values)
 
+    def prepare_sum_only_layout(
+        self, group: dist.ProcessGroup | None = None
+    ) -> tuple[Schema, list[Count], int] | None:
+        """Prepare header + summed columns for an established sum-only layout so a caller can coalesce the all-reduce."""
+        layout = self._layouts.get(group, ())
+        if not layout or any(_pooled(kind) for _, kind in layout):
+            return None
+        rank_fold = _RankFold(self._records)
+        sums, maxes = rank_fold.columns(layout)
+        if maxes:
+            return None
+        schema = _schema(self._records)
+        held = {key for key, _ in schema}
+        header: list[Count] = [
+            float(not set(schema) <= set(layout)),
+            float(bool(schema)),
+            *(float(key in held) for key, _ in layout),
+        ]
+        return layout, header + sums, len(header)
+
+    def finish_sum_only_layout(
+        self,
+        layout: Schema,
+        reduced: list[float],
+        header_len: int,
+        *,
+        key_mismatch_error: MismatchErrorFactory | None = None,
+    ) -> dict[str, float] | None:
+        """Decode a pre-reduced sum-only layout; returns ``None`` (preserving records) if any rank's schema changed."""
+        misfits, recording, *holders = reduced[:header_len]
+        if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
+            return None
+        self._records = {}
+        states = _decoded(layout, reduced[header_len:], [], holders)
+        world: dict[str, float] = {}
+        for key, (kind, state) in states.items():
+            world.update(_KINDS[kind][1](key, *state))
+        return world
+
     def flush(
         self,
         target: MutableMapping[str, list[float]] | None = None,

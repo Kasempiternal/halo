@@ -218,15 +218,23 @@ def _cached_flash_sliding_varlen_fn(preferred: str = "auto") -> tuple | None:
     return None
 
 
-def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None) -> tuple | None:
+def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None, total_tokens: int | None = None) -> tuple | None:
     raw = (env_str("HALO_FLASH_SLIDING") or "").strip().lower()
     if raw in ("fa2", "2"):
         return _cached_flash_sliding_varlen_fn("fa2")
     if raw in ("fa3", "3"):
         return _cached_flash_sliding_varlen_fn("fa3")
     if not raw:
-        # Preserve exact FlexAttention numerics on S<=4096; enable FA3 by default only on long-context S>=8192.
-        if seq_len is not None and seq_len >= 8192 and is_hopper_gpu():
+        min_tokens = env_non_negative_int("HALO_FLASH_SLIDING_MIN_TOKENS", 2048)
+        if is_hopper_gpu() and (
+            (seq_len is not None and seq_len >= 8192)
+            or (
+                seq_len is not None
+                and seq_len <= 2048
+                and total_tokens is not None
+                and total_tokens >= min_tokens
+            )
+        ):
             return _cached_flash_sliding_varlen_fn("fa3")
         return None
     if not env_flag("HALO_FLASH_SLIDING", False):
@@ -366,10 +374,15 @@ class _ExactEffFwdFA3BwdAttention(torch.autograd.Function):
         group = heads // k.shape[1]
         k_exp = k.repeat_interleave(group, dim=1) if group > 1 else k
         v_exp = v.repeat_interleave(group, dim=1) if group > 1 else v
-        bias = _cached_eff_causal_bias(seq_len, q.device, q.dtype).expand(batch, heads, seq_len, seq_len)
+        use_native_causal = env_flag("HALO_EFF_ATTN_CAUSAL", True)
+        bias = (
+            None
+            if use_native_causal
+            else _cached_eff_causal_bias(seq_len, q.device, q.dtype).expand(batch, heads, seq_len, seq_len)
+        )
         with torch.autocast(q.device.type, enabled=False):
             out, lse, _, _ = torch.ops.aten._scaled_dot_product_efficient_attention(
-                q, k_exp, v_exp, bias, True, 0.0, False, scale=scale
+                q, k_exp, v_exp, bias, True, 0.0, use_native_causal, scale=scale
             )
         out_bshd = out.transpose(1, 2).contiguous()
         ctx.save_for_backward(q, k, v, out_bshd, lse[:, :, :seq_len].contiguous())
@@ -611,7 +624,7 @@ def _matmul_global_attention(
     group = heads // kv_heads
     causal = attention_mask is None and is_causal and q_len > 1
     if causal and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
-        sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "bwd").strip().lower()
+        sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "full").strip().lower()
         if sm_mode == "bwd":
             return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=True)
         if sm_mode in ("1", "true", "yes", "on", "full"):
@@ -858,15 +871,15 @@ def flex_sliding_attention(
         and (is_causal is None or is_causal)
         and sliding_window is not None
         and sliding_window > 0
-        and query.shape[-2] > sliding_window
+        and (query.shape[-2] > sliding_window or bool(env_str("HALO_FLASH_SLIDING")) or is_hopper_gpu())
         and query.shape[-1] == value.shape[-1]
         and query.shape[-1] <= FLASH_MAX_HEAD_DIM
         and query.dtype in (torch.bfloat16, torch.float16)
         and query.shape[-2] == key.shape[-2]
     ):
-        resolved = _resolve_flash_sliding_varlen_fn(query.shape[-2])
+        resolved = _resolve_flash_sliding_varlen_fn(query.shape[-2], query.shape[0] * query.shape[-2])
         if resolved is not None:
-            if attention_mask is None:
+            if attention_mask is None or bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False)):
                 batch, _, seq, _ = query.shape
                 cu_seqlens = torch.arange(0, (batch + 1) * seq, seq, dtype=torch.int32, device=query.device)
                 documents: tuple[torch.Tensor, int] | None = (cu_seqlens, seq)

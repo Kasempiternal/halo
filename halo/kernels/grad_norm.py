@@ -19,6 +19,39 @@ _MAX_CTAS = 528
 _MAX_STAGING_SLOTS = 16
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float32})
 _staging_pool: dict[int, list[list[Any]]] = {}
+# Per CUDA device index: list of (frozenset_of_keys, sq_tensor) computed on the active compute stream.
+_precomputed_buckets: dict[int, list[tuple[frozenset[tuple[int, int, torch.dtype, int]], torch.Tensor]]] = {}
+
+
+def _tensor_key(t: torch.Tensor) -> tuple[int, int, torch.dtype, int]:
+    return (t.data_ptr(), t.numel(), t.dtype, t._version)
+
+
+def clear_precomputed_l2_norm_sq(device: torch.device | None = None) -> None:
+    """Drop any unconsumed precomputed squared-norm entries."""
+    if device is None:
+        _precomputed_buckets.clear()
+        return
+    dev_idx = 0 if device.index is None else device.index
+    _precomputed_buckets.pop(dev_idx, None)
+
+
+def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.device) -> None:
+    """Launch squared L2 norm of ``shards`` on the current CUDA stream (e.g. overlapped with async ReduceScatter)."""
+    if not (device.type == "cuda" and torch.cuda.is_available() and shards):
+        return
+    valid = [t for t in shards if t.is_cuda and t.is_contiguous() and t.dtype in _SUPPORTED_DTYPES and t.numel() > 0]
+    if not valid or len(valid) > _TABLE_SIZE:
+        return
+    dtype0 = valid[0].dtype
+    if any(t.dtype != dtype0 or t.device != device for t in valid):
+        return
+    sq = _launch_chunk_l2_sq(valid, max_ctas=_MAX_CTAS)
+    if sq is None:
+        return
+    dev_idx = 0 if device.index is None else device.index
+    keys = frozenset(_tensor_key(t) for t in valid)
+    _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
 
 
 @triton.jit(do_not_specialize=["num_tensors", "total_blocks", "grid_size"])
@@ -99,7 +132,7 @@ def _acquire_staging_slot(device: torch.device) -> list[Any]:
     return oldest
 
 
-def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor]) -> torch.Tensor | None:
+def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor], *, max_ctas: int = _MAX_CTAS) -> torch.Tensor | None:
     non_empty = [t for t in chunk if t.numel() > 0]
     if not non_empty:
         return torch.zeros((), device=chunk[0].device, dtype=torch.float32)
@@ -132,7 +165,7 @@ def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor]) -> torch.Tensor | None:
     table_np[1] = numels
     table_np[2] = offsets
     table_dev = table_host.to(device, non_blocking=True)
-    grid = min(_MAX_CTAS, total_blocks)
+    grid = min(max_ctas, total_blocks)
     partials = torch.empty((grid,), device=device, dtype=torch.float32)
     _multi_tensor_l2_sq_kernel[(grid,)](
         base,
@@ -164,15 +197,33 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
     """
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+
+    acc: torch.Tensor | None = None
+    remaining: list[torch.Tensor] = list(shards)
+    if device.type == "cuda" and _precomputed_buckets:
+        dev_idx = 0 if device.index is None else device.index
+        cached = _precomputed_buckets.pop(dev_idx, None)
+        if cached:
+            shard_keys = {_tensor_key(t): i for i, t in enumerate(remaining) if t.is_cuda and t.numel() > 0}
+            matched_indices: set[int] = set()
+            for keys, sq in cached:
+                if keys and keys.issubset(shard_keys.keys()):
+                    idxs = [shard_keys[k] for k in keys]
+                    if not (matched_indices & set(idxs)):
+                        sq_dev = sq.to(device)
+                        acc = sq_dev if acc is None else acc + sq_dev
+                        matched_indices.update(idxs)
+            if matched_indices:
+                remaining = [t for i, t in enumerate(remaining) if i not in matched_indices]
+
     grouped: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
     fallback: list[torch.Tensor] = []
-    for tensor in shards:
+    for tensor in remaining:
         if tensor.is_cuda and tensor.is_contiguous() and tensor.dtype in _SUPPORTED_DTYPES:
             grouped[(tensor.device, tensor.dtype)].append(tensor)
         else:
             fallback.append(tensor)
 
-    acc: torch.Tensor | None = None
     for tensors in grouped.values():
         for start in range(0, len(tensors), _TABLE_SIZE):
             chunk = tensors[start : start + _TABLE_SIZE]

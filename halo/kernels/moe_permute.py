@@ -93,11 +93,13 @@ def _gather_reduce_kernel(
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         if src_row < n_src:
-            vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+            vals = tl.load(
+                src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             if HAS_WEIGHT:
                 vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
             acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask, cache_modifier=".cs")
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -156,11 +158,13 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
+    w_arg = weight.contiguous() if weight is not None else src
+    inv_c = inv_map.contiguous()
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
+        w_arg,
+        inv_c,
         out,
         src.shape[0],
         hidden,

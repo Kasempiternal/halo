@@ -37,6 +37,7 @@ class NonFiniteStepGuardMixin:
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
+    _last_settled_norm: tuple[int, float] | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
     # Skipped steps of the training run and of its logging window: transformers divides the run's and a window's
@@ -139,6 +140,7 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
+        self._last_settled_norm = (step, norm)
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
 
@@ -211,10 +213,45 @@ class NonFiniteStepGuardMixin:
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
-        super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
-        self._window_loss_scale = 1.0
-        if self._globalstep_last_logged == self.state.global_step:
-            self._window_steps_skipped = 0
+        bundle = getattr(self, "_coalesced_step_log", None)
+        try:
+            settled = self._last_settled_norm
+            if settled is not None and settled[0] == self.state.global_step:
+                if args and isinstance(args[0], torch.Tensor):
+                    args = (settled[1], *args[1:])
+                elif isinstance(kwargs.get("grad_norm"), torch.Tensor):
+                    kwargs = {**kwargs, "grad_norm": settled[1]}
+            if (
+                bundle is not None
+                and control.should_log
+                and self.state.global_step > self._globalstep_last_logged
+                and bundle["step"] == self.state.global_step
+                and tr_loss is getattr(self, "_tr_loss", None)
+            ):
+                grad_norm = args[0] if len(args) >= 1 else kwargs.get("grad_norm")
+                start_time = args[5] if len(args) >= 6 else kwargs.get("start_time")
+                learning_rate = args[6] if len(args) >= 7 else kwargs.get("learning_rate")
+                logs: dict[str, float] = {}
+                tr_loss_scalar = float(bundle["tr_loss_mean"])
+                tr_loss -= tr_loss
+                logs["loss"] = tr_loss_scalar / (self.state.global_step - self._globalstep_last_logged)
+                if grad_norm is not None:
+                    logs["grad_norm"] = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+                if learning_rate is not None:
+                    logs["learning_rate"] = learning_rate
+                else:
+                    logs["learning_rate"] = self._get_learning_rate()
+                self._total_loss_scalar += tr_loss_scalar
+                self._globalstep_last_logged = self.state.global_step
+                self.store_flos()
+                self.log(logs, start_time)
+            super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
+        finally:
+            if hasattr(self, "_coalesced_step_log"):
+                self._coalesced_step_log = None
+            self._window_loss_scale = 1.0
+            if self._globalstep_last_logged == self.state.global_step:
+                self._window_steps_skipped = 0
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         if "loss" in logs:
