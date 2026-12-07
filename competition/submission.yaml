@@ -31,7 +31,7 @@ track: "opt-inkling"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Rank-factorized Hopper Triton relative attention, fused looped-MoE kernels, aligned softcapped CE, and loop-aware selective GC for Inkling-2-Mini"
+title: "Paired CUDAGraphs, circular-skew Hopper Triton relative attention, sparse router backward, tuple BlockAttnRes, aligned softcapped CE, and calibrated selective GC for Inkling-2-Mini"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
@@ -39,22 +39,27 @@ description: >-
   halo/kernels/inkling2.py, halo/kernels/softcap_cross_entropy.py, halo/kernels/fused_glu.py,
   halo/kernels/grouped_mm.py, halo/kernels/moe_permute.py, halo/models/attention/inkling2_relative_flex.py,
   halo/models/families/inkling2.py, halo/distributed/expert_parallel/families/inkling2.py, and
-  halo/optimizers/adamw_bf16.py: (1) compact rank-factorized Hopper Triton FlashAttention with fused
-  query-conditioned sinks, cached reversed rel_proj weights, two-phase far/near full-attention loops,
-  packed and left-pad masking, Q-chunking, and atomic-free d_bias backward without materializing the full
-  relative bias matrix; (2) fused Triton kernels for zero-cat scalar-register block and message attention
-  residuals, fp32-to-bf16 RMSNorm, shift-register K=4 static and dynamic causal short convolutions (without
-  saving frozen x), exact tf32x3 fp32 MessageGate, 2D-tiled head norm with BSHD-to-BHSD transpose, vectorized
-  sigmoid gating, dropout-free shared-input LoRA projections, and register-only sigmoid biased top-k routing;
-  (3) 16-aligned vocab-split masked chunked softcapped cross-entropy keeping V=200058 on SM90 WGMMA align16
-  tensor cores without materializing full [B,S,V] logits; (4) packed GluCombine.softcapped_silu on
-  EPInkling2MoELayer, skipping unused saved mat_a/mat_b in _GroupedMMFunction for frozen experts, and 128-bit
-  vectorized moe_permute loops; (5) SM90 Hopper multi-tensor AdamWBF16 launch with direct pinned host table
-  fills; and (6) moving message_input inside each loop layer checkpoint frame plus logical-call-indexed greedy
-  selective checkpointing with async pinned CPU offload fallback and kernel warmups. Achieves 2.8887x
-  (+188.87%, 1,984.8 to 5,733.3 tokens/s/GPU) geometric mean speedup across all 5 points both sides fit (up to
-  3.165x at seq 1k, batch 6) while unlocking 8k (6,582.7 tokens/s/GPU, 73.6 GiB), 16k (6,295.6 tokens/s/GPU,
-  71.1 GiB), and 32k (5,534.1 tokens/s/GPU, 70.0 GiB) SFT where base OOMs.
+  halo/optimizers/adamw_bf16.py: (1) compact rank-factorized Hopper Triton FlashAttention with circular-skewed
+  relative bias (rb_skew) and contiguous 128-bit tile loads plus LPT scheduling when rel_proj is frozen,
+  fused query-conditioned sinks (3D and 4D), flat 1D chunk backing for multi-chunk batch-greater-than-1 safety,
+  weakref-guarded reversed rel_proj cache, two-phase far/near full-attention loops, packed and left-pad masking,
+  and atomic-free d_bias backward; (2) fused Triton kernels for multi-output independent-storage block and
+  message attention residuals (fused_block_attn_res_tuple, removing unbind storage aliasing and backward cat
+  copies), fp32-to-bf16 RMSNorm, shift-register K=4 static and dynamic causal short convolutions without saving
+  frozen x, tf32x3 fp32 MessageGate (keeping bf16 gate tensor without redundant float cast), 2D-tiled head norm
+  with BSHD-to-BHSD transpose, vectorized sigmoid gating, dropout-free shared-input LoRA projections, and fused
+  tf32x3 router forward with sparse top-k fp32 backward on frozen EPInkling2MoELayer routers; (3) 16-aligned
+  vocab-split masked chunked softcapped cross-entropy keeping V=200058 on SM90 WGMMA align16 tensor cores with
+  hoisted pre-backbone valid_idx compaction; (4) packed GluCombine.softcapped_silu, skipping unused mat_a/mat_b
+  saves in _GroupedMMFunction for frozen experts, and 128-bit vectorized moe_permute loops; (5) SM90 Hopper
+  multi-tensor AdamWBF16 launch with direct pinned host table fills; and (6) paired forward/backward whole-backbone
+  CUDAGraph capture supporting both input_ids and frozen VLM inputs_embeds (up to 6144 tokens, static-key replay
+  with automatic eviction and eager fallback), single-pass fast attention mask reduction, and empirically
+  calibrated logical-call selective checkpointing (MoE ahead of attention at seq up to 4x rel_extent, full
+  attention ahead of sliding and MoE above) with async pinned CPU offload and grad-anchor safety. Achieves
+  3.5631x (+256.31%, 1,813.1 to 6,460.1 tokens/s/GPU) geometric mean speedup across all 5 points both sides fit
+  (up to 5.507x at seq 1k, batch 1) while unlocking 8k (6,441.1 tokens/s/GPU, 75.1 GiB), 16k (6,151.4
+  tokens/s/GPU, 75.4 GiB), and 32k (5,667.3 tokens/s/GPU, 72.0 GiB) SFT where base OOMs.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -92,31 +97,31 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 1984.8
-  value: 5733.3
+  baseline: 1813.1
+  value: 6460.1
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 2.8887 (+188.87%):
+    warm-up launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 3.5631 (+256.31%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
     on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat: finite_loss,
-    batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 53.6/58.8;
-    seq 1k, largest batch that fits (6) 75.5/75.3; seq 2k, batch 1 58.0/68.0; seq 2k, largest batch that fits (3) 75.5/75.3;
-    seq 4k, batch 1 66.7/75.0; seq 4k, largest batch that fits (1) 66.7/75.0; seq 8k, batch 1 -/73.6; seq 8k, largest batch
-    that fits (1) -/73.6; seq 16k, batch 1 -/71.1; seq 16k, largest batch that fits (1) -/71.1; seq 32k, batch 1 -/70.0; seq
-    32k, largest batch that fits (1) -/70.0. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 57.0/49.2;
-    seq 1k, largest batch that fits (6) 58.0/50.2; seq 2k, batch 1 56.0/50.0; seq 2k, largest batch that fits (3) 56.1/49.6;
-    seq 4k, batch 1 56.0/50.2; seq 4k, largest batch that fits (1) 56.0/50.2; seq 8k, batch 1 -/50.7; seq 8k, largest batch
-    that fits (1) -/50.7; seq 16k, batch 1 -/52.1; seq 16k, largest batch that fits (1) -/52.1; seq 32k, batch 1 -/57.5; seq
-    32k, largest batch that fits (1) -/57.5. Median seconds from launch to the start of the measured window, base/head: seq
-    1k, batch 1 60.6/50.6; seq 1k, largest batch that fits (6) 68.4/53.4; seq 2k, batch 1 60.1/51.5; seq 2k, largest batch
-    that fits (3) 66.3/53.0; seq 4k, batch 1 63.0/52.6; seq 4k, largest batch that fits (1) 63.0/52.6; seq 8k, batch 1 -/55.6;
-    seq 8k, largest batch that fits (1) -/55.6; seq 16k, batch 1 -/62.4; seq 16k, largest batch that fits (1) -/62.4; seq
-    32k, batch 1 -/81.1; seq 32k, largest batch that fits (1) -/81.1. Step-1 gradient norm, the base''s median and range and
-    the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.6; seq 1k, largest batch that fits (6)
+    batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 53.6/58.7;
+    seq 1k, largest batch that fits (6) 75.5/76.1; seq 2k, batch 1 58.0/67.9; seq 2k, largest batch that fits (3) 75.5/76.1;
+    seq 4k, batch 1 66.7/74.8; seq 4k, largest batch that fits (1) 66.7/74.8; seq 8k, batch 1 -/75.1; seq 8k, largest batch
+    that fits (1) -/75.1; seq 16k, batch 1 -/75.4; seq 16k, largest batch that fits (1) -/75.4; seq 32k, batch 1 -/72.0; seq
+    32k, largest batch that fits (1) -/72.0. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 66.6/59.2;
+    seq 1k, largest batch that fits (6) 69.6/61.5; seq 2k, batch 1 67.0/59.3; seq 2k, largest batch that fits (3) 69.0/61.5;
+    seq 4k, batch 1 68.4/59.7; seq 4k, largest batch that fits (1) 68.4/59.7; seq 8k, batch 1 -/60.4; seq 8k, largest batch
+    that fits (1) -/60.4; seq 16k, batch 1 -/62.9; seq 16k, largest batch that fits (1) -/62.9; seq 32k, batch 1 -/65.2; seq
+    32k, largest batch that fits (1) -/65.2. Median seconds from launch to the start of the measured window, base/head: seq
+    1k, batch 1 71.3/62.8; seq 1k, largest batch that fits (6) 80.2/68.6; seq 2k, batch 1 71.7/64.2; seq 2k, largest batch
+    that fits (3) 79.2/69.9; seq 4k, batch 1 75.5/66.1; seq 4k, largest batch that fits (1) 75.5/66.1; seq 8k, batch 1 -/65.4;
+    seq 8k, largest batch that fits (1) -/65.4; seq 16k, batch 1 -/73.5; seq 16k, largest batch that fits (1) -/73.5; seq
+    32k, batch 1 -/88.1; seq 32k, largest batch that fits (1) -/88.1. Step-1 gradient norm, the base''s median and range and
+    the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (6)
     0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (3) 0.2 (0.2 to 0.2)/0.2;
-    seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (1) 0.3 (0.3 to 0.3)/0.3; seq 8k, batch 1 - (- to
-    -)/0.2; seq 8k, largest batch that fits (1) - (- to -)/0.2; seq 16k, batch 1 - (- to -)/0.2; seq 16k, largest batch that
+    seq 4k, batch 1 0.3 (0.3 to 0.3)/0.4; seq 4k, largest batch that fits (1) 0.3 (0.3 to 0.3)/0.4; seq 8k, batch 1 - (- to
+    -)/0.3; seq 8k, largest batch that fits (1) - (- to -)/0.3; seq 16k, batch 1 - (- to -)/0.2; seq 16k, largest batch that
     fits (1) - (- to -)/0.2; seq 32k, batch 1 - (- to -)/0.2; seq 32k, largest batch that fits (1) - (- to -)/0.2. The update
     record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head,
     and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base
@@ -125,23 +130,23 @@ result:
     repeat; seq 4k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1162.4
-    value: 3139.6
+    baseline: 870.4
+    value: 4793.1
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2361.0
-    value: 7472.8
+    baseline: 2325.5
+    value: 7742.2
   - label: seq 2k, batch 1
-    baseline: 1989.2
-    value: 5799.3
+    baseline: 1742.7
+    value: 6273.7
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2422.6
-    value: 6988.9
+    baseline: 2411.6
+    value: 6995.3
   - label: seq 4k, batch 1
-    baseline: 2328.9
-    value: 6514.7
+    baseline: 2303.2
+    value: 6908.8
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2328.9
-    value: 6514.7
+    baseline: 2303.2
+    value: 6908.8
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -215,12 +220,17 @@ artifacts:
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: >-
-  Fused Triton kernels and loop-aware selective checkpointing target CUDA BF16 training of Inkling-2-Mini
-  with plain tensors (non-DTensor/FSDP2/TP/CP). Under distributed sharding, CPU, eval mode, or unsupported
-  shapes/dtypes (such as nonzero LoRA dropout for the shared-input dropout-free LoRA path), the patched
-  forwards fall back safely to upstream PyTorch ops. Masked-token compaction in fused_masked_softcap_ce saves
-  the most compute when prompt tokens are masked (train_on_completions_only: true), though chunked aligned
-  softcapped CE still avoids materializing full [B,S,V] logits when all tokens are unmasked.
+  Fused Triton kernels, paired backbone CUDAGraph capture, and calibrated selective checkpointing target
+  single-GPU CUDA BF16 training of Inkling-2-Mini with plain tensors (non-DTensor/FSDP2/TP/CP). Under
+  distributed sharding, varloop models, registered layer hooks, CPU, eval mode, or unsupported shapes/dtypes
+  (such as nonzero LoRA dropout for the shared-input path), the patched forwards fall back safely to upstream
+  PyTorch ops. Paired CUDAGraph capture runs up to 6144 tokens with uniform-dtype trainable parameters up to
+  256 MiB, evicts its pool on shape or mask changes, and falls back to eager on capture errors. Numerical
+  outputs are not bit-identical to upstream eager ops due to tf32x3 fp32 accumulation in MessageGate and frozen
+  router forward, BF16/FP32 Triton relative attention tiling, and backward atomic ordering, all within reference
+  loss tolerances across every repeat. Masked-token compaction in fused_masked_softcap_ce saves the most compute
+  when prompt tokens are masked (train_on_completions_only: true), though chunked aligned softcapped CE still
+  avoids materializing full [B,S,V] logits when all tokens are unmasked.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
