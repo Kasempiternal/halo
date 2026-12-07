@@ -405,7 +405,7 @@ def _patch_gemma4_attention() -> bool:
             and hidden_states.dtype == torch.bfloat16
             and cache is None
             and not self.is_kv_shared_layer
-            and not self.store_full_length_kv
+            and not (self.store_full_length_kv and getattr(self.config, "num_kv_shared_layers", 0) > 0)
             and not kwargs.get("output_attentions", False)
             and getattr(self.q_norm, "with_scale", True)
             and getattr(self.k_norm, "with_scale", True)
@@ -508,7 +508,9 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
             for call in attn_calls:
                 if call.head_dim in (128, 256, 512) and call.heads > 0 and call.kv_heads > 0:
                     k_eq_v = bool(getattr(cfg, "attention_k_eq_v", False) and not call.window)
-                    qkv_specs.append((call.heads, call.kv_heads, call.head_dim, k_eq_v, bool(call.window)))
+                    qkv_specs.append((call.heads, call.kv_heads, call.head_dim, k_eq_v, False))
+                    if call.window:
+                        qkv_specs.append((call.heads, call.kv_heads, call.head_dim, k_eq_v, True))
             if qkv_specs:
                 warm_gemma4_qkv_norm_rope(device=device, dtype=dtype, specs=tuple(sorted(set(qkv_specs))))
         if env_flag("HALO_GEMMA4_FUSED_ROUTER", True):
@@ -589,42 +591,69 @@ def _patch_gemma4_text_model() -> bool:
 
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if input_ids is not None:
-            inputs_embeds = self.embed_tokens(input_ids)
 
         position_ids_was_none = position_ids is None
-        if position_ids is None:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-
+        ref_tensor = input_ids if input_ids is not None else inputs_embeds
         if isinstance(attention_mask, dict):
             causal_mask_mapping = attention_mask
         else:
+            # Evaluate static unpadded mask eligibility ahead of embed_tokens so any small D2H check
+            # never stalls behind FSDP2 root AllGather + unpack on the default stream.
             causal_mask_mapping = get_static_causal_masks(
-                self, inputs_embeds, attention_mask, position_ids_was_none, cache
+                self, ref_tensor, attention_mask, position_ids_was_none, cache
             )
-            if causal_mask_mapping is None:
-                mask_kwargs = {
-                    "config": self.config,
-                    "inputs_embeds": inputs_embeds,
-                    "attention_mask": attention_mask,
-                    "cache": cache,
-                    "position_ids": position_ids,
-                }
-                causal_mask_mapping = {
-                    "full_attention": create_causal_mask(**mask_kwargs),
-                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-                }
+
+        if input_ids is not None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if causal_mask_mapping is None:
+            if position_ids is None:
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+            }
 
         hidden_states = inputs_embeds
-        position_embeddings = {
-            layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
-            for layer_type in self.unique_layer_types
-        }
+        runner = get_gemma4_cudagraph_runner(self)
+        cached_pos_fn = getattr(runner, "cached_position_embeddings", None)
+        cached_pos_emb = (
+            cached_pos_fn(
+                hidden_states.shape[0],
+                hidden_states.shape[1],
+                hidden_states.dtype,
+                causal_mask_mapping.get("sliding_attention"),
+                self.config.num_hidden_layers,
+            )
+            if (
+                cached_pos_fn is not None
+                and position_ids_was_none
+                and cache is None
+                and per_layer_inputs is None
+                and not _module_has_hooks(self.rotary_emb)
+            )
+            else None
+        )
+        if cached_pos_emb is not None and all(lt in cached_pos_emb for lt in self.unique_layer_types):
+            position_embeddings = cached_pos_emb
+        else:
+            if position_ids is None:
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            position_embeddings = {
+                layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
+                for layer_type in self.unique_layer_types
+            }
         shared_kv_states = kwargs.pop("shared_kv_states", None)
         if not isinstance(shared_kv_states, kv_sharing_dict):
             shared_kv_states = kv_sharing_dict(shared_kv_states)
 
-        runner = get_gemma4_cudagraph_runner(self)
         graphed_out = (
             runner.maybe_run_layers(
                 hidden_states,
@@ -642,6 +671,8 @@ def _patch_gemma4_text_model() -> bool:
         if graphed_out is not None:
             hidden_states = graphed_out
         else:
+            if position_ids is None:
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
             for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
                 if i == self.first_kv_shared_layer_idx:
                     hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
@@ -741,12 +772,23 @@ def _patch_gemma4_composite_model() -> bool:
                 **kwargs,
             )
 
+        position_ids_was_none = position_ids is None
+        ref_tensor = input_ids if input_ids is not None else inputs_embeds
+        static_masks = get_static_causal_masks(
+            self.language_model, ref_tensor, attention_mask, position_ids_was_none, cache
+        )
+        if static_masks is not None and position_ids_was_none:
+            runner = get_gemma4_cudagraph_runner(self.language_model)
+            prefetch_fn = getattr(runner, "prefetch_first_unit", None)
+            if prefetch_fn is not None:
+                prefetch_fn(
+                    ref_tensor.shape[0],
+                    ref_tensor.shape[1],
+                    static_masks.get("sliding_attention"),
+                    self.language_model.config.num_hidden_layers,
+                )
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
-        position_ids_was_none = position_ids is None
-        static_masks = get_static_causal_masks(
-            self.language_model, inputs_embeds, attention_mask, position_ids_was_none, cache
-        )
         if static_masks is None:
             return orig_forward(
                 self,

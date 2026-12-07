@@ -17,7 +17,11 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend
 from halo.env import env_flag, env_non_negative_int
-from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq
+from halo.kernels.grad_norm import (
+    clear_precomputed_l2_norm_sq,
+    pop_precomputed_l2_norm_sq_map,
+    register_precomputed_l2_norm_sq,
+)
 from halo.models.attention.sdpa_flex_sliding import STATIC_SLIDING_CAUSAL_ATTR
 from halo.models.families.gemma4_cudagraph import register_gemma4_cudagraph_runner_factory
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -78,6 +82,7 @@ class _CapturedUnit:
     static_dx: torch.Tensor
     static_dense_grads: tuple[torch.Tensor, ...]
     static_expert_grads: tuple[torch.Tensor, ...]
+    static_expert_l2_sq: tuple[torch.Tensor | None, ...]
 
 
 class _UnitGraphAutogradFn(torch.autograd.Function):
@@ -108,9 +113,13 @@ class _UnitGraphAutogradFn(torch.autograd.Function):
                 up.grad = gt
             elif up.grad.data_ptr() != gt.data_ptr():
                 up.grad.add_(gt)
-        for p, gt in zip(unit.expert_params, unit.static_expert_grads, strict=True):
+        static_l2 = getattr(unit, "static_expert_l2_sq", None)
+        for idx_p, (p, gt) in enumerate(zip(unit.expert_params, unit.static_expert_grads, strict=True)):
+            sq = static_l2[idx_p] if static_l2 is not None and idx_p < len(static_l2) else None
             if p.grad is None:
                 p.grad = gt
+                if sq is not None:
+                    register_precomputed_l2_norm_sq(gt, sq)
             elif p.grad.data_ptr() != gt.data_ptr():
                 p.grad.add_(gt)
         unit.group.post_backward()
@@ -138,6 +147,9 @@ class _Gemma4UnitGraphRunner:
     def invalidate(self) -> None:
         """Restore FSDP2 free hooks, release pinned graphs/mempool, and unpin EP2 equal-len state."""
         clear_precomputed_l2_norm_sq()
+        for u in self._units:
+            if getattr(u.group, "_all_gather_result", None) is not None:
+                u.group.wait_for_unshard()
         for backend in self._ep_backends:
             backend.set_captured_equal_len(None)
         self._ep_backends.clear()
@@ -345,9 +357,13 @@ class _Gemma4UnitGraphRunner:
                 all_params = dense_unsharded + expert_params
                 static_gout = torch.empty_like(h_out)
                 bwd_g = torch.cuda.CUDAGraph()
+                clear_precomputed_l2_norm_sq(dev)
                 with torch.cuda.graph(bwd_g, pool=pool, stream=cap_stream):
                     grads = torch.autograd.grad(h_out, (static_x, *all_params), static_gout, only_inputs=True)
+                l2_map = pop_precomputed_l2_norm_sq_map(dev)
                 n_dense = len(dense_unsharded)
+                static_exp_grads = tuple(g.detach() for g in grads[1 + n_dense :])
+                static_exp_l2 = tuple(l2_map.get(g.data_ptr()) for g in static_exp_grads)
                 prescaled_eps = tuple(
                     layer.experts
                     for layer in u_layers
@@ -368,7 +384,8 @@ class _Gemma4UnitGraphRunner:
                     static_gout=static_gout,
                     static_dx=grads[0].detach(),
                     static_dense_grads=tuple(g.detach() for g in grads[1 : 1 + n_dense]),
-                    static_expert_grads=tuple(g.detach() for g in grads[1 + n_dense :]),
+                    static_expert_grads=static_exp_grads,
+                    static_expert_l2_sq=static_exp_l2,
                 )
                 fwd_records[idx] = (fwd_g, static_x, h_out.detach())
                 del grads, h_out
@@ -404,6 +421,61 @@ class _Gemma4UnitGraphRunner:
             self.invalidate()
             self._failed_keys.add(key)
             return False
+
+    def cached_position_embeddings(
+        self,
+        batch: int,
+        seq_len: int,
+        dtype: torch.dtype,
+        sliding_mask: torch.Tensor | None,
+        num_layers: int,
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]] | None:
+        """Return static captured ``(cos, sin)`` when the active graph matches, skipping per-step rotary recompute."""
+        key = (batch, seq_len, dtype, sliding_mask is not None, num_layers)
+        if (
+            self._active_key == key
+            and self._units
+            and sliding_mask is self._active_sliding_mask
+            and self._static_pos_emb
+            and self.model.training
+            and torch.is_grad_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            return self._static_pos_emb
+        return None
+
+    def prefetch_first_unit(
+        self,
+        batch: int,
+        seq_len: int,
+        sliding_mask: torch.Tensor | None,
+        num_layers: int,
+    ) -> None:
+        """Queue Unit 0 async FSDP2 AllGather ahead of ``embed_tokens`` so it overlaps root unpack."""
+        if not (
+            self._units
+            and self._active_key is not None
+            and self._active_key[0] == batch
+            and self._active_key[1] == seq_len
+            and self._active_key[3] == (sliding_mask is not None)
+            and self._active_key[4] == num_layers
+            and sliding_mask is self._active_sliding_mask
+            and self.model.training
+            and torch.is_grad_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+            and (self._in_flight_out is None or self._in_flight_out() is None)
+        ):
+            return
+        u0 = self._units[0]
+        if (
+            not u0.group.is_unsharded
+            and u0.group._all_gather_result is None
+            and u0.group.reduce_grads
+            and u0.group.reshard_after_backward
+            and not _unit_has_existing_grads(u0.group, u0.expert_params)
+        ):
+            u0.group._training_state = TrainingState.FORWARD
+            u0.group.unshard(async_op=False)
 
     def _replay(
         self,
@@ -442,12 +514,12 @@ class _Gemma4UnitGraphRunner:
                 and unit.trainable_fsdp_params[0]._unsharded_param.data_ptr() != unit.first_dense_ptr
             ):
                 raise RuntimeError("FSDP2 unsharded parameter storage pointer drifted during CUDA graph replay")
+            h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
+            unit.group._training_state = TrainingState.IDLE
             if idx + 1 < n_units:
                 nxt = units[idx + 1]
                 nxt.group._training_state = TrainingState.FORWARD
                 nxt.group.unshard(async_op=False)
-            h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
-            unit.group._training_state = TrainingState.IDLE
         self._in_flight_out = weakref.ref(h)
         return h
 

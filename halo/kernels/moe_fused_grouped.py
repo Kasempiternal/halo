@@ -321,6 +321,29 @@ def glu_fwd_bounded_kernel(
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
+_GLU_BWD_PERSISTENT_CTAS = 1056
+
+
+@triton.jit
+def _mufu_tanh_f32(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+def glu_bwd_bounded_launch_config(n_cap: int, width: int, device: torch.device | None = None) -> tuple[int, int, int, bool]:
+    """Return ``(grid_ctas, block_m, num_warps, use_mufu_tanh)`` for persistent streaming GLU backward."""
+    block_m = min(1024, max(16, triton.next_power_of_2(width)))
+    num_warps = 4 if block_m <= 1024 else 8
+    use_mufu = bool(device is not None and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9)
+    return max(1, min(n_cap, _GLU_BWD_PERSISTENT_CTAS)), block_m, num_warps, use_mufu
+
+
 @triton.jit(do_not_specialize=["n_cap", "inv_grad_divisor", "weight_grad"])
 def fused_glu_weighted_bwd_bounded_kernel(
     gate_up_ptr,
@@ -344,62 +367,79 @@ def fused_glu_weighted_bwd_bounded_kernel(
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    USE_MUFU_TANH: tl.constexpr = False,
+    PAD_ZERO_TAIL: tl.constexpr = False,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    n_valid = tl.load(n_valid_ptr).to(tl.int64)
-    if row >= n_valid or row >= n_cap:
-        if (weight_grad != 0) & (row < n_cap):
-            tl.store(grad_weights_ptr + row, 0.0)
-        return
-    w = tl.load(weights_ptr + row).to(tl.float32)
-    w_act = w * inv_grad_divisor
-    gu_row = gate_up_ptr + row * stride_gu
-    da_row = d_act_raw_ptr + row * stride_da
-    dgu_row = d_gate_up_ptr + row * stride_dgu
-    aw_row = act_weighted_ptr + row * stride_aw
-    dot_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    pid = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    cap = n_cap.to(tl.int64)
+    n_valid = tl.minimum(tl.load(n_valid_ptr).to(tl.int64), cap)
 
-    for start in range(0, width, BLOCK_M):
-        cols = start + tl.arange(0, BLOCK_M)
-        mask = cols < width
-        gate = tl.load(gu_row + cols, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(gu_row + width + cols, mask=mask, other=0.0).to(tl.float32)
-        da_raw = tl.load(da_row + cols, mask=mask, other=0.0).to(tl.float32)
-        dout = da_raw * w
+    row = pid
+    while row < n_valid:
+        w = tl.load(weights_ptr + row, eviction_policy="evict_first").to(tl.float32)
+        w_act = w * inv_grad_divisor
+        gu_row = gate_up_ptr + row * stride_gu
+        da_row = d_act_raw_ptr + row * stride_da
+        dgu_row = d_gate_up_ptr + row * stride_dgu
+        aw_row = act_weighted_ptr + row * stride_aw
+        dot_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
 
-        if ACTIVATION == 0:
-            sig = tl.sigmoid(gate)
-            activated = gate * sig
-            act_out = activated * up
-            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
-            dup = dout * activated
-        elif ACTIVATION == 1:
-            activated, tanh_inner = gelu_tanh_terms(gate)
-            act_out = activated * up
-            inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
-            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-            dgate = dout * up * activation_grad
-            dup = dout * activated
-        else:
-            activated, up_g, gate_a, s, glu = clamped_glu_terms(
-                gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
-            )
-            act_out = activated * up_g
-            dglu = s + gate_a * alpha * s * (1.0 - s)
-            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-            dgate = dout * up_g * dglu * gate_in
-            dup = dout * activated * up_in
+        for start in range(0, width, BLOCK_M):
+            cols = start + tl.arange(0, BLOCK_M)
+            mask = cols < width
+            gate = tl.load(gu_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            up = tl.load(gu_row + width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            da_raw = tl.load(da_row + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            dout = da_raw * w
+
+            if ACTIVATION == 0:
+                sig = tl.sigmoid(gate)
+                activated = gate * sig
+                act_out = activated * up
+                dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
+                dup = dout * activated
+            elif ACTIVATION == 1:
+                if USE_MUFU_TANH:
+                    g2 = gate * gate
+                    tanh_inner = _mufu_tanh_f32(GELU_SQRT_2_OVER_PI * (gate + GELU_TANH_COEFF * gate * g2))
+                    activated = 0.5 * gate * (1.0 + tanh_inner)
+                else:
+                    activated, tanh_inner = gelu_tanh_terms(gate)
+                act_out = activated * up
+                inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (gate * gate))
+                activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+                dgate = dout * up * activation_grad
+                dup = dout * activated
+            else:
+                activated, up_g, gate_a, s, glu = clamped_glu_terms(
+                    gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+                )
+                act_out = activated * up_g
+                dglu = s + gate_a * alpha * s * (1.0 - s)
+                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+                dgate = dout * up_g * dglu * gate_in
+                dup = dout * activated * up_in
+
+            if weight_grad:
+                dot_acc += da_raw * act_out
+
+            tl.store(aw_row + cols, act_out * w_act, mask=mask, cache_modifier=".cs")
+            tl.store(dgu_row + cols, dgate, mask=mask, cache_modifier=".cs")
+            tl.store(dgu_row + width + cols, dup, mask=mask, cache_modifier=".cs")
 
         if weight_grad:
-            dot_acc += da_raw * act_out
-
-        tl.store(aw_row + cols, act_out * w_act, mask=mask)
-        tl.store(dgu_row + cols, dgate, mask=mask)
-        tl.store(dgu_row + width + cols, dup, mask=mask)
+            tl.store(grad_weights_ptr + row, tl.sum(dot_acc, axis=0), cache_modifier=".cs")
+        row += step
 
     if weight_grad:
-        tl.store(grad_weights_ptr + row, tl.sum(dot_acc, axis=0))
+        zrow = n_valid + pid
+        while zrow < cap:
+            tl.store(grad_weights_ptr + zrow, 0.0, cache_modifier=".cs")
+            zrow += step
+        if PAD_ZERO_TAIL and pid == 0:
+            tl.store(grad_weights_ptr + cap, 0.0, cache_modifier=".cs")
 
 
 @triton.jit(do_not_specialize=["n_cap", "n_half", "in0_stride", "in1_stride", "out_stride", "grid_size"])
@@ -765,8 +805,8 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         d_gate_up = torch.empty_like(gate_up)
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
         grad_weights_fp32 = torch.empty(n_cap if need_w else 0, device=gate_up.device, dtype=torch.float32)
-        block_m, num_warps = _block_m_for_width(width)
-        fused_glu_weighted_bwd_bounded_kernel[(n_cap,)](
+        glu_grid, block_m, num_warps, use_mufu = glu_bwd_bounded_launch_config(n_cap, width, gate_up.device)
+        fused_glu_weighted_bwd_bounded_kernel[(glu_grid,)](
             gate_up,
             d_act_raw,
             sorted_weights,
@@ -784,6 +824,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             int(need_w),
             **glu_kernel_args(ctx.combine),
             BLOCK_M=block_m,
+            USE_MUFU_TANH=use_mufu,
             num_warps=num_warps,
         )
         del d_act_raw
@@ -866,7 +907,8 @@ def warm_fused_grouped_moe_kernels(
         BLOCK_M=block_m,
         num_warps=num_warps,
     )
-    fused_glu_weighted_bwd_bounded_kernel[(n_rows,)](
+    glu_grid_w, glu_bm_w, glu_nw_w, glu_mufu_w = glu_bwd_bounded_launch_config(n_rows, width, device)
+    fused_glu_weighted_bwd_bounded_kernel[(glu_grid_w,)](
         gate_up,
         d_act_raw,
         weights,
@@ -883,8 +925,9 @@ def warm_fused_grouped_moe_kernels(
         1.0,
         1,
         **glu_kernel_args(combine),
-        BLOCK_M=block_m,
-        num_warps=num_warps,
+        BLOCK_M=glu_bm_w,
+        USE_MUFU_TANH=glu_mufu_w,
+        num_warps=glu_nw_w,
     )
     glu_bm, glu_rows = (1024, 4) if width <= 1024 else (512, 8)
     glu_fwd_bounded_kernel[(triton.cdiv(n_rows, glu_rows), triton.cdiv(width, glu_bm))](

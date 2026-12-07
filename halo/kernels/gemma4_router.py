@@ -7,6 +7,9 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.env import env_str
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
+
 _ROUTER_BWD_CTAS = 132
 
 
@@ -119,23 +122,53 @@ class _FusedGemma4RouterTopKScale(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         n_rows, num_experts = expert_scores.shape
         sc_c = per_expert_scale if per_expert_scale.is_contiguous() else per_expert_scale.contiguous()
-        probs = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
-        probs_c = probs if probs.is_contiguous() else probs.contiguous()
-        topk_p, topk_idx = torch.topk(probs_c, k=top_k, dim=-1)
-        topk_p_c = topk_p if topk_p.is_contiguous() else topk_p.contiguous()
-        topk_idx_c = topk_idx if topk_idx.is_contiguous() else topk_idx.contiguous()
-        topk_w = torch.empty((n_rows, top_k), device=probs_c.device, dtype=torch.float32)
-        inv_sum = torch.empty((n_rows,), device=probs_c.device, dtype=torch.float32)
-        _router_post_topk_renorm_scale_fwd_kernel[(n_rows,)](
-            topk_p_c,
-            topk_idx_c,
-            sc_c,
-            topk_w,
-            inv_sum,
-            n_rows,
-            TOP_K=top_k,
-            num_warps=1,
+        router_mode = (env_str("HALO_GEMMA4_FUSED_ROUTER") or "1").strip().lower()
+        cuda_ext = (
+            get_gemma4_cuda_ext()
+            if (
+                router_mode != "aten"
+                and num_experts == 128
+                and top_k == 8
+                and expert_scores.is_cuda
+                and expert_scores.dtype == torch.bfloat16
+                and sc_c.dtype == torch.bfloat16
+            )
+            else None
         )
+        if cuda_ext is not None:
+            scores_c = expert_scores if expert_scores.is_contiguous() else expert_scores.contiguous()
+            probs_c = torch.empty((n_rows, num_experts), device=scores_c.device, dtype=torch.float32)
+            topk_w = torch.empty((n_rows, top_k), device=scores_c.device, dtype=torch.float32)
+            inv_sum = torch.empty((n_rows,), device=scores_c.device, dtype=torch.float32)
+            if router_mode == "topk":
+                cuda_ext.router_softmax_exact(scores_c, probs_c)
+                topk_p, topk_idx = torch.topk(probs_c, k=top_k, dim=-1)
+                topk_p_c = topk_p if topk_p.is_contiguous() else topk_p.contiguous()
+                topk_idx_c = topk_idx if topk_idx.is_contiguous() else topk_idx.contiguous()
+                cuda_ext.router_post_topk_exact(topk_p_c, topk_idx_c, sc_c, topk_w, inv_sum)
+            else:
+                topk_idx_c = torch.empty((n_rows, top_k), device=scores_c.device, dtype=torch.long)
+                topk_p_c = torch.empty((n_rows, top_k), device=scores_c.device, dtype=torch.float32)
+                cuda_ext.router_warp_top8_exact(scores_c, sc_c, probs_c, topk_idx_c, topk_p_c, topk_w, inv_sum)
+                topk_idx = topk_idx_c
+        else:
+            probs = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
+            probs_c = probs if probs.is_contiguous() else probs.contiguous()
+            topk_p, topk_idx = torch.topk(probs_c, k=top_k, dim=-1)
+            topk_p_c = topk_p if topk_p.is_contiguous() else topk_p.contiguous()
+            topk_idx_c = topk_idx if topk_idx.is_contiguous() else topk_idx.contiguous()
+            topk_w = torch.empty((n_rows, top_k), device=probs_c.device, dtype=torch.float32)
+            inv_sum = torch.empty((n_rows,), device=probs_c.device, dtype=torch.float32)
+            _router_post_topk_renorm_scale_fwd_kernel[(n_rows,)](
+                topk_p_c,
+                topk_idx_c,
+                sc_c,
+                topk_w,
+                inv_sum,
+                n_rows,
+                TOP_K=top_k,
+                num_warps=1,
+            )
         ctx.save_for_backward(probs_c, sc_c, topk_idx_c, topk_p_c, inv_sum)
         ctx.scores_dtype = expert_scores.dtype
         ctx.scale_dtype = per_expert_scale.dtype

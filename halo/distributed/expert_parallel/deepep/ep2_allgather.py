@@ -131,6 +131,44 @@ def _unpack_ep2_routing_kernel(
     tl.store(recv_w_ptr + out_off, w, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_half", "stride0", "stride1"])
+def _unpack_ep2_routing_split_kernel(
+    pack0_ptr,
+    pack1_ptr,
+    local_idx_ptr,
+    recv_w_ptr,
+    n_half,
+    stride0,
+    stride1,
+    expert_start,
+    expert_end,
+    HIDDEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """Extract and localize ``(local_idx, recv_w)`` directly from split ``(rank0_pack, rank1_pack)`` halves."""
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    r = row0 + tl.arange(0, ROWS)[:, None]
+    k = tl.arange(0, TOPK)[None, :]
+    n_tot = n_half * 2
+    mask = r < n_tot
+    is_hi = r >= n_half
+    r_loc = tl.where(is_hi, r - n_half, r)
+    base0 = pack0_ptr + r_loc * stride0 + HIDDEN
+    base1 = pack1_ptr + r_loc * stride1 + HIDDEN
+    idx0 = tl.load(base0.to(tl.pointer_type(tl.int32)) + k, mask=mask & (~is_hi), other=-1)
+    idx1 = tl.load(base1.to(tl.pointer_type(tl.int32)) + k, mask=mask & is_hi, other=-1)
+    idx = tl.where(is_hi, idx1, idx0)
+    w0 = tl.load((base0 + 2 * TOPK).to(tl.pointer_type(tl.float32)) + k, mask=mask & (~is_hi), other=0.0)
+    w1 = tl.load((base1 + 2 * TOPK).to(tl.pointer_type(tl.float32)) + k, mask=mask & is_hi, other=0.0)
+    w = tl.where(is_hi, w1, w0)
+    is_local = (idx >= expert_start) & (idx < expert_end)
+    loc = tl.where(is_local, idx - expert_start, -1)
+    out_off = r * TOPK + k
+    tl.store(local_idx_ptr + out_off, loc, mask=mask)
+    tl.store(recv_w_ptr + out_off, w, mask=mask)
+
+
 def pack_ep2_dispatch(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
@@ -218,6 +256,45 @@ def unpack_ep2_routing(
     return local_idx, recv_w
 
 
+def unpack_ep2_routing_split(
+    pack0: torch.Tensor,
+    pack1: torch.Tensor,
+    hidden: int,
+    topk: int,
+    expert_start: int,
+    expert_end: int,
+    *,
+    idx_dtype: torch.dtype = torch.long,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack ``(local_idx, recv_w)`` directly from split ``(rank0_pack, rank1_pack)`` without concatenating ``x``."""
+    n_half = pack0.shape[0]
+    n_rows = 2 * n_half
+    local_idx = torch.empty((n_rows, topk), device=pack0.device, dtype=idx_dtype)
+    recv_w = torch.empty((n_rows, topk), device=pack0.device, dtype=torch.float32)
+    if n_half == 0:
+        return local_idx, recv_w
+    if pack0.is_cuda and pack0.dtype == torch.bfloat16 and (topk & (topk - 1)) == 0:
+        rows_per_cta = 32
+        _unpack_ep2_routing_split_kernel[(triton.cdiv(n_rows, rows_per_cta),)](
+            pack0,
+            pack1,
+            local_idx,
+            recv_w,
+            n_half,
+            pack0.stride(0),
+            pack1.stride(0),
+            expert_start,
+            expert_end,
+            HIDDEN=hidden,
+            TOPK=topk,
+            ROWS=rows_per_cta,
+            num_warps=4,
+        )
+        return local_idx, recv_w
+    merged = torch.cat([pack0, pack1], dim=0)
+    return unpack_ep2_routing(merged, hidden, topk, expert_start, expert_end, idx_dtype=idx_dtype)
+
+
 def warm_ep2_pack_kernels(hidden: int, topk: int, device: torch.device) -> None:
     """Pre-compile EP=2 pack/unpack routing kernels on CUDA before the first dispatch."""
     if device.type != "cuda" or hidden % 2 != 0 or (topk & (topk - 1)) != 0:
@@ -227,6 +304,7 @@ def warm_ep2_pack_kernels(hidden: int, topk: int, device: torch.device) -> None:
     w = torch.ones((16, topk), device=device, dtype=torch.float32)
     packed = pack_ep2_dispatch(x, idx, w, 16)
     unpack_ep2_routing(packed, hidden, topk, 0, 64, idx_dtype=torch.long)
+    unpack_ep2_routing_split(packed, packed, hidden, topk, 0, 64, idx_dtype=torch.long)
 
 
 @dataclass
@@ -690,7 +768,7 @@ class SymmP2PAsyncDispatch:
     arena: _SymmP2PArena
     slot: int
     n_local: int
-    recv_pack: torch.Tensor
+    my_pack: torch.Tensor
     handle: EP2AllGatherHandle
     idx_dtype: torch.dtype
     expert_start: int
@@ -703,12 +781,14 @@ class SymmP2PAsyncDispatch:
         cap = self.arena.capacity
         n = self.n_local
         pb = self.arena.pack_bufs[self.slot]
+        r = self.arena.rank
         p = self.arena.peer
-        # Local rank half was packed directly into recv_pack[rank*n:(rank+1)*n]; copy only peer half.
-        self.recv_pack[p * n : (p + 1) * n].copy_(pb[p * cap : p * cap + n])
-        recv_x = self.recv_pack[:, : self.arena.hidden]
+        recv_pack = torch.empty((2 * n, self.arena.packed_cols), device=self.arena.device, dtype=self.my_pack.dtype)
+        recv_pack[r * n : (r + 1) * n].copy_(self.my_pack)
+        recv_pack[p * n : (p + 1) * n].copy_(pb[p * cap : p * cap + n])
+        recv_x = recv_pack[:, : self.arena.hidden]
         local_idx, recv_w = unpack_ep2_routing(
-            self.recv_pack,
+            recv_pack,
             self.arena.hidden,
             self.arena.topk,
             self.expert_start,
@@ -716,6 +796,30 @@ class SymmP2PAsyncDispatch:
             idx_dtype=self.idx_dtype,
         )
         return recv_x, local_idx, recv_w, self.handle, ZERO_SYNC_STATIC_CAP
+
+    def wait_split(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, EP2AllGatherHandle]:
+        """Return ``(rank0_x, rank1_x, local_idx, recv_w, handle)`` without copying peer packed rows into a merged buffer."""
+        cur = torch.cuda.current_stream(self.arena.device)
+        cur.wait_event(self.done_event)
+        cap = self.arena.capacity
+        n = self.n_local
+        pb = self.arena.pack_bufs[self.slot]
+        peer_pack = pb[self.arena.peer * cap : self.arena.peer * cap + n]
+        if self.arena.rank == 0:
+            pack0, pack1 = self.my_pack, peer_pack
+        else:
+            pack0, pack1 = peer_pack, self.my_pack
+        local_idx, recv_w = unpack_ep2_routing_split(
+            pack0,
+            pack1,
+            self.arena.hidden,
+            self.arena.topk,
+            self.expert_start,
+            self.expert_end,
+            idx_dtype=self.idx_dtype,
+        )
+        h = self.arena.hidden
+        return pack0[:, :h], pack1[:, :h], local_idx, recv_w, self.handle
 
 
 @dataclass
@@ -868,10 +972,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         slot = arena.next_pack_slot()
         cap = arena.capacity
         my_off = arena.rank * cap
-        r = arena.rank
-        recv_pack = torch.empty((2 * n_local, arena.packed_cols), device=device, dtype=torch.bfloat16)
-        my_half = recv_pack[r * n_local : (r + 1) * n_local]
-        pack_ep2_dispatch(x, topk_idx, topk_weights, n_local, out=my_half)
+        my_pack = torch.empty((n_local, arena.packed_cols), device=device, dtype=torch.bfloat16)
+        pack_ep2_dispatch(x, topk_idx, topk_weights, n_local, out=my_pack)
         cur = torch.cuda.current_stream(device)
         ready_ev = torch.cuda.Event()
         ready_ev.record(cur)
@@ -882,10 +984,10 @@ class EP2SymmP2PBackend(DeepEPBackend):
             hdl = arena.pack_hdls[slot]
             # Pre-copy barrier guarantees the peer's compute stream has finished reading pack_bufs[slot].
             hdl.barrier(channel=slot)
-            arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_half)
+            arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_pack)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
-        recv_pack.record_stream(arena.p2p_stream)
+        my_pack.record_stream(arena.p2p_stream)
 
         handle = EP2AllGatherHandle(
             n_local=n_local, n0=n0, n1=n1, n_max=n_max, equal_lens=True, topk=topk, packed=True
@@ -894,7 +996,7 @@ class EP2SymmP2PBackend(DeepEPBackend):
             arena=arena,
             slot=slot,
             n_local=n_local,
-            recv_pack=recv_pack,
+            my_pack=my_pack,
             handle=handle,
             idx_dtype=topk_idx.dtype,
             expert_start=self._expert_start,

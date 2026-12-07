@@ -25,7 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
-from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq, precompute_l2_norm_sq
+from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq, precompute_missing_l2_norm_sq
 from halo.models.families.gemma4_cudagraph import invalidate_gemma4_cudagraphs
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -360,11 +360,9 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
         if pending_d2h:
             d2h_ev.synchronize()
             bufs[5] = False
-        dev_buf.fill_(local_has_mm)
-        dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX)
-        allreduce_ev.record(torch.cuda.current_stream(dev_idx))
-        d2h_stream.wait_event(allreduce_ev)
         with torch.cuda.stream(d2h_stream):
+            dev_buf.fill_(local_has_mm)
+            dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX)
             host_pin.copy_(dev_buf, non_blocking=True)
             d2h_ev.record(d2h_stream)
         bufs[5] = True
@@ -830,8 +828,12 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
         module.reshard()
 
 
-def install_root_rs_grad_norm_overlap(model: nn.Module, expert_params: Sequence[nn.Parameter]) -> bool:
-    """Overlap expert squared L2 grad-norm on the current stream with root FSDP2 ReduceScatter on its comm stream."""
+def install_root_rs_grad_norm_overlap(
+    model: nn.Module,
+    expert_params: Sequence[nn.Parameter],
+    ready_dense_params: Sequence[nn.Parameter] = (),
+) -> bool:
+    """Overlap uncached expert and non-root dense L2 grad-norms on the compute stream with root FSDP2 ReduceScatter."""
     if not (torch.cuda.is_available() and env_flag("HALO_OVERLAP_RS_GRAD_NORM", True)):
         return False
     if torch.are_deterministic_algorithms_enabled():
@@ -841,8 +843,15 @@ def install_root_rs_grad_norm_overlap(model: nn.Module, expert_params: Sequence[
     root_group = model._get_fsdp_state()._fsdp_param_group
     if root_group is None:
         return False
-    tracked = tuple(p for p in expert_params if p is not None and p.requires_grad)
-    if not tracked or getattr(root_group, "_halo_rs_grad_norm_hooked", False):
+    root_param_ids = {id(fp.sharded_param) for fp in root_group.fsdp_params}
+    tracked_experts = tuple(p for p in expert_params if p is not None and p.requires_grad)
+    expert_id_set = {id(p) for p in tracked_experts}
+    tracked_dense = tuple(
+        p
+        for p in ready_dense_params
+        if p is not None and p.requires_grad and id(p) not in root_param_ids and id(p) not in expert_id_set
+    )
+    if (not tracked_experts and not tracked_dense) or getattr(root_group, "_halo_rs_grad_norm_hooked", False):
         return False
     orig_post_backward = root_group.post_backward
 
@@ -858,10 +867,20 @@ def install_root_rs_grad_norm_overlap(model: nn.Module, expert_params: Sequence[
         rs_state = getattr(root_group.comm_ctx, "reduce_scatter_state", None)
         if rs_state is None:
             return
-        grads = [p.grad for p in tracked if p.grad is not None and p.grad.is_cuda]
-        if len(grads) == len(tracked):
-            clear_precomputed_l2_norm_sq(grads[0].device)
-            precompute_l2_norm_sq(grads, device=grads[0].device)
+        pending: list[torch.Tensor] = []
+        if tracked_experts:
+            exp_grads = [p.grad for p in tracked_experts if p.grad is not None and p.grad.is_cuda]
+            if len(exp_grads) == len(tracked_experts):
+                pending.extend(exp_grads)
+        for p in tracked_dense:
+            g = p.grad
+            if g is None:
+                continue
+            local = g._local_tensor if isinstance(g, DTensor) else g
+            if local.is_cuda:
+                pending.append(local)
+        if pending:
+            precompute_missing_l2_norm_sq(pending, device=pending[0].device)
 
     root_group.post_backward = _post_backward_with_expert_l2
     root_group._halo_rs_grad_norm_hooked = True

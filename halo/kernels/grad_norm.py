@@ -36,6 +36,28 @@ def clear_precomputed_l2_norm_sq(device: torch.device | None = None) -> None:
     _precomputed_buckets.pop(dev_idx, None)
 
 
+def register_precomputed_l2_norm_sq(tensor: torch.Tensor, sq: torch.Tensor) -> None:
+    """Register an externally computed fp32 squared L2 norm scalar for ``tensor`` (keyed by ptr/numel/dtype/version)."""
+    if not (tensor.is_cuda and tensor.is_contiguous() and tensor.numel() > 0):
+        return
+    dev_idx = 0 if tensor.device.index is None else tensor.device.index
+    _precomputed_buckets.setdefault(dev_idx, []).append((frozenset({_tensor_key(tensor)}), sq))
+
+
+def pop_precomputed_l2_norm_sq_map(device: torch.device) -> dict[int, torch.Tensor]:
+    """Pop single-tensor precomputed squared-norm entries for ``device`` as ``{data_ptr: sq_tensor}``."""
+    dev_idx = 0 if device.index is None else device.index
+    entries = _precomputed_buckets.pop(dev_idx, None)
+    if not entries:
+        return {}
+    out: dict[int, torch.Tensor] = {}
+    for keys, sq in entries:
+        if len(keys) == 1:
+            ptr = next(iter(keys))[0]
+            out[ptr] = sq
+    return out
+
+
 def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.device) -> None:
     """Launch squared L2 norm of ``shards`` on the current CUDA stream (e.g. overlapped with async ReduceScatter)."""
     if not (device.type == "cuda" and torch.cuda.is_available() and shards):
@@ -52,6 +74,29 @@ def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.devic
     dev_idx = 0 if device.index is None else device.index
     keys = frozenset(_tensor_key(t) for t in valid)
     _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
+
+
+def precompute_missing_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.device) -> None:
+    """Precompute squared L2 norms only for ``shards`` not already cached on ``device``, grouped by dtype."""
+    if not (device.type == "cuda" and torch.cuda.is_available() and shards):
+        return
+    dev_idx = 0 if device.index is None else device.index
+    cached_keys: set[tuple[int, int, torch.dtype, int]] = set()
+    for keys, _ in _precomputed_buckets.get(dev_idx, ()):
+        cached_keys.update(keys)
+    by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
+    seen_keys: set[tuple[int, int, torch.dtype, int]] = set()
+    for t in shards:
+        if not (t.is_cuda and t.is_contiguous() and t.dtype in _SUPPORTED_DTYPES and t.numel() > 0 and t.device == device):
+            continue
+        k = _tensor_key(t)
+        if k in cached_keys or k in seen_keys:
+            continue
+        seen_keys.add(k)
+        by_dtype[t.dtype].append(t)
+    for group in by_dtype.values():
+        for start in range(0, len(group), _TABLE_SIZE):
+            precompute_l2_norm_sq(group[start : start + _TABLE_SIZE], device=device)
 
 
 @triton.jit(do_not_specialize=["num_tensors", "total_blocks", "grid_size"])
@@ -206,14 +251,20 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
         if cached:
             shard_keys = {_tensor_key(t): i for i, t in enumerate(remaining) if t.is_cuda and t.numel() > 0}
             matched_indices: set[int] = set()
+            matched_sqs: list[torch.Tensor] = []
+            unmatched_cached: list[tuple[frozenset[tuple[int, int, torch.dtype, int]], torch.Tensor]] = []
             for keys, sq in cached:
                 if keys and keys.issubset(shard_keys.keys()):
                     idxs = [shard_keys[k] for k in keys]
                     if not (matched_indices & set(idxs)):
-                        sq_dev = sq.to(device)
-                        acc = sq_dev if acc is None else acc + sq_dev
+                        matched_sqs.append(sq.to(device))
                         matched_indices.update(idxs)
-            if matched_indices:
+                        continue
+                unmatched_cached.append((keys, sq))
+            if unmatched_cached:
+                _precomputed_buckets[dev_idx] = unmatched_cached
+            if matched_sqs:
+                acc = matched_sqs[0] if len(matched_sqs) == 1 else torch.stack(matched_sqs).sum()
                 remaining = [t for i, t in enumerate(remaining) if i not in matched_indices]
 
     grouped: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)

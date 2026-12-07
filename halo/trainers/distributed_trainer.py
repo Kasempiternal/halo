@@ -45,6 +45,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.gemma4_cudagraph import prefetch_attention_mask_all_ones
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -670,9 +671,9 @@ class DistributedTrainerMixin(
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
-        self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
-        self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
@@ -683,9 +684,20 @@ class DistributedTrainerMixin(
         is_last = self.accelerator.sync_gradients
         self._set_window_end(is_last)
         begin_fsdp2_step_modality_check(inputs, is_fsdp=self._fsdp_wrapped, is_last_in_window=is_last)
+        orig_labels = inputs.get("labels") if isinstance(inputs, dict) else None
+        if isinstance(inputs, dict):
+            prefetch_attention_mask_all_ones(inputs.get("attention_mask"))
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
             self._finish_fsdp2_backward(model)
+            # Defer token/FLOPs accounting until backward/ReduceScatter work is queued so tiny eager launches never
+            # stall the idle GPU ahead of FSDP2 root AllGather.
+            if orig_labels is not None and isinstance(inputs, dict) and "labels" not in inputs:
+                metric_inputs = {**inputs, "labels": orig_labels}
+            else:
+                metric_inputs = inputs
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(metric_inputs))
+            self._accumulate_attention_flops(metric_inputs)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -754,7 +766,13 @@ class DistributedTrainerMixin(
                 for _name, param in layer.expert_named_params()
                 if param is not None and param.requires_grad
             ]
-            install_root_rs_grad_norm_overlap(self.model, expert_params)
+            expert_id_set = {id(param) for param in expert_params}
+            ready_dense_params = [
+                param
+                for param in self.model.parameters()
+                if param.requires_grad and id(param) not in expert_id_set
+            ]
+            install_root_rs_grad_norm_overlap(self.model, expert_params, ready_dense_params)
         _ensure_fast_model_train(self.model)
         return self.optimizer
 

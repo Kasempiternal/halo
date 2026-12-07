@@ -22,10 +22,22 @@ LABEL_IGNORE_INDEX = -100
 
 # Tuned defaults for Hopper H100/H200 (V=262144, H=2816); updated dynamically by tuning or explicit args.
 _DEFAULT_CHUNK_ROWS = 4096
-_DEFAULT_CE_BLOCK_SIZE = 16384
-_DEFAULT_CE_NUM_WARPS = 32
+_DEFAULT_CE_BLOCK_SIZE = 4096
+_DEFAULT_CE_NUM_WARPS = 8
 _TIGHT_VRAM_BYTES = 8 * 1024 * 1024 * 1024
 _SCALE_CAST_BLOCK_SIZE = 4096
+
+
+@triton.jit
+def _mufu_tanh_f32(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @triton.jit(do_not_specialize=["n_valid", "seq_valid", "stride_xb", "stride_xs", "stride_xh", "stride_oh"])
@@ -308,6 +320,8 @@ def _softcap_ce_inplace_kernel(
     HAS_SOFTCAP: tl.constexpr,
     HAS_INV_DENOM_PTR: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_MUFU_TANH: tl.constexpr = False,
+    EXACT_MULT: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
@@ -316,40 +330,57 @@ def _softcap_ce_inplace_kernel(
     row_ptr = logits_ptr + row * stride_row
     inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
 
+    valid_t = (target >= 0) & (target < n_cols)
+    safe_t = tl.where(valid_t, target, 0)
+    raw_t = tl.load(row_ptr + safe_t).to(tl.float32)
+    z_t = raw_t * logit_scale if HAS_SCALE else raw_t
+    if HAS_SOFTCAP:
+        th_t = _mufu_tanh_f32(z_t * inv_softcap) if USE_MUFU_TANH else tl_tanh(z_t * inv_softcap)
+        z_t = th_t * softcap
+    target_z = tl.where(valid_t, z_t, 0.0)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
     max_val = -float("inf")
     sum_exp = 0.0
     sum_exp_others = 0.0
-    target_z = 0.0
     best_val = -float("inf")
     best_idx = tl.full((), -1, dtype=tl.int64)
+    offs_base = tl.arange(0, BLOCK_SIZE)
 
     for off in range(0, n_cols, BLOCK_SIZE):
-        cols = off + tl.arange(0, BLOCK_SIZE)
-        mask = cols < n_cols
-        raw = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        cols = off + offs_base
+        if EXACT_MULT:
+            raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            mask = cols < n_cols
+            raw = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         z = raw * logit_scale if HAS_SCALE else raw
         if HAS_SOFTCAP:
-            z = tl_tanh(z * inv_softcap) * softcap
-        z_masked = tl.where(mask, z, -float("inf"))
+            th = _mufu_tanh_f32(z * inv_softcap) if USE_MUFU_TANH else tl_tanh(z * inv_softcap)
+            z = th * softcap
+        if not EXACT_MULT:
+            z = tl.where(cols < n_cols, z, -float("inf"))
 
-        block_max = tl.max(z_masked, axis=0)
+        block_max = tl.max(z, axis=0)
         new_max = tl.maximum(max_val, block_max)
-        rescale = tl.exp(max_val - new_max)
+        rescale = tl.math.exp2((max_val - new_max) * LOG2E)
 
-        exp_vals = tl.where(mask, tl.exp(z_masked - new_max), 0.0)
-        is_target = cols == target
-        exp_others = tl.where(is_target, 0.0, exp_vals)
+        exp_vals = tl.math.exp2((z - new_max) * LOG2E)
+        if not EXACT_MULT:
+            exp_vals = tl.where(cols < n_cols, exp_vals, 0.0)
 
-        sum_exp = sum_exp * rescale + tl.sum(exp_vals, axis=0)
-        sum_exp_others = sum_exp_others * rescale + tl.sum(exp_others, axis=0)
+        blk_sum = tl.sum(exp_vals, axis=0)
+        sum_exp = sum_exp * rescale + blk_sum
+        if (target >= off) & (target < off + BLOCK_SIZE):
+            blk_others = tl.sum(tl.where(cols == target, 0.0, exp_vals), axis=0)
+            sum_exp_others = sum_exp_others * rescale + blk_others
+        else:
+            sum_exp_others = sum_exp_others * rescale + blk_sum
         max_val = new_max
 
-        target_z += tl.sum(tl.where(mask & is_target, z, 0.0), axis=0)
-
-        local_argmax = tl.argmax(z_masked, axis=0).to(tl.int64)
-        is_better = block_max > best_val
-        best_val = tl.where(is_better, block_max, best_val)
-        best_idx = tl.where(is_better, off + local_argmax, best_idx)
+        if block_max > best_val:
+            best_val = block_max
+            best_idx = off + tl.argmax(z, axis=0).to(tl.int64)
 
     lse = max_val + tl.log(sum_exp)
     row_loss = tl.where(target_z == max_val, tl_log1p(sum_exp_others), lse - target_z)
@@ -360,24 +391,30 @@ def _softcap_ce_inplace_kernel(
     target_grad = -sum_exp_others * inv_d
 
     for off in range(0, n_cols, BLOCK_SIZE):
-        cols = off + tl.arange(0, BLOCK_SIZE)
-        mask = cols < n_cols
-        raw = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        cols = off + offs_base
+        if EXACT_MULT:
+            raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            mask = cols < n_cols
+            raw = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         scaled = raw * logit_scale if HAS_SCALE else raw
         if HAS_SOFTCAP:
-            th = tl_tanh(scaled * inv_softcap)
+            th = _mufu_tanh_f32(scaled * inv_softcap) if USE_MUFU_TANH else tl_tanh(scaled * inv_softcap)
             z = th * softcap
         else:
             th = 0.0
             z = scaled
 
-        prob = tl.exp(z - max_val) * inv_d
+        prob = tl.math.exp2((z - max_val) * LOG2E) * inv_d
         dz = tl.where(cols == target, target_grad, prob) * inv_denom
         if HAS_SOFTCAP:
             dz = dz * (1.0 - th * th)
         if HAS_SCALE:
             dz = dz * logit_scale
-        tl.store(row_ptr + cols, dz.to(row_ptr.dtype.element_ty), mask=mask)
+        if EXACT_MULT:
+            tl.store(row_ptr + cols, dz.to(row_ptr.dtype.element_ty), cache_modifier=".cs")
+        else:
+            tl.store(row_ptr + cols, dz.to(row_ptr.dtype.element_ty), mask=cols < n_cols, cache_modifier=".cs")
 
 
 # ---------------------------------------------------------------------------
@@ -1055,6 +1092,7 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                 logits_c = torch.matmul(hc, weight.t())
                 row_loss = torch.empty((rows_valid,), device=device, dtype=torch.float32)
                 row_correct = torch.empty((rows_valid,), device=device, dtype=torch.int32)
+                use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
                 _softcap_ce_inplace_kernel[(rows_valid,)](
                     logits_c,
                     tc,
@@ -1072,6 +1110,8 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                     HAS_SOFTCAP=has_softcap,
                     HAS_INV_DENOM_PTR=has_inv_denom_ptr,
                     BLOCK_SIZE=ce_block_size,
+                    USE_MUFU_TANH=use_mufu_ce,
+                    EXACT_MULT=(vocab_size % ce_block_size == 0),
                     num_warps=ce_num_warps,
                 )
                 if rows_pad > rows_valid:
