@@ -124,7 +124,7 @@ optimization:
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "openbmb/UltraFeedback"
-  subset: "ultrachat.jsonl (first 2,048 4-completion rollout groups, rev 40b436560ca83a8dba36114c22ab3c66e43f6d5e)"
+  subset: "train"
   dataset_reason: "Reference row nemotron-3.5-lightning-offline-grpo-ep8 trains offline GRPO on rated prompt/completion rollout groups (openbmb/UltraFeedback), which FineWeb's raw text cannot replace."
   post: ""
 
