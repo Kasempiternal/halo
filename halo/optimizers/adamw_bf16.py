@@ -68,8 +68,10 @@ _staging_pool: dict[int, list[list[Any]]] = {}
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
+# across its blocks take 48, and an SM fits 5 programs instead of 8. On Hopper (sm_90), 64 regs avoids inner-loop
+# register spills while keeping full HBM3e saturation.
 _ADAM_MAX_REGISTERS = 32
+_HOPPER_ADAM_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -89,6 +91,7 @@ def _program_blocks(
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HOIST_HPARAMS: tl.constexpr = False,
 ):
     """The tensor slot this program steps, its element count and the range ``[first, end)`` of its blocks. The slot is
     binary-searched in the sorted first-program row; a probe past ``num_tensors`` reads the last tensor's entry."""
@@ -126,6 +129,7 @@ def _adam_bf16_sr_kernel(
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HOIST_HPARAMS: tl.constexpr = False,
 ):
     """Fused Adam step for a group of bf16 params: reads bf16, computes fp32, stochastically rounds the writes.
     A block's index within its tensor keys the noise exactly as a launch over that tensor alone would. The clip scale
@@ -161,23 +165,31 @@ def _adam_bf16_sr_kernel(
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
+    if HOIST_HPARAMS:
+        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+        if HAS_GRAD_SCALE:
+            g_scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
+
+    lane = tl.arange(0, QUARTER)
+    lane_offsets = lane[:, None] * 4 + tl.arange(0, 4)[None, :]
     for block in range(first_block, end_block):
-        lane = tl.arange(0, QUARTER)
-        offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+        offsets = block * BLOCK_SIZE + lane_offsets
         mask = offsets < n_elements
 
         p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
         grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
-            scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
+            scale = g_scale if HOIST_HPARAMS else tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
         ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
         easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
 
-        # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
-        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
-        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
+        # Read here when not hoisted: on sm_100/sm_103 hoisting changes f32x2 pairing against the per-parameter kernel.
+        if not HOIST_HPARAMS:
+            one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+            one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
 
@@ -336,6 +348,7 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
+    is_hopper = _is_hopper_device(p.device)
     _adam_bf16_sr_kernel[(num_programs,)](
         p,
         grad,
@@ -351,10 +364,16 @@ def _launch_fused(
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
+        HOIST_HPARAMS=is_hopper,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_HOPPER_ADAM_MAX_REGISTERS if is_hopper else _ADAM_MAX_REGISTERS,
         **_specialization(update.divisible for update in updates),
     )
+
+
+@functools.cache
+def _is_hopper_device(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(device) == (9, 0)
 
 
 @functools.cache

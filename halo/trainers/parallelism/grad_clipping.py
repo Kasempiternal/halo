@@ -211,24 +211,16 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
+        buckets = self._bucket_grad_shards(params)
         deferred_div = getattr(self, "_deferred_expert_divisor", None)
         state = getattr(self, "state", None)
-        if deferred_div is not None and state is not None and deferred_div[0] is state and deferred_div[1] == state.global_step:
-            inv_d = 1.0 / deferred_div[2]
-            norm_sq["expert"] = norm_sq["expert"] * (inv_d * inv_d)
+        has_deferred_div = (
+            deferred_div is not None and state is not None and deferred_div[0] is state and deferred_div[1] == state.global_step
+        )
 
-        total_norm_sq = norm_sq["other"]
         fsdp_group = None
         has_fsdp_full = False
-        if self._device_mesh is not None:
-            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
-            )
-        elif self._fsdp_wrapped:
+        if self._device_mesh is None and self._fsdp_wrapped:
             has_fsdp_full = True
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
@@ -260,22 +252,39 @@ class GradientClippingMixin:
                 can_merge_fsdp_ep = _same_process_group_ranks(fsdp_group, ep_cfg.dispatch_ep_group)
                 self._cached_same_fsdp_ep_group = (fsdp_group, ep_cfg.dispatch_ep_group, can_merge_fsdp_ep)
 
-        if can_merge_fsdp_ep:
-            merged = norm_sq["fsdp_full"] + norm_sq["expert"]
+        if can_merge_fsdp_ep and not has_deferred_div:
+            merged_shards = buckets["fsdp_full"] + buckets["expert"]
+            merged = local_grad_norm_sq(merged_shards, device=device)
+            total_norm_sq = local_grad_norm_sq(buckets["other"], device=device)
             dist.all_reduce(merged, op=dist.ReduceOp.SUM, group=fsdp_group)
             total_norm_sq = total_norm_sq + merged
         else:
-            if has_fsdp_full:
-                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_group)
-                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
-            # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-            if ep_cfg is not None:
-                expert_norm_sq = norm_sq["expert"]
-                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-                if ep_cfg.dispatch_ep_group is not None:
-                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-                total_norm_sq = total_norm_sq + expert_norm_sq
+            norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
+            if has_deferred_div:
+                inv_d = 1.0 / deferred_div[2]
+                norm_sq["expert"] = norm_sq["expert"] * (inv_d * inv_d)
+
+            total_norm_sq = norm_sq["other"]
+            if self._device_mesh is not None:
+                total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
+                    norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+                )
+            elif can_merge_fsdp_ep:
+                merged = norm_sq["fsdp_full"] + norm_sq["expert"]
+                dist.all_reduce(merged, op=dist.ReduceOp.SUM, group=fsdp_group)
+                total_norm_sq = total_norm_sq + merged
+            else:
+                if has_fsdp_full:
+                    dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_group)
+                    total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+                # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+                if ep_cfg is not None:
+                    expert_norm_sq = norm_sq["expert"]
+                    if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                        dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+                    if ep_cfg.dispatch_ep_group is not None:
+                        dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                    total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)

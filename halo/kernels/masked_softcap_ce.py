@@ -709,6 +709,15 @@ def _resolve_denom(
     return None, 1.0 / max(float(n_valid), 1.0)
 
 
+def _available_cuda_bytes(device: torch.device | None = None) -> int:
+    """Conservative available VRAM including allocator-cached blocks outside driver-free memory."""
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    # Use half of (total - allocated) as a conservative ceiling when CUDA graph pools hold reserved segments.
+    headroom = max(0, total_bytes - allocated) // 2
+    return max(free_bytes, headroom)
+
+
 def _chunk_rows(
     n_valid: int, chunk_size: int | None, vocab_size: int, element_size: int, reserve_bytes: int = 0
 ) -> int:
@@ -716,7 +725,7 @@ def _chunk_rows(
         return min(n_valid, int(chunk_size))
     budget_bytes = 2 * 1024 * 1024 * 1024
     if torch.cuda.is_available():
-        free_bytes, _ = torch.cuda.mem_get_info()
+        free_bytes = _available_cuda_bytes()
         avail = max(0, free_bytes - reserve_bytes)
         if avail < _TIGHT_VRAM_BYTES:
             budget_bytes = max(256 * 1024 * 1024, min(budget_bytes, avail // 3))
@@ -732,7 +741,7 @@ def _select_backend(backend: str, n_valid: int, vocab_size: int, element_size: i
     if backend != "auto":
         raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'chunked', or 'cce_exact'.")
     if torch.cuda.is_available():
-        free_bytes, _ = torch.cuda.mem_get_info()
+        free_bytes = _available_cuda_bytes()
         min_chunk_bytes = min(n_valid, 512) * vocab_size * element_size
         if free_bytes < min_chunk_bytes + 512 * 1024 * 1024:
             return "cce_exact"

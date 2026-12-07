@@ -24,6 +24,7 @@ from halo.kernels.gemma4_fusions import (
 )
 from halo.kernels.gemma4_rope import patch_gemma4_rope, warm_gemma4_rope_kernels
 from halo.kernels.masked_softcap_ce import warm_gemma4_masked_softcap_ce
+from halo.kernels.rmsnorm_fast_bwd import warm_rmsnorm_fast_bwd
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, get_static_causal_masks
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -391,6 +392,8 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
                 hidden_size=hidden_size,
                 softcap=softcap,
             )
+        if env_flag("HALO_FAST_RMSNORM_BWD", True):
+            warm_rmsnorm_fast_bwd(hidden_size, device, dtype)
 
 
 def _patch_gemma4_text_model() -> bool:

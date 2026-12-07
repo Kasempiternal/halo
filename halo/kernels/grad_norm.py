@@ -1,4 +1,4 @@
-"""Persistent single-launch Triton multi-tensor squared L2 norm with vectorized loads and fp32 accumulation."""
+"""Persistent single-launch Triton multi-tensor squared L2 norm with contiguous CTA slices and fp32 accumulation."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ import torch
 import triton
 import triton.language as tl
 
-_TABLE_SIZE = 512
+_TABLE_SIZE = 1024
 _HALVINGS = _TABLE_SIZE.bit_length() - 1
 _BLOCK_SIZE = 4096
-# 4 persistent CTAs per SM across 132 Hopper SMs to saturate HBM3 bandwidth.
+# 4 persistent CTAs per SM across 132 Hopper SMs to saturate HBM3e bandwidth (~4.53 TB/s).
 _MAX_CTAS = 528
 _MAX_STAGING_SLOTS = 16
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float32})
@@ -38,31 +38,46 @@ def _multi_tensor_l2_sq_kernel(
     pid = tl.program_id(0).to(tl.int64)
     n_t = num_tensors.to(tl.int64)
     n_blk = total_blocks.to(tl.int64)
-    step = grid_size.to(tl.int64)
+    g = grid_size.to(tl.int64)
+    blks_per_cta = (n_blk + g - 1) // g
+    cta_start = pid * blks_per_cta
+    cta_end = tl.minimum(cta_start + blks_per_cta, n_blk)
+    if cta_start >= cta_end:
+        tl.store(out_ptr + pid, 0.0)
+        return
+
+    slot = tl.zeros((), dtype=tl.int64)
+    for level in tl.static_range(HALVINGS):
+        probe = tl.minimum(slot + (TABLE_SIZE >> (level + 1)), n_t - 1)
+        slot = tl.where(tl.load(table_ptr + probe) <= cta_start, probe, slot)
+
     lane_offs = tl.arange(0, BLOCK_SIZE)
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-    blk = pid
-    while blk < n_blk:
-        slot = tl.zeros((), dtype=tl.int64)
-        for level in tl.static_range(HALVINGS):
-            probe = tl.minimum(slot + (TABLE_SIZE >> (level + 1)), n_t - 1)
-            slot = tl.where(tl.load(table_ptr + probe) <= blk, probe, slot)
+    blk = cta_start
+    while blk < cta_end:
         first_b = tl.load(table_ptr + slot)
         n_elem = tl.load(table_ptr + n_t + slot)
         t_off = tl.load(table_ptr + 2 * n_t + slot)
-        blk_off = (blk - first_b) * BLOCK_SIZE
         if ALIGNED:
             t_off = tl.multiple_of(t_off, ELEM_ALIGN)
-        # 64-bit block base pointer supports >8 GiB arena spans while 32-bit lane offsets keep 128-bit vector loads.
-        blk_ptr = base_ptr + (t_off + blk_off)
-        if blk_off + BLOCK_SIZE <= n_elem:
+        t_blks = (n_elem + BLOCK_SIZE - 1) // BLOCK_SIZE
+        end_b = tl.minimum(first_b + t_blks, cta_end)
+        full_end_b = tl.minimum(first_b + (n_elem // BLOCK_SIZE), end_b)
+        while blk < full_end_b:
+            blk_ptr = base_ptr + (t_off + (blk - first_b) * BLOCK_SIZE)
             x = tl.load(blk_ptr + lane_offs, eviction_policy="evict_first").to(tl.float32)
-        else:
+            acc = tl.fma(x, x, acc)
+            blk += 1
+        if blk < end_b:
+            blk_off = (blk - first_b) * BLOCK_SIZE
             rem = (n_elem - blk_off).to(tl.int32)
-            x = tl.load(blk_ptr + lane_offs, mask=lane_offs < rem, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        acc = tl.fma(x, x, acc)
-        blk += step
+            blk_ptr = base_ptr + (t_off + blk_off)
+            x = tl.load(blk_ptr + lane_offs, mask=lane_offs < rem, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            acc = tl.fma(x, x, acc)
+            blk += 1
+        slot += 1
 
     tl.store(out_ptr + pid, tl.sum(acc, axis=0))
 
@@ -132,7 +147,6 @@ def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor]) -> torch.Tensor | None:
         ALIGNED=all_aligned,
         ELEM_ALIGN=elem_align,
         num_warps=8,
-        maxnreg=32,
     )
     ev = slot[0]
     if ev is None:
@@ -145,7 +159,7 @@ def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor]) -> torch.Tensor | None:
 def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.device) -> torch.Tensor:
     """Sum of squared L2 norms across ``shards`` as a 0-dim fp32 tensor on ``device``.
 
-    Contiguous CUDA bf16/fp32 tensors run in one persistent atomic-free Triton launch per dtype (chunked at 512
+    Contiguous CUDA bf16/fp32 tensors run in one persistent atomic-free Triton launch per dtype (chunked at 1024
     tensors); CPU, non-contiguous, misaligned, or other dtypes fall back to ``torch._foreach_norm``.
     """
     if not shards:

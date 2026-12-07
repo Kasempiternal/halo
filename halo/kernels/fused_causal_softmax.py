@@ -13,6 +13,37 @@ from triton.language.extra.libdevice import exp as tl_exp
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 
 
+@triton.jit(do_not_specialize=["q_len", "kv_len", "stride_sr", "scale", "fill_val"])
+def _causal_scale_mask_inplace_kernel(
+    scores_ptr,
+    q_len,
+    kv_len,
+    stride_sr,
+    scale,
+    fill_val,
+    APPLY_SCALE: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Bit-exact vectorized causal mask (+ optional scale) skipping the strictly causal lower triangle."""
+    row_id = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    q_pos = row_id % q_len
+    c0 = col_blk * BLOCK_C
+    if (not APPLY_SCALE) and (c0 + BLOCK_C - 1 <= q_pos):
+        return
+    cols = c0 + tl.arange(0, BLOCK_C)
+    in_bounds = cols < kv_len
+    ptr = scores_ptr + row_id * stride_sr + cols
+    if (not APPLY_SCALE) and (c0 > q_pos):
+        tl.store(ptr, tl.full((BLOCK_C,), fill_val, dtype=scores_ptr.dtype.element_ty), mask=in_bounds)
+        return
+    vals = tl.load(ptr, mask=in_bounds, other=0.0)
+    if APPLY_SCALE:
+        vals = vals * scale
+    vals = tl.where(cols > q_pos, fill_val, vals)
+    tl.store(ptr, vals, mask=in_bounds)
+
+
 @triton.jit(do_not_specialize=["q_len", "kv_len", "stride_sr", "stride_pr", "stride_p32r", "scale"])
 def _causal_softmax_fwd_1pass_kernel(
     scores_ptr,
@@ -216,17 +247,32 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
         scores = bmm_fp32(q, k.transpose(1, 2))
         n_rows = batch * kv_heads * group * q_len
         if exact_fwd or not q.is_cuda:
-            if scaling != 1.0:
-                scores.mul_(scaling)
-            s = scores.view(batch, kv_heads, group, q_len, kv_len)
-            dev_key = (q_len, kv_len, q.device.index if q.is_cuda else -1)
-            not_allowed = _EXACT_TRIU_CACHE.get(dev_key)
-            if not_allowed is None:
-                if len(_EXACT_TRIU_CACHE) >= 8:
-                    _EXACT_TRIU_CACHE.clear()
-                not_allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=q.device).triu(diagonal=1)
-                _EXACT_TRIU_CACHE[dev_key] = not_allowed
-            s.masked_fill_(not_allowed, torch.finfo(s.dtype).min)
+            if q.is_cuda and scores.is_contiguous():
+                block_c = 1024 if kv_len >= 1024 else max(64, triton.next_power_of_2(kv_len))
+                _causal_scale_mask_inplace_kernel[(n_rows, triton.cdiv(kv_len, block_c))](
+                    scores,
+                    q_len,
+                    kv_len,
+                    kv_len,
+                    float(scaling),
+                    float(torch.finfo(scores.dtype).min),
+                    APPLY_SCALE=scaling != 1.0,
+                    BLOCK_C=block_c,
+                    num_warps=8 if block_c >= 1024 else 4,
+                )
+                s = scores.view(batch, kv_heads, group, q_len, kv_len)
+            else:
+                if scaling != 1.0:
+                    scores.mul_(scaling)
+                s = scores.view(batch, kv_heads, group, q_len, kv_len)
+                dev_key = (q_len, kv_len, q.device.index if q.is_cuda else -1)
+                not_allowed = _EXACT_TRIU_CACHE.get(dev_key)
+                if not_allowed is None:
+                    if len(_EXACT_TRIU_CACHE) >= 8:
+                        _EXACT_TRIU_CACHE.clear()
+                    not_allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=q.device).triu(diagonal=1)
+                    _EXACT_TRIU_CACHE[dev_key] = not_allowed
+                s.masked_fill_(not_allowed, torch.finfo(s.dtype).min)
             p_fp32 = torch.softmax(s, dim=-1)
             del scores, s
             probs_low = p_fp32.to(q.dtype).reshape(batch * kv_heads, group * q_len, kv_len)

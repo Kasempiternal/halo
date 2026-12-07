@@ -26,9 +26,14 @@ from halo.kernels.gemma4_fusions import (
     fused_weightless_rmsnorm_bshd,
 )
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
-from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce, fused_rmsnorm_masked_softcap_ce
+from halo.kernels.masked_softcap_ce import (
+    _select_backend,
+    fused_masked_softcap_ce,
+    fused_rmsnorm_masked_softcap_ce,
+)
 from halo.kernels.moe_quack_grouped import _shape_wins_on_quack, can_use_quack_grouped_mm
 from halo.kernels.moe_route_sort import sort_routing_by_expert, sort_routing_static_cap, sort_routing_static_cap_raw
+from halo.kernels.rmsnorm_fast_bwd import exact_fwd_fast_bwd_rms_norm
 from halo.models.attention import sdpa_flex_sliding as flex_mod
 from halo.models.families import gemma4 as gemma4_family
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, invalidate_gemma4_cudagraphs
@@ -347,6 +352,13 @@ def test_wave7_fused_causal_softmax_and_helpers():
     runner = get_gemma4_cudagraph_runner(dummy_model)
     assert runner is not None and runner is get_gemma4_cudagraph_runner(dummy_model)
     invalidate_gemma4_cudagraphs(dummy_model)
+
+    x_rms = torch.randn((2, 4, 16), dtype=torch.bfloat16, requires_grad=True)
+    w_rms = torch.ones((16,), dtype=torch.bfloat16, requires_grad=True)
+    y_rms = exact_fwd_fast_bwd_rms_norm(x_rms, w_rms, 1e-6)
+    y_ref = F.rms_norm(x_rms, (16,), w_rms, 1e-6)
+    assert torch.equal(y_rms, y_ref)
+    assert _select_backend("auto", 1024, 262144, 2) == "chunked"
 
 
 if __name__ == "__main__":

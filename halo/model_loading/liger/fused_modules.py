@@ -12,7 +12,9 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.env import env_flag
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rmsnorm_fast_bwd import exact_fwd_fast_bwd_rms_norm
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -85,6 +87,16 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+    if (
+        weight is not None
+        and hidden_states.is_cuda
+        and torch.is_grad_enabled()
+        and (hidden_states.requires_grad or weight.requires_grad)
+        and hidden_states.dtype == torch.bfloat16
+        and 1024 <= hidden_states.shape[-1] <= 4096
+        and env_flag("HALO_FAST_RMSNORM_BWD", True)
+    ):
+        return exact_fwd_fast_bwd_rms_norm(hidden_states, weight, eps)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
