@@ -47,6 +47,10 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Drop the redundant fp32 probability copy once fp32 scores reach 256 MiB (64M elements).
+_FP32_PROBS_MAX_ELEMS = 64 * 1024 * 1024
+# Token-budget cap for MHA-expanded FA3 backward temp buffers (keeps very long sequences memory-flat).
+_FA3_MHA_MAX_TOKENS = 8192
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -304,12 +308,12 @@ def _flash_sliding_attention(
             and query.dtype == torch.bfloat16
             and heads == key.shape[1] * 2
             and dim == 256
-            and seq <= 4096
+            and batch * seq <= _FA3_MHA_MAX_TOKENS
             and not deterministic
             and torch.is_grad_enabled()
             and any(t.requires_grad for t in (query, key, value))
             and env_flag("HALO_FA3_MHA_BWD", True)
-            and (fa3_fwd := _cached_fa3_forward_fn()) is not None
+            and (fa3_fwd := _cached_fa3_op("_flash_attn_forward")) is not None
             and (fa3_bwd := _cached_fa3_backward_fn()) is not None
         ):
             return _FA3DenseMHABwdAttention.apply(
@@ -355,52 +359,49 @@ def _flash_sliding_attention(
     return out.view(batch, seq, heads, dim)
 
 
-@functools.lru_cache(maxsize=1)
-def _cached_fa3_forward_fn():
-    """Return Hopper FA3 ``_flash_attn_forward`` custom op if available on SM90, else ``None``."""
+@functools.lru_cache(maxsize=2)
+def _cached_fa3_op(attr: str):
+    """Return Hopper FA3 custom op ``attr`` from ``flash_attn_interface`` on SM90, else ``None``."""
     if not (torch.cuda.is_available() and is_hopper_gpu()):
         return None
     try:
-        fai = importlib.import_module("flash_attn_interface")
-        fn = getattr(fai, "_flash_attn_forward", None)
-        return fn if fn is not None else None
+        return getattr(importlib.import_module("flash_attn_interface"), attr, None)
     except (ImportError, RuntimeError, AttributeError):
         return None
 
 
-@functools.lru_cache(maxsize=1)
 def _cached_fa3_backward_fn():
     """Return Hopper FA3 ``_flash_attn_backward`` custom op if available on SM90, else ``None``."""
-    if not (torch.cuda.is_available() and is_hopper_gpu()):
-        return None
-    try:
-        fai = importlib.import_module("flash_attn_interface")
-        fn = getattr(fai, "_flash_attn_backward", None)
-        return fn if fn is not None else None
-    except (ImportError, RuntimeError, AttributeError):
-        return None
+    return _cached_fa3_op("_flash_attn_backward")
 
 
 def _fa3_bwd_dispatch(
-    go_t: torch.Tensor,
+    ctx,
+    grad_out: torch.Tensor,
     q_t: torch.Tensor,
     k_t: torch.Tensor,
     v_t: torch.Tensor,
     out_bshd: torch.Tensor,
     lse: torch.Tensor,
-    scale: float,
     window_left: int,
-    fa3_bwd,
     *,
     use_mha_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run Hopper FA3 backward, expanding GQA2 K/V to MHA when faster to avoid fp32 atomic dK/dV epilogue."""
+    q_bhsd: torch.Tensor | None = None,
+    k_bhsd: torch.Tensor | None = None,
+    v_bhsd: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Run Hopper FA3 backward (MHA-expanded for GQA2 within token budget) and cast outputs to ``ctx.in_dtypes``."""
+    go_t = (
+        grad_out
+        if (grad_out.dtype == q_t.dtype and grad_out.is_contiguous())
+        else grad_out.to(q_t.dtype).contiguous()
+    )
     if (
         use_mha_bwd
         and q_t.dtype == torch.bfloat16
         and q_t.shape[2] == k_t.shape[2] * 2
         and q_t.shape[3] == 256
-        and q_t.shape[1] <= 4096
+        and q_t.shape[0] * q_t.shape[1] <= _FA3_MHA_MAX_TOKENS
         and q_t.is_contiguous()
         and k_t.is_contiguous()
         and v_t.is_contiguous()
@@ -409,60 +410,30 @@ def _fa3_bwd_dispatch(
         dq = torch.empty_like(q_t)
         dkv_e = torch.empty((2, *q_t.shape), device=q_t.device, dtype=q_t.dtype)
         dke, dve = dkv_e[0], dkv_e[1]
-        fa3_bwd(
-            go_t,
-            q_t,
-            ke,
-            ve,
-            out_bshd,
-            lse,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            dq,
-            dke,
-            dve,
-            scale,
-            True,
-            window_left,
-            0,
-            0.0,
-            False,
-            0,
+        ctx.fa3_bwd(
+            go_t, q_t, ke, ve, out_bshd, lse, None, None, None, None, None, None,
+            dq, dke, dve, ctx.scale, True, window_left, 0, 0.0, False, 0,
         )
         dk, dv = reduce_dkv_gqa2(dke, dve)
-        return dq, dk, dv
-    dq = torch.empty_like(q_t)
-    dk = torch.empty_like(k_t)
-    dv = torch.empty_like(v_t)
-    fa3_bwd(
-        go_t,
-        q_t,
-        k_t,
-        v_t,
-        out_bshd,
-        lse,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        dq,
-        dk,
-        dv,
-        scale,
-        True,
-        window_left,
-        0,
-        0.0,
-        False,
-        0,
-    )
-    return dq, dk, dv
+    else:
+        dq = torch.empty_like(q_bhsd).transpose(1, 2) if (q_bhsd is not None and q_bhsd.is_contiguous()) else torch.empty_like(q_t)
+        dk = torch.empty_like(k_bhsd).transpose(1, 2) if (k_bhsd is not None and k_bhsd.is_contiguous()) else torch.empty_like(k_t)
+        dv = torch.empty_like(v_bhsd).transpose(1, 2) if (v_bhsd is not None and v_bhsd.is_contiguous()) else torch.empty_like(v_t)
+        ctx.fa3_bwd(
+            go_t, q_t, k_t, v_t, out_bshd, lse, None, None, None, None, None, None,
+            dq, dk, dv, ctx.scale, True, window_left, 0, 0.0, False, 0,
+        )
+    qd_t, kd_t, vd_t = ctx.in_dtypes
+    dq_out = dq.transpose(1, 2) if ctx.needs_input_grad[0] else None
+    dk_out = dk.transpose(1, 2) if ctx.needs_input_grad[1] else None
+    dv_out = dv.transpose(1, 2) if ctx.needs_input_grad[2] else None
+    if dq_out is not None and dq_out.dtype != qd_t:
+        dq_out = dq_out.to(qd_t)
+    if dk_out is not None and dk_out.dtype != kd_t:
+        dk_out = dk_out.to(kd_t)
+    if dv_out is not None and dv_out.dtype != vd_t:
+        dv_out = dv_out.to(vd_t)
+    return dq_out, dk_out, dv_out
 
 
 class _FA3DenseMHABwdAttention(torch.autograd.Function):
@@ -484,29 +455,11 @@ class _FA3DenseMHABwdAttention(torch.autograd.Function):
         vd = value.transpose(1, 2).contiguous()
         with torch.autocast(query.device.type, enabled=False):
             out, softmax_lse, *_ = fa3_fwd(
-                qd,
-                kd,
-                vd,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                qd, kd, vd,
+                None, None, None, None,
+                None, None, None, None, None, None, None,
+                None, None, None, None, None, None,
+                None, None, None,
                 scale,
                 causal=True,
                 window_size_left=window_left,
@@ -527,34 +480,10 @@ class _FA3DenseMHABwdAttention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         qd, kd, vd, out, softmax_lse = ctx.saved_tensors
-        go_t = (
-            grad_out
-            if (grad_out.dtype == qd.dtype and grad_out.is_contiguous())
-            else grad_out.to(qd.dtype).contiguous()
-        )
         dq, dk, dv = _fa3_bwd_dispatch(
-            go_t,
-            qd,
-            kd,
-            vd,
-            out,
-            softmax_lse,
-            ctx.scale,
-            ctx.window_left,
-            ctx.fa3_bwd,
-            use_mha_bwd=True,
+            ctx, grad_out, qd, kd, vd, out, softmax_lse, ctx.window_left, use_mha_bwd=True
         )
-        qd_t, kd_t, vd_t = ctx.in_dtypes
-        dq_out = dq.transpose(1, 2) if ctx.needs_input_grad[0] else None
-        dk_out = dk.transpose(1, 2) if ctx.needs_input_grad[1] else None
-        dv_out = dv.transpose(1, 2) if ctx.needs_input_grad[2] else None
-        if dq_out is not None and dq_out.dtype != qd_t:
-            dq_out = dq_out.to(qd_t)
-        if dk_out is not None and dk_out.dtype != kd_t:
-            dk_out = dk_out.to(kd_t)
-        if dv_out is not None and dv_out.dtype != vd_t:
-            dv_out = dv_out.to(vd_t)
-        return dq_out, dk_out, dv_out, None, None, None, None
+        return dq, dk, dv, None, None, None, None
 
 
 def _cached_eff_causal_bias(seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -627,76 +556,25 @@ class _ExactEffFwdFA3BwdAttention(torch.autograd.Function):
         q_t = q.transpose(1, 2) if q.stride(-1) == 1 else q.transpose(1, 2).contiguous()
         k_t = k.transpose(1, 2) if k.stride(-1) == 1 else k.transpose(1, 2).contiguous()
         v_t = v.transpose(1, 2) if v.stride(-1) == 1 else v.transpose(1, 2).contiguous()
-        go_t = (
-            grad_out
-            if (grad_out.dtype == q.dtype and grad_out.is_contiguous())
-            else grad_out.to(q.dtype).contiguous()
+        dq, dk, dv = _fa3_bwd_dispatch(
+            ctx,
+            grad_out,
+            q_t,
+            k_t,
+            v_t,
+            out_bshd,
+            lse,
+            -1,
+            use_mha_bwd=env_flag("HALO_FA3_MHA_BWD", True),
+            q_bhsd=q,
+            k_bhsd=k,
+            v_bhsd=v,
         )
-        use_mha_bwd = (
-            env_flag("HALO_FA3_MHA_BWD", True)
-            and q_t.is_contiguous()
-            and k_t.is_contiguous()
-            and v_t.is_contiguous()
-        )
-        if use_mha_bwd and q_t.shape[2] == k_t.shape[2] * 2 and q_t.shape[3] == 256 and q_t.shape[1] <= 4096:
-            dq, dk, dv = _fa3_bwd_dispatch(
-                go_t,
-                q_t,
-                k_t,
-                v_t,
-                out_bshd,
-                lse,
-                ctx.scale,
-                -1,
-                ctx.fa3_bwd,
-                use_mha_bwd=True,
-            )
-        else:
-            dq_bhsd = torch.empty_like(q) if q.is_contiguous() else None
-            dk_bhsd = torch.empty_like(k) if k.is_contiguous() else None
-            dv_bhsd = torch.empty_like(v) if v.is_contiguous() else None
-            dq = dq_bhsd.transpose(1, 2) if dq_bhsd is not None else torch.empty_like(q_t)
-            dk = dk_bhsd.transpose(1, 2) if dk_bhsd is not None else torch.empty_like(k_t)
-            dv = dv_bhsd.transpose(1, 2) if dv_bhsd is not None else torch.empty_like(v_t)
-            ctx.fa3_bwd(
-                go_t,
-                q_t,
-                k_t,
-                v_t,
-                out_bshd,
-                lse,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                dq,
-                dk,
-                dv,
-                ctx.scale,
-                True,
-                -1,
-                0,
-                0.0,
-                False,
-                0,
-            )
-        qd, kd, vd = ctx.in_dtypes
-        dq_out = dq.transpose(1, 2) if ctx.needs_input_grad[0] else None
-        dk_out = dk.transpose(1, 2) if ctx.needs_input_grad[1] else None
-        dv_out = dv.transpose(1, 2) if ctx.needs_input_grad[2] else None
-        if dq_out is not None and dq_out.dtype != qd:
-            dq_out = dq_out.to(qd)
-        if dk_out is not None and dk_out.dtype != kd:
-            dk_out = dk_out.to(kd)
-        if dv_out is not None and dv_out.dtype != vd:
-            dv_out = dv_out.to(vd)
-        return dq_out, dk_out, dv_out, None, None
+        return dq, dk, dv, None, None
 
 
 class _CudnnFwdFA3BwdAttention(torch.autograd.Function):
-    """cuDNN causal forward (31us on 1024x1, cos=1.00000000 vs EffAttn) paired with Hopper FA3 backward."""
+    """cuDNN causal forward paired with Hopper FA3 backward."""
 
     @staticmethod
     def forward(
@@ -725,7 +603,7 @@ class _CudnnFwdFA3BwdAttention(torch.autograd.Function):
             )
         out_t = out.transpose(1, 2)
         out_bshd = out_t if out_t.is_contiguous() else out_t.contiguous()
-        lse_3d = lse.squeeze(-1).contiguous()
+        lse_3d = (lse.squeeze(-1) if lse.ndim == 4 else lse).contiguous()
         ctx.save_for_backward(q_bshd, k_bshd, v_bshd, out_bshd, lse_3d)
         ctx.scale = float(scale)
         ctx.fa3_bwd = fa3_bwd
@@ -735,119 +613,18 @@ class _CudnnFwdFA3BwdAttention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         q_bshd, k_bshd, v_bshd, out_bshd, lse_3d = ctx.saved_tensors
-        go_t = (
-            grad_out
-            if (grad_out.dtype == q_bshd.dtype and grad_out.is_contiguous())
-            else grad_out.to(q_bshd.dtype).contiguous()
-        )
         dq, dk, dv = _fa3_bwd_dispatch(
-            go_t,
+            ctx,
+            grad_out,
             q_bshd,
             k_bshd,
             v_bshd,
             out_bshd,
             lse_3d,
-            ctx.scale,
             -1,
-            ctx.fa3_bwd,
             use_mha_bwd=env_flag("HALO_FA3_MHA_BWD", True),
         )
-        qd, kd, vd = ctx.in_dtypes
-        dq_out = dq.transpose(1, 2) if ctx.needs_input_grad[0] else None
-        dk_out = dk.transpose(1, 2) if ctx.needs_input_grad[1] else None
-        dv_out = dv.transpose(1, 2) if ctx.needs_input_grad[2] else None
-        if dq_out is not None and dq_out.dtype != qd:
-            dq_out = dq_out.to(qd)
-        if dk_out is not None and dk_out.dtype != kd:
-            dk_out = dk_out.to(kd)
-        if dv_out is not None and dv_out.dtype != vd:
-            dv_out = dv_out.to(vd)
-        return dq_out, dk_out, dv_out, None, None
-
-
-class _ExactFlexFwdFA3BwdAttention(torch.autograd.Function):
-    """Bit-exact compiled FlexAttention forward paired with Hopper WGMMA FA3 sliding-window backward."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        block_mask: BlockMask,
-        scale: float,
-        sliding_window: int,
-        kernel_options: dict | None,
-        fa3_bwd,
-    ) -> torch.Tensor:
-        q, k, v = to_autocast_dtype(query, key, value)
-        with torch.no_grad(), torch.autocast(q.device.type, enabled=False):
-            out, lse = _compiled_flex(
-                q.contiguous(),
-                k.contiguous(),
-                v.contiguous(),
-                block_mask=block_mask,
-                scale=scale,
-                enable_gqa=q.shape[1] != k.shape[1],
-                kernel_options=kernel_options,
-                return_lse=True,
-            )
-        out_bshd = transpose_bhsd_to_bshd(out)
-        ctx.save_for_backward(q, k, v, out_bshd, lse.contiguous())
-        ctx.scale = float(scale)
-        ctx.sliding_window = int(sliding_window)
-        ctx.fa3_bwd = fa3_bwd
-        ctx.in_dtypes = (query.dtype, key.dtype, value.dtype)
-        return out_bshd
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        q, k, v, out_bshd, lse = ctx.saved_tensors
-        q_t = q.transpose(1, 2) if q.stride(-1) == 1 else q.transpose(1, 2).contiguous()
-        k_t = k.transpose(1, 2) if k.stride(-1) == 1 else k.transpose(1, 2).contiguous()
-        v_t = v.transpose(1, 2) if v.stride(-1) == 1 else v.transpose(1, 2).contiguous()
-        go_t = grad_out if (grad_out.dtype == q.dtype and grad_out.is_contiguous()) else grad_out.to(q.dtype).contiguous()
-        dq_bhsd = torch.empty_like(q) if q.is_contiguous() else None
-        dk_bhsd = torch.empty_like(k) if k.is_contiguous() else None
-        dv_bhsd = torch.empty_like(v) if v.is_contiguous() else None
-        dq = dq_bhsd.transpose(1, 2) if dq_bhsd is not None else torch.empty_like(q_t)
-        dk = dk_bhsd.transpose(1, 2) if dk_bhsd is not None else torch.empty_like(k_t)
-        dv = dv_bhsd.transpose(1, 2) if dv_bhsd is not None else torch.empty_like(v_t)
-        ctx.fa3_bwd(
-            go_t,
-            q_t,
-            k_t,
-            v_t,
-            out_bshd,
-            lse,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            dq,
-            dk,
-            dv,
-            ctx.scale,
-            True,
-            ctx.sliding_window - 1,
-            0,
-            0.0,
-            False,
-            0,
-        )
-        qd, kd, vd = ctx.in_dtypes
-        return (
-            dq.transpose(1, 2).to(qd) if ctx.needs_input_grad[0] else None,
-            dk.transpose(1, 2).to(kd) if ctx.needs_input_grad[1] else None,
-            dv.transpose(1, 2).to(vd) if ctx.needs_input_grad[2] else None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        return dq, dk, dv, None, None
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -966,7 +743,7 @@ def _matmul_global_attention(
             save_fp32 = not (
                 is_hopper_gpu()
                 and query.dtype == torch.bfloat16
-                and (q_len in (2048, 4096) or (q_len == 1024 and batch >= 4))
+                and (batch * heads * q_len * q_len) >= _FP32_PROBS_MAX_ELEMS
             )
             return fused_causal_matmul_global_attention(
                 query, key, value, scaling, save_fp32=save_fp32, exact_fwd=False
@@ -1238,28 +1015,6 @@ def flex_sliding_attention(
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
             shared_mask = bool(getattr(attention_mask, BLOCK_MASKS_SHARED_ATTR, False))
-            if (
-                shared_mask
-                and bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False))
-                and sliding_window is not None
-                and sliding_window > 0
-                and query.shape[-2] == key.shape[-2]
-                and _pad_to_tile(query.shape[-2]) == 0
-                and query.dtype in (torch.bfloat16, torch.float16)
-                and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
-                and torch.is_grad_enabled()
-                and any(t.requires_grad for t in (query, key, value))
-                and not torch.are_deterministic_algorithms_enabled()
-                and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
-                and (fa3_bwd := _cached_fa3_backward_fn()) is not None
-            ):
-                kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
-                return (
-                    _ExactFlexFwdFA3BwdAttention.apply(
-                        query, key, value, block_masks[0], scale, sliding_window, kopts, fa3_bwd
-                    ),
-                    None,
-                )
             return _block_sparse_attention(query, key, value, block_masks, scaling, shared_mask=shared_mask), None
     if (
         eligible
@@ -1380,7 +1135,7 @@ def warm_flex_sliding_kernels(
 def warm_exact_fwd_fa3_bwd_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device
 ) -> None:
-    """Pre-compile the static-mask exact-forward + Hopper FA3-backward sliding kernels for Gemma 4."""
+    """Pre-compile static-mask exact-forward + Hopper FA3-backward and layout kernels."""
     if (
         effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING
         or dtype not in (torch.bfloat16, torch.float16)
@@ -1389,20 +1144,10 @@ def warm_exact_fwd_fa3_bwd_kernels(
         or (fa3_bwd := _cached_fa3_backward_fn()) is None
     ):
         return
-    kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
     for call in sorted(flex_attention_calls(model), key=str):
         if not (call.head_dim == call.v_head_dim <= FLASH_MAX_HEAD_DIM and call.window):
             continue
-        w_seq = max(call.window, FLEX_TILE) * 2
-        pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
-        bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
         w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
-        for b_warm in (1, 2):
-            qw = torch.zeros((b_warm, call.heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            kw = torch.zeros((b_warm, call.kv_heads, w_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True)
-            vw = torch.zeros((b_warm, call.kv_heads, w_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
-            ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
-            ow.sum().backward()
         qe = torch.zeros((1, call.heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
         ke = torch.zeros((1, call.kv_heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
         ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)

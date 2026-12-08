@@ -14,217 +14,83 @@ from halo.env import env_non_negative_int, env_str
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 
+_POWER2_HEAD_DIMS = (64, 128, 256, 512)
 
-@triton.jit(do_not_specialize=["B", "H", "S"])
-def _transpose_bhsd_to_bshd_kernel(
+
+@triton.jit(do_not_specialize=["HKV", "S"])
+def _transpose_bhsg_bshd_kernel(
     in_ptr,
     out_ptr,
-    B,
-    H,
+    HKV,
     S,
+    G: tl.constexpr,
     D: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    TO_BSHD: tl.constexpr,
 ):
-    """Bit-exact tiled ``[B, H, S, D] -> [B, S, H, D]`` layout transform."""
-    bh = tl.program_id(0).to(tl.int64)
+    """Bit-exact ``[B, Hkv, S, G, D] <-> [B, S, Hkv, G, D]`` layout transform (``G=1`` is ``BHSD <-> BSHD``)."""
+    bhg = tl.program_id(0).to(tl.int64)
     sb = tl.program_id(1).to(tl.int64)
-    b = bh // H
-    h = bh % H
+    g = bhg % G
+    bh = bhg // G
+    b = bh // HKV
+    hkv = bh % HKV
     s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
     d_offs = tl.arange(0, D)
     sm = s_offs < S
-    in_off = (bh * S + s_offs[:, None]) * D + d_offs[None, :]
-    out_off = ((b * S + s_offs[:, None]) * H + h) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
-
-
-@triton.jit(do_not_specialize=["B", "H", "S"])
-def _transpose_bshd_to_bhsd_kernel(
-    in_ptr,
-    out_ptr,
-    B,
-    H,
-    S,
-    D: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    """Bit-exact tiled ``[B, S, H, D] -> [B, H, S, D]`` layout transform."""
-    bh = tl.program_id(0).to(tl.int64)
-    sb = tl.program_id(1).to(tl.int64)
-    b = bh // H
-    h = bh % H
-    s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, D)
-    sm = s_offs < S
-    in_off = ((b * S + s_offs[:, None]) * H + h) * D + d_offs[None, :]
-    out_off = (bh * S + s_offs[:, None]) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
+    bhsg_off = ((bh * S + s_offs[:, None]) * G + g) * D + d_offs[None, :]
+    bshd_off = (((b * S + s_offs[:, None]) * HKV + hkv) * G + g) * D + d_offs[None, :]
+    src_off = bhsg_off if TO_BSHD else bshd_off
+    dst_off = bshd_off if TO_BSHD else bhsg_off
+    vals = tl.load(in_ptr + src_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
+    tl.store(out_ptr + dst_off, vals, mask=sm[:, None], cache_modifier=".cs")
 
 
 def transpose_bhsd_to_bshd(x: torch.Tensor) -> torch.Tensor:
     """Fast 0-flip ``[B, H, S, D] -> [B, S, H, D]`` contiguous transpose on CUDA for power-of-2 head dims."""
-    if not (x.is_cuda and x.ndim == 4 and x.is_contiguous() and x.shape[3] in (64, 128, 256, 512) and x.numel() > 0):
+    if not (x.is_cuda and x.ndim == 4 and x.is_contiguous() and x.shape[3] in _POWER2_HEAD_DIMS and x.numel() > 0):
         return x.transpose(1, 2).contiguous()
     b, h, s, d = x.shape
     out = torch.empty((b, s, h, d), device=x.device, dtype=x.dtype)
-    block_s = 4 if d >= 512 else 8
-    _transpose_bhsd_to_bshd_kernel[(b * h, triton.cdiv(s, block_s))](
-        x, out, b, h, s, D=d, BLOCK_S=block_s, num_warps=4
+    bs = 4 if d >= 512 else 8
+    _transpose_bhsg_bshd_kernel[(b * h, triton.cdiv(s, bs))](
+        x, out, h, s, G=1, D=d, BLOCK_S=bs, TO_BSHD=True, num_warps=4
     )
     return out
 
 
 def transpose_bshd_to_bhsd(x: torch.Tensor) -> torch.Tensor:
     """Fast 0-flip ``[B, S, H, D] -> [B, H, S, D]`` contiguous transpose on CUDA for power-of-2 head dims."""
-    if not (x.is_cuda and x.ndim == 4 and x.is_contiguous() and x.shape[3] in (64, 128, 256, 512) and x.numel() > 0):
+    if not (x.is_cuda and x.ndim == 4 and x.is_contiguous() and x.shape[3] in _POWER2_HEAD_DIMS and x.numel() > 0):
         return x.transpose(1, 2).contiguous()
     b, s, h, d = x.shape
     out = torch.empty((b, h, s, d), device=x.device, dtype=x.dtype)
-    block_s = 4 if d >= 512 else 8
-    _transpose_bshd_to_bhsd_kernel[(b * h, triton.cdiv(s, block_s))](
-        x, out, b, h, s, D=d, BLOCK_S=block_s, num_warps=4
+    bs = 4 if d >= 512 else 8
+    _transpose_bhsg_bshd_kernel[(b * h, triton.cdiv(s, bs))](
+        x, out, h, s, G=1, D=d, BLOCK_S=bs, TO_BSHD=False, num_warps=4
     )
     return out
 
 
-@triton.jit(do_not_specialize=["S"])
-def _q_bhsd_to_bhsg_kernel(
-    in_ptr,
-    out_ptr,
-    G: tl.constexpr,
-    S,
-    D: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    """Bit-exact ``[B*Hkv, G, S, D] -> [B*Hkv, S, G, D]`` layout transform for chunked causal attention."""
-    bg = tl.program_id(0).to(tl.int64)
-    sb = tl.program_id(1).to(tl.int64)
-    bh = bg // G
-    g = bg % G
-    s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, D)
-    sm = s_offs < S
-    in_off = (bg * S + s_offs[:, None]) * D + d_offs[None, :]
-    out_off = ((bh * S + s_offs[:, None]) * G + g) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
-
-
-@triton.jit(do_not_specialize=["S"])
-def _dq_bhsg_to_bhsd_kernel(
-    in_ptr,
-    out_ptr,
-    G: tl.constexpr,
-    S,
-    D: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    """Bit-exact ``[B*Hkv, S, G, D] -> [B*Hkv, G, S, D]`` layout transform."""
-    bg = tl.program_id(0).to(tl.int64)
-    sb = tl.program_id(1).to(tl.int64)
-    bh = bg // G
-    g = bg % G
-    s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, D)
-    sm = s_offs < S
-    in_off = ((bh * S + s_offs[:, None]) * G + g) * D + d_offs[None, :]
-    out_off = (bg * S + s_offs[:, None]) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
-
-
-@triton.jit(do_not_specialize=["S"])
-def _out_bhsg_to_bshd_kernel(
-    in_ptr,
-    out_ptr,
-    HKV: tl.constexpr,
-    G: tl.constexpr,
-    S,
-    D: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    """Bit-exact ``[B, Hkv, S, G, D] -> [B, S, Hkv, G, D]`` layout transform."""
-    bhg = tl.program_id(0).to(tl.int64)
-    sb = tl.program_id(1).to(tl.int64)
-    g = bhg % G
-    bh = bhg // G
-    b = bh // HKV
-    hkv = bh % HKV
-    s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, D)
-    sm = s_offs < S
-    in_off = ((bh * S + s_offs[:, None]) * G + g) * D + d_offs[None, :]
-    out_off = (((b * S + s_offs[:, None]) * HKV + hkv) * G + g) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
-
-
-@triton.jit(do_not_specialize=["S"])
-def _go_bshd_to_bhsg_kernel(
-    in_ptr,
-    out_ptr,
-    HKV: tl.constexpr,
-    G: tl.constexpr,
-    S,
-    D: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    """Bit-exact ``[B, S, Hkv, G, D] -> [B, Hkv, S, G, D]`` layout transform."""
-    bhg = tl.program_id(0).to(tl.int64)
-    sb = tl.program_id(1).to(tl.int64)
-    g = bhg % G
-    bh = bhg // G
-    b = bh // HKV
-    hkv = bh % HKV
-    s_offs = sb * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, D)
-    sm = s_offs < S
-    in_off = (((b * S + s_offs[:, None]) * HKV + hkv) * G + g) * D + d_offs[None, :]
-    out_off = ((bh * S + s_offs[:, None]) * G + g) * D + d_offs[None, :]
-    vals = tl.load(in_ptr + in_off, mask=sm[:, None], other=0.0, eviction_policy="evict_first")
-    tl.store(out_ptr + out_off, vals, mask=sm[:, None], cache_modifier=".cs")
-
-
 def _transpose_q_bhsd_to_bhsg(q: torch.Tensor, kv_heads: int, group: int) -> torch.Tensor:
     b, _, s, d = q.shape
-    if q.is_cuda and q.is_contiguous() and d in (64, 128, 256, 512) and q.numel() > 0:
-        out = torch.empty((b * kv_heads, s * group, d), device=q.device, dtype=q.dtype)
-        bs = 4 if d >= 512 else 8
-        _q_bhsd_to_bhsg_kernel[(b * kv_heads * group, triton.cdiv(s, bs))](
-            q, out, G=group, S=s, D=d, BLOCK_S=bs, num_warps=4
-        )
-        return out
-    return q.view(b * kv_heads, group, s, d).transpose(1, 2).contiguous().view(b * kv_heads, s * group, d)
+    return transpose_bhsd_to_bshd(q.view(b * kv_heads, group, s, d)).view(b * kv_heads, s * group, d)
 
 
 def _transpose_dq_bhsg_to_bhsd(
     dq_sg: torch.Tensor, batch: int, kv_heads: int, group: int, seq: int, dim: int
 ) -> torch.Tensor:
-    if dq_sg.is_cuda and dq_sg.is_contiguous() and dim in (64, 128, 256, 512) and dq_sg.numel() > 0:
-        out = torch.empty((batch, kv_heads * group, seq, dim), device=dq_sg.device, dtype=dq_sg.dtype)
-        bs = 4 if dim >= 512 else 8
-        _dq_bhsg_to_bhsd_kernel[(batch * kv_heads * group, triton.cdiv(seq, bs))](
-            dq_sg, out, G=group, S=seq, D=dim, BLOCK_S=bs, num_warps=4
-        )
-        return out
-    return (
-        dq_sg.view(batch * kv_heads, seq, group, dim)
-        .transpose(1, 2)
-        .contiguous()
-        .view(batch, kv_heads * group, seq, dim)
-    )
+    return transpose_bshd_to_bhsd(dq_sg.view(batch * kv_heads, seq, group, dim)).view(batch, kv_heads * group, seq, dim)
 
 
 def _transpose_out_bhsg_to_bshd(
     out_sg: torch.Tensor, batch: int, kv_heads: int, group: int, seq: int, dim: int
 ) -> torch.Tensor:
-    if out_sg.is_cuda and out_sg.is_contiguous() and dim in (64, 128, 256, 512) and out_sg.numel() > 0:
+    if out_sg.is_cuda and out_sg.is_contiguous() and dim in _POWER2_HEAD_DIMS and out_sg.numel() > 0:
         out = torch.empty((batch, seq, kv_heads * group, dim), device=out_sg.device, dtype=out_sg.dtype)
         bs = 4 if dim >= 512 else 8
-        _out_bhsg_to_bshd_kernel[(batch * kv_heads * group, triton.cdiv(seq, bs))](
-            out_sg, out, HKV=kv_heads, G=group, S=seq, D=dim, BLOCK_S=bs, num_warps=4
+        _transpose_bhsg_bshd_kernel[(batch * kv_heads * group, triton.cdiv(seq, bs))](
+            out_sg, out, kv_heads, seq, G=group, D=dim, BLOCK_S=bs, TO_BSHD=True, num_warps=4
         )
         return out
     return (
@@ -237,11 +103,11 @@ def _transpose_out_bhsg_to_bshd(
 
 def _transpose_go_bshd_to_bhsg(go_bshd: torch.Tensor, kv_heads: int, group: int) -> torch.Tensor:
     b, s, _, d = go_bshd.shape
-    if go_bshd.is_cuda and go_bshd.is_contiguous() and d in (64, 128, 256, 512) and go_bshd.numel() > 0:
+    if go_bshd.is_cuda and go_bshd.is_contiguous() and d in _POWER2_HEAD_DIMS and go_bshd.numel() > 0:
         out = torch.empty((b * kv_heads, s * group, d), device=go_bshd.device, dtype=go_bshd.dtype)
         bs = 4 if d >= 512 else 8
-        _go_bshd_to_bhsg_kernel[(b * kv_heads * group, triton.cdiv(s, bs))](
-            go_bshd, out, HKV=kv_heads, G=group, S=s, D=d, BLOCK_S=bs, num_warps=4
+        _transpose_bhsg_bshd_kernel[(b * kv_heads * group, triton.cdiv(s, bs))](
+            go_bshd, out, kv_heads, s, G=group, D=d, BLOCK_S=bs, TO_BSHD=False, num_warps=4
         )
         return out
     return (
@@ -316,7 +182,7 @@ def expand_kv_gqa2(k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torc
             if cuda_ext is not None and hasattr(cuda_ext, "expand_kv_gqa2_cuda"):
                 cuda_ext.expand_kv_gqa2_cuda(k, v, ke, ve)
                 return ke, ve
-        if d in (64, 128, 256, 512):
+        if d in _POWER2_HEAD_DIMS:
             rows = b * s * hkv
             br = 8 if d <= 256 else 4
             _expand_kv_gqa2_kernel[(triton.cdiv(rows, br), 2)](k, v, ke, ve, rows, D=d, BLOCK_R=br, num_warps=4)
@@ -336,7 +202,7 @@ def reduce_dkv_gqa2(dke: torch.Tensor, dve: torch.Tensor) -> tuple[torch.Tensor,
             if cuda_ext is not None and hasattr(cuda_ext, "reduce_dkv_gqa2_cuda"):
                 cuda_ext.reduce_dkv_gqa2_cuda(dke, dve, dk, dv)
                 return dk, dv
-        if d in (64, 128, 256, 512):
+        if d in _POWER2_HEAD_DIMS:
             rows = b * s * hkv
             br = 8 if d <= 256 else 4
             _reduce_dkv_gqa2_kernel[(triton.cdiv(rows, br), 2)](dke, dve, dk, dv, rows, D=d, BLOCK_R=br, num_warps=4)
@@ -410,69 +276,6 @@ def _causal_softmax_fwd_1pass_kernel(
     tl.store(probs_bf16_ptr + row_id * stride_pr + cols, p.to(probs_bf16_ptr.dtype.element_ty), mask=in_kv)
     if SAVE_FP32:
         tl.store(probs_fp32_ptr + row_id * stride_p32r + cols, p, mask=in_kv)
-
-
-@triton.jit(do_not_specialize=["q_len", "kv_len", "stride_sr", "stride_pr", "stride_p32r", "scale"])
-def _causal_softmax_fwd_tiled_kernel(
-    scores_ptr,
-    probs_bf16_ptr,
-    probs_fp32_ptr,
-    q_len,
-    kv_len,
-    stride_sr,
-    stride_pr,
-    stride_p32r,
-    scale,
-    HAS_SCALE: tl.constexpr,
-    SAVE_FP32: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Tiled fp32 causal softmax fallback for ``kv_len > 4096``."""
-    row_id = tl.program_id(0).to(tl.int64)
-    q_pos = row_id % q_len
-    valid_len = q_pos + 1
-    s_base = scores_ptr + row_id * stride_sr
-    p_base = probs_bf16_ptr + row_id * stride_pr
-    if SAVE_FP32:
-        p32_base = probs_fp32_ptr + row_id * stride_p32r
-
-    row_max = -float("inf")
-    for off in range(0, kv_len, BLOCK_N):
-        if off < valid_len:
-            cols = off + tl.arange(0, BLOCK_N)
-            m = cols < valid_len
-            x = tl.load(s_base + cols, mask=m, other=-float("inf"))
-            if HAS_SCALE:
-                x = x * scale
-            x = tl.where(m, x, -float("inf"))
-            row_max = tl.maximum(row_max, tl.max(x, axis=0))
-
-    row_sum = 0.0
-    for off in range(0, kv_len, BLOCK_N):
-        if off < valid_len:
-            cols = off + tl.arange(0, BLOCK_N)
-            m = cols < valid_len
-            x = tl.load(s_base + cols, mask=m, other=-float("inf"))
-            if HAS_SCALE:
-                x = x * scale
-            e = tl.where(m, tl_exp(x - row_max), 0.0)
-            row_sum += tl.sum(e, axis=0)
-
-    inv_sum = tl.div_rn(1.0, row_sum)
-    for off in range(0, kv_len, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        in_kv = cols < kv_len
-        if off < valid_len:
-            m = cols < valid_len
-            x = tl.load(s_base + cols, mask=m, other=-float("inf"))
-            if HAS_SCALE:
-                x = x * scale
-            p = tl.where(m, tl_exp(x - row_max) * inv_sum, 0.0)
-        else:
-            p = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        tl.store(p_base + cols, p.to(probs_bf16_ptr.dtype.element_ty), mask=in_kv)
-        if SAVE_FP32:
-            tl.store(p32_base + cols, p, mask=in_kv)
 
 
 @triton.jit(do_not_specialize=["q_len", "kv_len", "stride_dpr", "stride_pr", "stride_dsr", "scale"])
@@ -647,6 +450,15 @@ def _causal_softmax_2pass_exact_kernel(
 _exact_triu_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
+def _supports_cuda_softmax(cuda_ext, kv_len: int) -> bool:
+    """True when the loaded CUDA extension handles ``kv_len`` (general ``<=4096, %8==0`` on v5)."""
+    if cuda_ext is None or kv_len <= 0 or kv_len > 4096 or kv_len % 8 != 0:
+        return False
+    if hasattr(cuda_ext, "causal_softmax_chunk_fwd_exact"):
+        return True
+    return kv_len >= 1024 and (kv_len & (kv_len - 1)) == 0
+
+
 class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -670,20 +482,15 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
 
         scores = bmm_fp32(q, k.transpose(1, 2))
         n_rows = batch * kv_heads * group * q_len
-        cuda_sm_ext = (
+        cuda_ext = (
             get_gemma4_cuda_ext()
-            if (
-                q.is_cuda
-                and q.dtype == torch.bfloat16
-                and scores.is_contiguous()
-                and kv_len in (1024, 2048, 4096)
-            )
+            if (q.is_cuda and q.dtype == torch.bfloat16 and scores.is_contiguous() and kv_len <= 4096)
             else None
         )
-        if cuda_sm_ext is not None:
+        if _supports_cuda_softmax(cuda_ext, kv_len):
             probs_low = torch.empty((batch * kv_heads, group * q_len, kv_len), device=q.device, dtype=q.dtype)
             probs_fp32 = torch.empty_like(scores) if save_fp32 else scores.new_empty(0)
-            cuda_sm_ext.causal_softmax_fwd_exact(
+            cuda_ext.causal_softmax_fwd_exact(
                 scores, probs_low, probs_fp32, q_len, kv_len, float(scaling), scaling != 1.0, save_fp32
             )
             del scores
@@ -796,24 +603,24 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
         ds = torch.empty_like(dp)
         n_rows = batch * kv_heads * group * q_len
         if q.is_cuda:
-            cuda_sm_ext = (
+            cuda_ext = (
                 get_gemma4_cuda_ext()
                 if (
                     q.dtype == torch.bfloat16
                     and probs_sm.dtype in (torch.float32, torch.bfloat16)
                     and dp.is_contiguous()
                     and probs_sm.is_contiguous()
-                    and kv_len in (1024, 2048, 4096)
+                    and kv_len <= 4096
                 )
                 else None
             )
-            if cuda_sm_ext is not None:
+            if _supports_cuda_softmax(cuda_ext, kv_len):
                 if probs_sm.dtype == torch.float32:
-                    cuda_sm_ext.causal_softmax_bwd_exact(
+                    cuda_ext.causal_softmax_bwd_exact(
                         dp, probs_sm, ds, q_len, kv_len, ctx.scaling, ctx.scaling != 1.0
                     )
                 else:
-                    cuda_sm_ext.causal_softmax_bwd_bf16_exact(
+                    cuda_ext.causal_softmax_bwd_bf16_exact(
                         dp, probs_sm, ds, q_len, kv_len, ctx.scaling, ctx.scaling != 1.0
                     )
             elif kv_len <= 4096:
@@ -872,17 +679,15 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
 
 
 def _select_global_chunk_count(batch: int, q_len: int) -> int:
-    """Choose block-triangular chunk count for Hopper wide-head causal global attention."""
+    """Choose block-triangular chunk count from continuous sequence and token thresholds."""
     raw = env_str("HALO_GLOBAL_ATTN_CHUNKS")
     if raw is not None:
-        override = env_non_negative_int("HALO_GLOBAL_ATTN_CHUNKS", 1)
-        return max(1, override)
-    if q_len == 4096:
+        return max(1, env_non_negative_int("HALO_GLOBAL_ATTN_CHUNKS", 1))
+    total_tokens = batch * q_len
+    if q_len >= 1024 and total_tokens >= 4096:
         return 4
-    if q_len == 2048:
-        return 4 if batch >= 2 else 2
-    if q_len == 1024 and batch >= 4:
-        return 4
+    if q_len >= 1536 and total_tokens >= 2048:
+        return 2
     return 1
 
 
@@ -1016,7 +821,7 @@ def warm_attention_layout_kernels(
             v = torch.zeros((1, 16, 8, 256), device=device, dtype=dtype)
             ke, ve = expand_kv_gqa2(k, v)
             reduce_dkv_gqa2(ke, ve)
-        if d in (64, 128, 256, 512) and kv_heads > 0 and group > 0:
+        if d in _POWER2_HEAD_DIMS and kv_heads > 0 and group > 0:
             q = torch.zeros((1, kv_heads * group, 16, d), device=device, dtype=dtype)
             q_sg = _transpose_q_bhsd_to_bhsg(q, kv_heads, group)
             _transpose_dq_bhsg_to_bhsd(q_sg, 1, kv_heads, group, 16, d)
@@ -1037,6 +842,8 @@ def fused_causal_matmul_global_attention(
     batch, heads, q_len, dim = query.shape
     kv_len = min(key.shape[-2], q_len)
     n_chunks = _select_global_chunk_count(batch, q_len)
+    if n_chunks == 4 and q_len % 32 != 0 and q_len % 16 == 0:
+        n_chunks = 2
     if (
         not exact_fwd
         and not save_fp32
@@ -1047,7 +854,7 @@ def fused_causal_matmul_global_attention(
         and q_len <= 4096
         and q_len % (n_chunks * 8) == 0
         and heads % key.shape[1] == 0
-        and dim in (64, 128, 256, 512)
+        and dim in _POWER2_HEAD_DIMS
     ):
         cuda_sm_ext = get_gemma4_cuda_ext()
         if (
