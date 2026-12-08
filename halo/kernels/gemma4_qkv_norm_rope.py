@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.libdevice import rsqrt as tl_rsqrt_ieee
 
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.gemma4_rope import _bf16_add_rn, _bf16_mul_rn, _bf16_neg
 
 _MAX_QKV_BWD_CHUNKS = 256
+
+
+@functools.lru_cache(maxsize=8)
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def _can_use_cuda_qkv(h_q: int, h_kv: int, d: int, k_eq_v: bool) -> bool:
+    return (d == 256 and h_q == 16 and h_kv == 8 and not k_eq_v) or (
+        d == 512 and h_q == 16 and h_kv == 2 and k_eq_v
+    )
+
+
+def _is_vec8_aligned(t: torch.Tensor, *strides: int) -> bool:
+    if (t.data_ptr() & 15) != 0:
+        return False
+    mask = 0
+    for st in strides:
+        mask |= st
+    return (mask & 7) == 0
 
 
 def _supports_sm90_qkv_ptx(device: torch.device) -> bool:
@@ -390,53 +413,9 @@ def _reduce_partial_dw_1d_kernel(
     tl.store(out_ptr + cols, acc.to(out_ptr.dtype.element_ty), mask=cmask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_splits"])
-def _reduce_partial_stage1_2d_kernel(
-    partial_ptr,
-    mid_ptr,
-    n_rows,
-    n_splits,
-    D: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """Stage-1 parallel 2D partial-dW reduction using ``(D // BLOCK_C) * n_splits`` CTAs."""
-    pid_c = tl.program_id(0).to(tl.int64)
-    pid_s = tl.program_id(1).to(tl.int64)
-    rows_per_split = (n_rows.to(tl.int64) + n_splits.to(tl.int64) - 1) // n_splits.to(tl.int64)
-    r_start = pid_s * rows_per_split
-    r_end = tl.minimum(r_start + rows_per_split, n_rows.to(tl.int64))
-    cols = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    cmask = cols < D
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    r0 = r_start
-    while r0 < r_end:
-        rows = r0 + tl.arange(0, BLOCK_R)
-        rmask = rows < r_end
-        vals = tl.load(
-            partial_ptr + rows[:, None] * D + cols[None, :],
-            mask=rmask[:, None] & cmask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        acc += tl.sum(vals, axis=0)
-        r0 += BLOCK_R
-    tl.store(mid_ptr + pid_s * D + cols, acc, mask=cmask)
-
-
 def _reduce_partial(partial: torch.Tensor, ref_w: torch.Tensor) -> torch.Tensor:
     n_rows, d = partial.shape
     out = torch.empty_like(ref_w)
-    if n_rows > 128 and d >= 128:
-        n_splits = min(16, triton.cdiv(n_rows, 64))
-        mid = torch.empty((n_splits, d), device=partial.device, dtype=torch.float32)
-        _reduce_partial_stage1_2d_kernel[(triton.cdiv(d, 32), n_splits)](
-            partial, mid, n_rows, n_splits, D=d, BLOCK_C=32, BLOCK_R=64, num_warps=4
-        )
-        _reduce_partial_dw_1d_kernel[(triton.cdiv(d, 64),)](
-            mid, out, n_splits, D=d, BLOCK_C=64, BLOCK_R=16, num_warps=4
-        )
-        return out
     _reduce_partial_dw_1d_kernel[(triton.cdiv(d, 64),)](
         partial, out, n_rows, D=d, BLOCK_C=64, BLOCK_R=64, num_warps=4
     )
@@ -479,39 +458,86 @@ class _FusedGemma4QKVNormRoPE(torch.autograd.Function):
         n_heads_grid = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
         half_d = d // 2
         if b * s > 0:
-            _fused_qkv_norm_rope_fwd_kernel[(b * s, n_heads_grid)](
-                q_c,
-                k_c,
-                v_c,
-                qw_c,
-                kw_c,
-                cos_c,
-                sin_c,
-                q_out,
-                k_out,
-                v_out,
-                s,
-                q_c.stride(0),
-                q_c.stride(1),
-                q_c.stride(2),
-                k_c.stride(0),
-                k_c.stride(1),
-                k_c.stride(2),
-                v_c.stride(0),
-                v_c.stride(1),
-                v_c.stride(2),
-                cs_b,
-                cos_c.stride(1),
-                sin_b,
-                sin_c.stride(1),
-                float(eps),
-                H_Q=h_q,
-                H_KV=h_kv,
-                HALF_D=half_d,
-                OUT_BSHD=out_bshd,
-                K_EQ_V=k_eq_v,
-                num_warps=1 if half_d <= 128 else 4,
+            cuda_ext = (
+                get_gemma4_cuda_ext()
+                if (
+                    _can_use_cuda_qkv(h_q, h_kv, d, k_eq_v)
+                    and _is_vec8_aligned(q_c, q_c.stride(0), q_c.stride(1), q_c.stride(2))
+                    and _is_vec8_aligned(k_c, k_c.stride(0), k_c.stride(1), k_c.stride(2))
+                    and _is_vec8_aligned(v_c, v_c.stride(0), v_c.stride(1), v_c.stride(2))
+                    and _is_vec8_aligned(cos_c, cs_b, cos_c.stride(1))
+                    and _is_vec8_aligned(sin_c, sin_b, sin_c.stride(1))
+                )
+                else None
             )
+            if cuda_ext is not None and hasattr(cuda_ext, "qkv_norm_rope_fwd_exact"):
+                cuda_ext.qkv_norm_rope_fwd_exact(
+                    q_c,
+                    k_c,
+                    v_c,
+                    qw_c,
+                    kw_c,
+                    cos_c,
+                    sin_c,
+                    q_out,
+                    k_out,
+                    v_out,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    cs_b,
+                    cos_c.stride(1),
+                    sin_b,
+                    sin_c.stride(1),
+                    b,
+                    s,
+                    h_q,
+                    h_kv,
+                    d,
+                    float(eps),
+                    out_bshd,
+                    k_eq_v,
+                )
+            else:
+                _fused_qkv_norm_rope_fwd_kernel[(b * s, n_heads_grid)](
+                    q_c,
+                    k_c,
+                    v_c,
+                    qw_c,
+                    kw_c,
+                    cos_c,
+                    sin_c,
+                    q_out,
+                    k_out,
+                    v_out,
+                    s,
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    cs_b,
+                    cos_c.stride(1),
+                    sin_b,
+                    sin_c.stride(1),
+                    float(eps),
+                    H_Q=h_q,
+                    H_KV=h_kv,
+                    HALF_D=half_d,
+                    OUT_BSHD=out_bshd,
+                    K_EQ_V=k_eq_v,
+                    num_warps=1 if half_d <= 128 else 4,
+                )
 
         ctx.save_for_backward(q_c, k_c, v_c if not k_eq_v else q_c.new_empty(0), qw_c, kw_c, cos_c, sin_c)
         ctx.k_eq_v = k_eq_v
@@ -576,8 +602,103 @@ class _FusedGemma4QKVNormRoPE(torch.autograd.Function):
         dk_in = torch.empty((b, s, h_kv, d), device=q_c.device, dtype=torch.bfloat16) if need_dk else k_c
         dv_in = torch.empty((b, s, h_kv, d), device=q_c.device, dtype=torch.bfloat16) if need_dv else v_c
 
-        n_heads_grid = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
+        cs_b = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+        sin_b = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
         total_bs = b * s
+
+        if (
+            _can_use_cuda_qkv(h_q, h_kv, d, k_eq_v)
+            and need_dq
+            and need_dk
+            and (k_eq_v or need_dv)
+            and (need_dqw == need_dkw)
+            and _is_vec8_aligned(gq, sgq[0], sgq[1], sgq[2])
+            and _is_vec8_aligned(gk, sgk[0], sgk[1], sgk[2])
+            and _is_vec8_aligned(gv, sgv[0], sgv[1], sgv[2])
+            and _is_vec8_aligned(q_c, q_c.stride(0), q_c.stride(1), q_c.stride(2))
+            and _is_vec8_aligned(k_c, k_c.stride(0), k_c.stride(1), k_c.stride(2))
+            and _is_vec8_aligned(v_c, v_c.stride(0), v_c.stride(1), v_c.stride(2))
+            and _is_vec8_aligned(cos_c, cs_b, cos_c.stride(1))
+            and _is_vec8_aligned(sin_c, sin_b, sin_c.stride(1))
+        ):
+            cuda_ext = get_gemma4_cuda_ext()
+            if cuda_ext is not None and hasattr(cuda_ext, "qkv_norm_rope_bwd_exact"):
+                need_dw = need_dqw
+                sm = _sm_count(q_c.device.index or 0)
+                base_ctas = 4 * sm if d == 256 else 2 * sm
+                n_ctas = base_ctas if need_dw else min(base_ctas, total_bs)
+                if need_dw:
+                    dqw_t = torch.empty_like(qw_c)
+                    dkw_t = torch.empty_like(kw_c)
+                    pdqw_t = torch.empty((n_ctas, d), device=q_c.device, dtype=torch.float32)
+                    pdkw_t = torch.empty((n_ctas, d), device=q_c.device, dtype=torch.float32)
+                else:
+                    dqw_t = qw_c
+                    dkw_t = kw_c
+                    pdqw_t = torch.empty((n_ctas, 1), device=q_c.device, dtype=torch.float32)
+                    pdkw_t = pdqw_t
+                cuda_ext.qkv_norm_rope_bwd_exact(
+                    gq,
+                    gk,
+                    gv,
+                    q_c,
+                    k_c,
+                    v_c,
+                    qw_c,
+                    kw_c,
+                    cos_c,
+                    sin_c,
+                    dq_in,
+                    dk_in,
+                    dv_in,
+                    dqw_t,
+                    dkw_t,
+                    pdqw_t,
+                    pdkw_t,
+                    sgq[0],
+                    sgq[1],
+                    sgq[2],
+                    sgk[0],
+                    sgk[1],
+                    sgk[2],
+                    sgv[0],
+                    sgv[1],
+                    sgv[2],
+                    q_c.stride(0),
+                    q_c.stride(1),
+                    q_c.stride(2),
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    k_c.stride(2),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    v_c.stride(2),
+                    cs_b,
+                    cos_c.stride(1),
+                    sin_b,
+                    sin_c.stride(1),
+                    b,
+                    s,
+                    h_q,
+                    h_kv,
+                    d,
+                    ctx.eps,
+                    k_eq_v,
+                    need_dw,
+                )
+                return (
+                    dq_in,
+                    dk_in,
+                    dv_in if need_dv else None,
+                    dqw_t if need_dw else None,
+                    dkw_t if need_dw else None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+
+        n_heads_grid = h_q + h_kv if k_eq_v else h_q + 2 * h_kv
         if total_bs >= 4096 and d <= 256:
             target_chunks = 256
         elif total_bs >= 2048:
@@ -596,8 +717,6 @@ class _FusedGemma4QKVNormRoPE(torch.autograd.Function):
             else torch.empty((1,), device=q_c.device, dtype=torch.float32)
         )
 
-        cs_b = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
-        sin_b = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
         half_d = d // 2
         _fused_qkv_norm_rope_bwd_kernel[(n_chunks, n_heads_grid)](
             gq,
@@ -735,6 +854,7 @@ def warm_gemma4_qkv_norm_rope(
     """Pre-compile bit-exact QKV-Norm+RoPE forward & fused backward kernels (full-train and LoRA frozen-norm)."""
     if dtype != torch.bfloat16 or not _supports_sm90_qkv_ptx(device):
         return
+    get_gemma4_cuda_ext()
     for h_q, h_kv, d, k_eq_v, out_bshd in sorted(set(specs)):
         if d not in (128, 256, 512):
             continue
