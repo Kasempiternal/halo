@@ -39,7 +39,11 @@ from halo.kernels.moe_quack_grouped import (
     warm_quack_attention_dense_kernels,
 )
 from halo.kernels.rmsnorm_fast_bwd import warm_rmsnorm_fast_bwd
-from halo.kernels.tied_embed_grad import tied_scaled_embedding, warm_tied_embed_grad
+from halo.kernels.tied_embed_grad import (
+    tied_scaled_embedding,
+    trigger_deferred_tied_lm_head_unshard,
+    warm_tied_embed_grad,
+)
 from halo.models.attention.layout import attention_calls
 from halo.models.attention.sdpa_flex_sliding import warm_exact_fwd_fa3_bwd_kernels
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, get_static_causal_masks
@@ -73,7 +77,18 @@ def _patch_gemma4_scaled_embedding() -> bool:
             and hasattr(self, "scalar_embed_scale")
             and not _module_has_hooks(self)
         ):
-            scale_val = float(torch.tensor(self.scalar_embed_scale, dtype=self.weight.dtype).item())
+            raw_scale = self.scalar_embed_scale
+            scale_key = (
+                (raw_scale.data_ptr(), raw_scale._version, self.weight.dtype)
+                if isinstance(raw_scale, torch.Tensor)
+                else (raw_scale, self.weight.dtype)
+            )
+            cached = getattr(self, "_halo_embed_scale_cache", None)
+            if cached is not None and cached[0] == scale_key:
+                scale_val = cached[1]
+            else:
+                scale_val = float(torch.tensor(float(raw_scale), dtype=self.weight.dtype).item())
+                self._halo_embed_scale_cache = (scale_key, scale_val)
             return tied_scaled_embedding(
                 input_ids,
                 self.weight,
@@ -748,7 +763,11 @@ def _patch_gemma4_text_model() -> bool:
         else:
             if position_ids is None:
                 position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-            for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            n_eager_layers = self.config.num_hidden_layers
+            root_unshard_trigger_idx = max(0, n_eager_layers - 6)
+            for i, decoder_layer in enumerate(self.layers[:n_eager_layers]):
+                if i == root_unshard_trigger_idx:
+                    trigger_deferred_tied_lm_head_unshard()
                 if i == self.first_kv_shared_layer_idx:
                     hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
                         self._maybe_slice_kv_shared_inputs(

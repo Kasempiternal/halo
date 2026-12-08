@@ -23,6 +23,7 @@ from halo.kernels.grad_norm import (
     register_precomputed_l2_norm_sq,
     register_precomputed_l2_norm_sq_group,
 )
+from halo.kernels.tied_embed_grad import trigger_deferred_tied_lm_head_unshard
 from halo.models.attention.sdpa_flex_sliding import STATIC_SLIDING_CAUSAL_ATTR
 from halo.models.families.gemma4_cudagraph import register_gemma4_cudagraph_runner_factory
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -548,6 +549,8 @@ class _Gemma4UnitGraphRunner:
                 nxt = units[idx + 1]
                 nxt.group._training_state = TrainingState.FORWARD
                 nxt.group.unshard(async_op=False)
+            else:
+                trigger_deferred_tied_lm_head_unshard()
             h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
             if idx + 2 < n_units:
                 prep_fn = getattr(units[idx + 2].group, "_halo_prepare_copy_in", None)

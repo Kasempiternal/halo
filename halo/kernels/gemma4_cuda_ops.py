@@ -112,6 +112,15 @@ void qkv_norm_rope_bwd_exact(
     double eps, bool k_eq_v, bool need_dw);
 void fast_sum_f32_zero_memset(
     torch::Tensor x, torch::Tensor scratch, torch::Tensor out);
+void softcap_ce_inplace_bf16_exact(
+    torch::Tensor logits, torch::Tensor targets, torch::Tensor loss_out,
+    torch::Tensor correct_out, torch::Tensor inv_denom_t,
+    double logit_scale, double softcap, double inv_softcap, double inv_denom_scalar,
+    bool has_scale, bool has_softcap, bool has_inv_denom_ptr);
+void gather_rows_bounded_2816_cuda(
+    torch::Tensor src, torch::Tensor idx, torch::Tensor n_valid_ptr, torch::Tensor out);
+void gather_rows_bounded_split_2816_cuda(
+    torch::Tensor src0, torch::Tensor src1, torch::Tensor idx, torch::Tensor n_valid_ptr, torch::Tensor out);
 """
 
 _CUDA_SRC = r"""
@@ -2689,6 +2698,263 @@ void launch_causal_softmax_bwd_bf16(
     }
 }
 
+// =========================================================================
+// 7. 128-bit Streaming Softcap Cross-Entropy Inplace + MoE 2816 Gather
+// =========================================================================
+__device__ __forceinline__ float mufu_tanh_f32(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template<int BLOCK_THREADS, bool HAS_SCALE, bool HAS_SOFTCAP, bool HAS_INV_DENOM_PTR>
+__global__ void __launch_bounds__(BLOCK_THREADS, 2) softcap_ce_inplace_vec8_kernel(
+    __nv_bfloat16* __restrict__ logits,
+    const int64_t* __restrict__ targets,
+    float* __restrict__ loss_out,
+    int32_t* __restrict__ correct_out,
+    const float* __restrict__ inv_denom_ptr,
+    int n_rows, int n_cols, int64_t stride_row,
+    float logit_scale, float softcap, float inv_softcap, float inv_denom_scalar
+) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    constexpr int NWARPS = BLOCK_THREADS / 32;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    __nv_bfloat16* row_ptr = logits + static_cast<int64_t>(row) * stride_row;
+    const int64_t target = targets[row];
+    const float inv_denom = HAS_INV_DENOM_PTR ? (*inv_denom_ptr) : inv_denom_scalar;
+    const int n_vec = n_cols >> 3;
+    const int tail_start = n_vec << 3;
+    const uint4* row_v4 = reinterpret_cast<const uint4*>(row_ptr);
+    uint4* row_v4_out = reinterpret_cast<uint4*>(row_ptr);
+
+    float tmax = -INFINITY;
+    float tsum = 0.0f;
+    float tsum_oth = 0.0f;
+    int tbest = 0x7fffffff;
+
+    for (int vi = tid; vi < n_vec; vi += BLOCK_THREADS) {
+        uint4 raw = __ldcs(&row_v4[vi]);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const int base_c = vi << 3;
+        float z[8];
+        float lm = -INFINITY;
+        int lb = 0x7fffffff;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = __bfloat1622float2(b2[k]);
+            float z0 = HAS_SCALE ? (f.x * logit_scale) : f.x;
+            float z1 = HAS_SCALE ? (f.y * logit_scale) : f.y;
+            if constexpr (HAS_SOFTCAP) {
+                z0 = mufu_tanh_f32(z0 * inv_softcap) * softcap;
+                z1 = mufu_tanh_f32(z1 * inv_softcap) * softcap;
+            }
+            z[2 * k] = z0;
+            z[2 * k + 1] = z1;
+            if (z0 > lm) { lm = z0; lb = base_c + 2 * k; }
+            if (z1 > lm) { lm = z1; lb = base_c + 2 * k + 1; }
+        }
+        float nm = fmaxf(tmax, lm);
+        float sc = (tmax > -INFINITY) ? exp2f((tmax - nm) * LOG2E) : 0.0f;
+        tsum *= sc;
+        tsum_oth *= sc;
+        if (lm > tmax || (lm == tmax && lb < tbest)) { tbest = lb; }
+        tmax = nm;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float ev = exp2f((z[j] - nm) * LOG2E);
+            tsum += ev;
+            if (base_c + j != target) tsum_oth += ev;
+        }
+    }
+    for (int c = tail_start + tid; c < n_cols; c += BLOCK_THREADS) {
+        float zv = __bfloat162float(row_ptr[c]);
+        if constexpr (HAS_SCALE) zv *= logit_scale;
+        if constexpr (HAS_SOFTCAP) zv = mufu_tanh_f32(zv * inv_softcap) * softcap;
+        float nm = fmaxf(tmax, zv);
+        float sc = (tmax > -INFINITY) ? exp2f((tmax - nm) * LOG2E) : 0.0f;
+        tsum *= sc;
+        tsum_oth *= sc;
+        if (zv > tmax || (zv == tmax && c < tbest)) { tbest = c; }
+        tmax = nm;
+        float ev = exp2f((zv - nm) * LOG2E);
+        tsum += ev;
+        if (c != target) tsum_oth += ev;
+    }
+
+    __shared__ float sm_max[32], sm_sum[32], sm_oth[32];
+    __shared__ int sm_idx[32];
+    float wm = tmax;
+    int wi = tbest;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_xor_sync(0xffffffff, wm, off);
+        int oi = __shfl_xor_sync(0xffffffff, wi, off);
+        if (om > wm || (om == wm && oi < wi)) { wm = om; wi = oi; }
+    }
+    float wsc = (tmax > -INFINITY) ? exp2f((tmax - wm) * LOG2E) : 0.0f;
+    float ws = warp_sum(tsum * wsc);
+    float wo = warp_sum(tsum_oth * wsc);
+    if (lane == 0) { sm_max[wid] = wm; sm_sum[wid] = ws; sm_oth[wid] = wo; sm_idx[wid] = wi; }
+    __syncthreads();
+    if (wid == 0) {
+        float bm = (lane < NWARPS) ? sm_max[lane] : -INFINITY;
+        int bi = (lane < NWARPS) ? sm_idx[lane] : 0x7fffffff;
+        float gm = bm;
+        int gi = bi;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float om = __shfl_xor_sync(0xffffffff, gm, off);
+            int oi = __shfl_xor_sync(0xffffffff, gi, off);
+            if (om > gm || (om == gm && oi < gi)) { gm = om; gi = oi; }
+        }
+        float bsc = (lane < NWARPS && bm > -INFINITY) ? exp2f((bm - gm) * LOG2E) : 0.0f;
+        float gs = warp_sum(((lane < NWARPS) ? sm_sum[lane] : 0.0f) * bsc);
+        float go = warp_sum(((lane < NWARPS) ? sm_oth[lane] : 0.0f) * bsc);
+        if (lane == 0) { sm_max[0] = gm; sm_sum[0] = gs; sm_oth[0] = go; sm_idx[0] = gi; }
+    }
+    __syncthreads();
+    const float rmax = sm_max[0];
+    const float rsum = sm_sum[0];
+    const float roth = sm_oth[0];
+    const int best_idx = sm_idx[0];
+    if (tid == 0) {
+        float tz = 0.0f;
+        if (target >= 0 && target < n_cols) {
+            float rv = __bfloat162float(row_ptr[target]);
+            if constexpr (HAS_SCALE) rv *= logit_scale;
+            if constexpr (HAS_SOFTCAP) rv = mufu_tanh_f32(rv * inv_softcap) * softcap;
+            tz = rv;
+        }
+        float lse = rmax + logf(rsum);
+        loss_out[row] = (tz == rmax) ? log1pf(roth) : (lse - tz);
+        correct_out[row] = (best_idx == target) ? 1 : 0;
+    }
+    const float inv_d = 1.0f / rsum;
+    const float tgrad = -roth * inv_d;
+
+    for (int vi = tid; vi < n_vec; vi += BLOCK_THREADS) {
+        uint4 raw = __ldcs(&row_v4[vi]);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        uint4 out_v;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out_v);
+        const int base_c = vi << 3;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = __bfloat1622float2(b2[k]);
+            float s0 = HAS_SCALE ? (f.x * logit_scale) : f.x;
+            float s1 = HAS_SCALE ? (f.y * logit_scale) : f.y;
+            float th0 = 0.0f, th1 = 0.0f;
+            float z0 = s0, z1 = s1;
+            if constexpr (HAS_SOFTCAP) {
+                th0 = mufu_tanh_f32(s0 * inv_softcap);
+                th1 = mufu_tanh_f32(s1 * inv_softcap);
+                z0 = th0 * softcap;
+                z1 = th1 * softcap;
+            }
+            float p0 = exp2f((z0 - rmax) * LOG2E) * inv_d;
+            float p1 = exp2f((z1 - rmax) * LOG2E) * inv_d;
+            float d0 = ((base_c + 2 * k == target) ? tgrad : p0) * inv_denom;
+            float d1 = ((base_c + 2 * k + 1 == target) ? tgrad : p1) * inv_denom;
+            if constexpr (HAS_SOFTCAP) {
+                d0 *= (1.0f - th0 * th0);
+                d1 *= (1.0f - th1 * th1);
+            }
+            if constexpr (HAS_SCALE) {
+                d0 *= logit_scale;
+                d1 *= logit_scale;
+            }
+            o2[k] = __floats2bfloat162_rn(d0, d1);
+        }
+        __stcs(&row_v4_out[vi], out_v);
+    }
+    for (int c = tail_start + tid; c < n_cols; c += BLOCK_THREADS) {
+        float sv = __bfloat162float(row_ptr[c]);
+        if constexpr (HAS_SCALE) sv *= logit_scale;
+        float th = 0.0f, zv = sv;
+        if constexpr (HAS_SOFTCAP) {
+            th = mufu_tanh_f32(sv * inv_softcap);
+            zv = th * softcap;
+        }
+        float p = exp2f((zv - rmax) * LOG2E) * inv_d;
+        float d = ((c == target) ? tgrad : p) * inv_denom;
+        if constexpr (HAS_SOFTCAP) d *= (1.0f - th * th);
+        if constexpr (HAS_SCALE) d *= logit_scale;
+        row_ptr[c] = __float2bfloat16_rn(d);
+    }
+}
+
+template<typename IdxT, typename NvT, bool SPLIT>
+__global__ void __launch_bounds__(352, 3) gather_rows_bounded_2816_u2_kernel(
+    const __nv_bfloat16* __restrict__ src0,
+    const __nv_bfloat16* __restrict__ src1,
+    const IdxT* __restrict__ idx,
+    const NvT* __restrict__ n_valid_ptr,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_cap, int64_t n_half, int64_t s0, int64_t s1, int64_t so
+) {
+    const int64_t limit = min(static_cast<int64_t>(*n_valid_ptr), n_cap);
+    const int tid = threadIdx.x;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * 2;
+    for (int64_t base = static_cast<int64_t>(blockIdx.x) * 2; base < limit; base += step) {
+        uint4 v0, v1;
+        {
+            int64_t sr0 = static_cast<int64_t>(__ldg(idx + base));
+            const uint4* sp0 = (!SPLIT || sr0 < n_half)
+                ? reinterpret_cast<const uint4*>(src0 + sr0 * s0)
+                : reinterpret_cast<const uint4*>(src1 + (sr0 - n_half) * s1);
+            v0 = __ldca(sp0 + tid);
+        }
+        const bool has1 = (base + 1) < limit;
+        if (has1) {
+            int64_t sr1 = static_cast<int64_t>(__ldg(idx + base + 1));
+            const uint4* sp1 = (!SPLIT || sr1 < n_half)
+                ? reinterpret_cast<const uint4*>(src0 + sr1 * s0)
+                : reinterpret_cast<const uint4*>(src1 + (sr1 - n_half) * s1);
+            v1 = __ldca(sp1 + tid);
+        }
+        __stcs(reinterpret_cast<uint4*>(out + base * so) + tid, v0);
+        if (has1) {
+            __stcs(reinterpret_cast<uint4*>(out + (base + 1) * so) + tid, v1);
+        }
+    }
+}
+
+template<bool SPLIT>
+void dispatch_gather_2816(
+    const __nv_bfloat16* p0, const __nv_bfloat16* p1,
+    const torch::Tensor& idx, const torch::Tensor& nv, __nv_bfloat16* po,
+    int64_t nc, int64_t nh, int64_t s0, int64_t s1, int64_t so, cudaStream_t stream
+) {
+    if (nc <= 0) return;
+    static int sm_cnt = 0;
+    if (sm_cnt == 0) sm_cnt = get_sm_count();
+    int max_grid = 3 * sm_cnt;
+    int64_t needed = (nc + 1) / 2;
+    int grid = static_cast<int>(needed < max_grid ? needed : max_grid);
+    if (grid < 1) grid = 1;
+    const bool idx64 = (idx.scalar_type() == torch::kInt64);
+    const bool nv64 = (nv.scalar_type() == torch::kInt64);
+    if (idx64 && !nv64) {
+        gather_rows_bounded_2816_u2_kernel<int64_t, int32_t, SPLIT><<<grid, 352, 0, stream>>>(
+            p0, p1, idx.data_ptr<int64_t>(), nv.data_ptr<int32_t>(), po, nc, nh, s0, s1, so);
+    } else if (idx64 && nv64) {
+        gather_rows_bounded_2816_u2_kernel<int64_t, int64_t, SPLIT><<<grid, 352, 0, stream>>>(
+            p0, p1, idx.data_ptr<int64_t>(), nv.data_ptr<int64_t>(), po, nc, nh, s0, s1, so);
+    } else if (!idx64 && !nv64) {
+        gather_rows_bounded_2816_u2_kernel<int32_t, int32_t, SPLIT><<<grid, 352, 0, stream>>>(
+            p0, p1, idx.data_ptr<int32_t>(), nv.data_ptr<int32_t>(), po, nc, nh, s0, s1, so);
+    } else {
+        gather_rows_bounded_2816_u2_kernel<int32_t, int64_t, SPLIT><<<grid, 352, 0, stream>>>(
+            p0, p1, idx.data_ptr<int32_t>(), nv.data_ptr<int64_t>(), po, nc, nh, s0, s1, so);
+    }
+}
+
 }  // namespace
 
 void post_attn_pre_ffn_exact(
@@ -3251,6 +3517,54 @@ void fast_sum_f32_zero_memset(torch::Tensor x, torch::Tensor scratch, torch::Ten
         fast_sum_f32_stage2_kernel<<<1, 128, 0, stream>>>(ps, po, n_blocks);
     }
 }
+
+void softcap_ce_inplace_bf16_exact(
+    torch::Tensor logits, torch::Tensor targets, torch::Tensor loss_out,
+    torch::Tensor correct_out, torch::Tensor inv_denom_t,
+    double logit_scale, double softcap, double inv_softcap, double inv_denom_scalar,
+    bool has_scale, bool has_softcap, bool has_inv_denom_ptr) {
+    int n_rows = static_cast<int>(logits.size(0));
+    int n_cols = static_cast<int>(logits.size(1));
+    if (n_rows <= 0 || n_cols <= 0) return;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    auto lp = bf16_ptr(logits);
+    const int64_t* tp = targets.data_ptr<int64_t>();
+    float* lop = loss_out.data_ptr<float>();
+    int32_t* cop = correct_out.data_ptr<int32_t>();
+    const float* idp = has_inv_denom_ptr ? inv_denom_t.data_ptr<float>() : nullptr;
+    int64_t stride_row = logits.stride(0);
+    float ls = static_cast<float>(logit_scale);
+    float sc = static_cast<float>(softcap);
+    float isc = static_cast<float>(inv_softcap);
+    float ids = static_cast<float>(inv_denom_scalar);
+    int mode = (has_scale ? 4 : 0) | (has_softcap ? 2 : 0) | (has_inv_denom_ptr ? 1 : 0);
+    switch (mode) {
+        case 0: softcap_ce_inplace_vec8_kernel<1024, false, false, false><<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 1: softcap_ce_inplace_vec8_kernel<1024, false, false, true> <<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 2: softcap_ce_inplace_vec8_kernel<1024, false, true,  false><<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 3: softcap_ce_inplace_vec8_kernel<1024, false, true,  true> <<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 4: softcap_ce_inplace_vec8_kernel<1024, true,  false, false><<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 5: softcap_ce_inplace_vec8_kernel<1024, true,  false, true> <<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 6: softcap_ce_inplace_vec8_kernel<1024, true,  true,  false><<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+        case 7: softcap_ce_inplace_vec8_kernel<1024, true,  true,  true> <<<n_rows, 1024, 0, stream>>>(lp, tp, lop, cop, idp, n_rows, n_cols, stride_row, ls, sc, isc, ids); break;
+    }
+}
+
+void gather_rows_bounded_2816_cuda(
+    torch::Tensor src, torch::Tensor idx, torch::Tensor n_valid_ptr, torch::Tensor out) {
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    dispatch_gather_2816<false>(
+        bf16_cptr(src), nullptr, idx, n_valid_ptr, bf16_ptr(out),
+        idx.size(0), 0, src.stride(0), 0, out.stride(0), stream);
+}
+
+void gather_rows_bounded_split_2816_cuda(
+    torch::Tensor src0, torch::Tensor src1, torch::Tensor idx, torch::Tensor n_valid_ptr, torch::Tensor out) {
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    dispatch_gather_2816<true>(
+        bf16_cptr(src0), bf16_cptr(src1), idx, n_valid_ptr, bf16_ptr(out),
+        idx.size(0), src0.size(0), src0.stride(0), src1.stride(0), out.stride(0), stream);
+}
 """
 
 
@@ -3268,7 +3582,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v12",
+                name="halo_gemma4_cuda_ops_v13",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
@@ -3294,6 +3608,9 @@ def get_gemma4_cuda_ext() -> Any | None:
                     "qkv_norm_rope_fwd_exact",
                     "qkv_norm_rope_bwd_exact",
                     "fast_sum_f32_zero_memset",
+                    "softcap_ce_inplace_bf16_exact",
+                    "gather_rows_bounded_2816_cuda",
+                    "gather_rows_bounded_split_2816_cuda",
                 ],
                 extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"],
                 with_cuda=True,

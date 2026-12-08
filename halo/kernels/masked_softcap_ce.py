@@ -12,6 +12,8 @@ import triton.language as tl
 from triton.language.extra.libdevice import log1p as tl_log1p
 from triton.language.extra.libdevice import tanh as tl_tanh
 
+from halo.env import env_flag
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.tied_embed_grad import (
     is_tied_embed_weight_registered,
     tied_embed_weight_key,
@@ -1092,28 +1094,57 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                 logits_c = torch.matmul(hc, weight.t())
                 row_loss = torch.empty((rows_valid,), device=device, dtype=torch.float32)
                 row_correct = torch.empty((rows_valid,), device=device, dtype=torch.int32)
-                use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
-                _softcap_ce_inplace_kernel[(rows_valid,)](
-                    logits_c,
-                    tc,
-                    row_loss,
-                    row_correct,
-                    inv_denom_arg,
-                    rows_valid,
-                    vocab_size,
-                    logits_c.stride(0),
-                    scale_val,
-                    cap_val,
-                    inv_cap_val,
-                    inv_denom_scalar,
-                    HAS_SCALE=has_scale,
-                    HAS_SOFTCAP=has_softcap,
-                    HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-                    BLOCK_SIZE=ce_block_size,
-                    USE_MUFU_TANH=use_mufu_ce,
-                    EXACT_MULT=(vocab_size % ce_block_size == 0),
-                    num_warps=ce_num_warps,
+                cuda_ext = (
+                    get_gemma4_cuda_ext()
+                    if (
+                        device.type == "cuda"
+                        and logits_c.dtype == torch.bfloat16
+                        and logits_c.stride(1) == 1
+                        and (logits_c.data_ptr() & 15) == 0
+                        and (logits_c.stride(0) & 7) == 0
+                        and env_flag("HALO_CUDA_SOFTCAP_CE", True)
+                    )
+                    else None
                 )
+                if cuda_ext is not None and hasattr(cuda_ext, "softcap_ce_inplace_bf16_exact"):
+                    tc_i64 = tc if tc.dtype == torch.int64 and tc.is_contiguous() else tc.to(torch.int64).contiguous()
+                    cuda_ext.softcap_ce_inplace_bf16_exact(
+                        logits_c[:rows_valid],
+                        tc_i64,
+                        row_loss,
+                        row_correct,
+                        inv_denom_arg,
+                        scale_val,
+                        cap_val,
+                        inv_cap_val,
+                        inv_denom_scalar,
+                        has_scale,
+                        has_softcap,
+                        has_inv_denom_ptr,
+                    )
+                else:
+                    use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
+                    _softcap_ce_inplace_kernel[(rows_valid,)](
+                        logits_c,
+                        tc,
+                        row_loss,
+                        row_correct,
+                        inv_denom_arg,
+                        rows_valid,
+                        vocab_size,
+                        logits_c.stride(0),
+                        scale_val,
+                        cap_val,
+                        inv_cap_val,
+                        inv_denom_scalar,
+                        HAS_SCALE=has_scale,
+                        HAS_SOFTCAP=has_softcap,
+                        HAS_INV_DENOM_PTR=has_inv_denom_ptr,
+                        BLOCK_SIZE=ce_block_size,
+                        USE_MUFU_TANH=use_mufu_ce,
+                        EXACT_MULT=(vocab_size % ce_block_size == 0),
+                        num_warps=ce_num_warps,
+                    )
                 if rows_pad > rows_valid:
                     logits_c[rows_valid:].zero_()
                 loss_sum = loss_sum + row_loss.sum()

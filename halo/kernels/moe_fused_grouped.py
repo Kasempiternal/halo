@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.fused_glu import (
     GELU_SQRT_2_OVER_PI,
     GELU_TANH_COEFF,
@@ -20,6 +21,7 @@ from halo.kernels.fused_glu import (
     glu_forward,
     glu_kernel_args,
 )
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_quack_grouped import quack_grouped_mm
 
@@ -578,6 +580,21 @@ def gather_rows_bounded(src: torch.Tensor, idx: torch.Tensor, n_valid_ptr: torch
         return out
     src_c = src if src.stride(-1) == 1 else src.contiguous()
     aligned = (src_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
+    if (
+        aligned
+        and hidden == 2816
+        and src_c.dtype == torch.bfloat16
+        and (src_c.data_ptr() & 15) == 0
+        and (out.data_ptr() & 15) == 0
+        and idx.dtype in (torch.int32, torch.int64)
+        and n_valid_ptr.dtype in (torch.int32, torch.int64)
+        and env_flag("HALO_CUDA_MOE_GATHER", True)
+    ):
+        cuda_ext = get_gemma4_cuda_ext()
+        if cuda_ext is not None and hasattr(cuda_ext, "gather_rows_bounded_2816_cuda"):
+            idx_c = idx if idx.is_contiguous() else idx.contiguous()
+            cuda_ext.gather_rows_bounded_2816_cuda(src_c, idx_c, n_valid_ptr, out)
+            return out
     if aligned and hidden >= 1024 and hidden % 256 == 0:
         if n_cap > 32768:
             grid_r, num_warps = min(n_cap, 1056), 2
@@ -638,6 +655,23 @@ def gather_rows_bounded_split(
     src0_c = src0 if src0.stride(-1) == 1 else src0.contiguous()
     src1_c = src1 if src1.stride(-1) == 1 else src1.contiguous()
     aligned = (src0_c.stride(0) % 8 == 0) and (src1_c.stride(0) % 8 == 0) and (out.stride(0) % 8 == 0)
+    if (
+        aligned
+        and hidden == 2816
+        and src0_c.dtype == torch.bfloat16
+        and src1_c.dtype == torch.bfloat16
+        and (src0_c.data_ptr() & 15) == 0
+        and (src1_c.data_ptr() & 15) == 0
+        and (out.data_ptr() & 15) == 0
+        and idx.dtype in (torch.int32, torch.int64)
+        and n_valid_ptr.dtype in (torch.int32, torch.int64)
+        and env_flag("HALO_CUDA_MOE_GATHER", True)
+    ):
+        cuda_ext = get_gemma4_cuda_ext()
+        if cuda_ext is not None and hasattr(cuda_ext, "gather_rows_bounded_split_2816_cuda"):
+            idx_c = idx if idx.is_contiguous() else idx.contiguous()
+            cuda_ext.gather_rows_bounded_split_2816_cuda(src0_c, src1_c, idx_c, n_valid_ptr, out)
+            return out
     if aligned and hidden >= 1024 and hidden % 256 == 0:
         if n_cap > 32768:
             grid_r, num_warps = min(n_cap, 1056), 2

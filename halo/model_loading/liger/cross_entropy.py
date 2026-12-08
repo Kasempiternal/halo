@@ -22,6 +22,7 @@ from transformers.loss import loss_utils
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.masked_softcap_ce import fused_masked_softcap_ce
+from halo.kernels.tied_embed_grad import ensure_tied_lm_head_unsharded
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -460,6 +461,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         else:
             kept_hidden_states = outputs.last_hidden_state
         logits = loss = token_accuracy = None
+        ensure_tied_lm_head_unsharded()
         if skip_logits:
             precomputed_valid_idx = None
             if pending_valid_idx is not None:
