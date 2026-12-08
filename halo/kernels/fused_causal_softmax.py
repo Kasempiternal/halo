@@ -702,6 +702,7 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
         value: torch.Tensor,
         scaling: float,
         n_chunks: int,
+        save_fp32: bool,
     ) -> torch.Tensor:
         batch, heads, q_len, dim = query.shape
         kv_heads = key.shape[1]
@@ -723,6 +724,7 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
         cuda_sm_ext = get_gemma4_cuda_ext()
         apply_scale = scaling != 1.0
         p_chunks: list[torch.Tensor] = []
+        p32_chunks: list[torch.Tensor] = []
 
         for c in range(n_chunks):
             s0 = c * chunk_size
@@ -732,27 +734,37 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
             vc = v_r[:, :s1, :]
             sc_c = bmm_fp32(qc, kc.transpose(1, 2))
             pc = torch.empty((batch * kv_heads, chunk_size * group, s1), device=q_in.device, dtype=q_in.dtype)
-            cuda_sm_ext.causal_softmax_chunk_fwd_exact(
-                sc_c, pc, chunk_size, s0, s1, group, float(scaling), apply_scale
-            )
+            if save_fp32:
+                pc_f32 = torch.empty_like(sc_c)
+                cuda_sm_ext.causal_softmax_chunk_fwd_fp32_exact(
+                    sc_c, pc, pc_f32, chunk_size, s0, s1, group, float(scaling), apply_scale
+                )
+                p32_chunks.append(pc_f32)
+            else:
+                cuda_sm_ext.causal_softmax_chunk_fwd_exact(
+                    sc_c, pc, chunk_size, s0, s1, group, float(scaling), apply_scale
+                )
             del sc_c
             torch.bmm(pc, vc, out=out_sg[:, s0 * group : s1 * group, :])
             p_chunks.append(pc)
 
         ctx.scaling = float(scaling)
-        ctx.meta = (batch, heads, kv_heads, group, q_len, dim, n_chunks)
+        ctx.meta = (batch, heads, kv_heads, group, q_len, dim, n_chunks, bool(save_fp32))
         ctx.in_dtypes = (query.dtype, key.dtype, value.dtype)
-        ctx.save_for_backward(q_sg, k_r, v_r, *p_chunks)
+        ctx.save_for_backward(q_sg, k_r, v_r, *p_chunks, *p32_chunks)
         return _transpose_out_bhsg_to_bshd(out_sg, batch, kv_heads, group, q_len, dim)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        batch, heads, kv_heads, group, q_len, dim, n_chunks = ctx.meta
+        batch, heads, kv_heads, group, q_len, dim, n_chunks, save_fp32 = ctx.meta
         need_q, need_k, need_v = ctx.needs_input_grad[:3]
         if not (need_q or need_k or need_v):
-            return None, None, None, None, None
+            return None, None, None, None, None, None
 
-        q_sg, k_r, v_r, *p_chunks = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        q_sg, k_r, v_r = saved[:3]
+        p_chunks = saved[3 : 3 + n_chunks]
+        p32_chunks = saved[3 + n_chunks :] if save_fp32 else None
         go_in = (
             grad_out
             if (grad_out.dtype == q_sg.dtype and grad_out.is_contiguous())
@@ -761,8 +773,8 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
         go_sg = _transpose_go_bshd_to_bhsg(go_in, kv_heads, group)
         chunk_size = q_len // n_chunks
         dq_sg = torch.empty_like(q_sg) if need_q else None
-        dk = torch.empty_like(k_r) if need_k else None
-        dv = torch.empty_like(v_r) if need_v else None
+        dk: torch.Tensor | None = None if save_fp32 else (torch.empty_like(k_r) if need_k else None)
+        dv: torch.Tensor | None = None if save_fp32 else (torch.empty_like(v_r) if need_v else None)
         cuda_sm_ext = get_gemma4_cuda_ext() if (need_q or need_k) else None
         apply_scale = ctx.scaling != 1.0
 
@@ -772,7 +784,12 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
             goc = go_sg[:, s0 * group : s1 * group, :]
             pc = p_chunks[c]
             if need_v:
-                if c == n_chunks - 1:
+                if save_fp32:
+                    if c == n_chunks - 1:
+                        dv = bmm_fp32(pc.transpose(1, 2), goc)
+                    else:
+                        bmm_fp32(pc.transpose(1, 2), goc, out=dv[:, :s1, :])
+                elif c == n_chunks - 1:
                     torch.bmm(pc.transpose(1, 2), goc, out=dv)
                 else:
                     torch.baddbmm(dv[:, :s1, :], pc.transpose(1, 2), goc, out=dv[:, :s1, :])
@@ -781,16 +798,26 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
             vc = v_r[:, :s1, :]
             dp = torch.bmm(goc, vc.transpose(1, 2))
             ds = torch.empty_like(dp)
-            cuda_sm_ext.causal_softmax_chunk_bwd_bf16_exact(
-                dp, pc, ds, chunk_size, s0, s1, group, ctx.scaling, apply_scale
-            )
+            if save_fp32:
+                cuda_sm_ext.causal_softmax_chunk_bwd_fp32_exact(
+                    dp, p32_chunks[c], ds, chunk_size, s0, s1, group, ctx.scaling, apply_scale
+                )
+            else:
+                cuda_sm_ext.causal_softmax_chunk_bwd_bf16_exact(
+                    dp, pc, ds, chunk_size, s0, s1, group, ctx.scaling, apply_scale
+                )
             del dp
             if need_q:
                 kc = k_r[:, :s1, :]
                 torch.bmm(ds, kc, out=dq_sg[:, s0 * group : s1 * group, :])
             if need_k:
                 qc = q_sg[:, s0 * group : s1 * group, :]
-                if c == n_chunks - 1:
+                if save_fp32:
+                    if c == n_chunks - 1:
+                        dk = bmm_fp32(ds.transpose(1, 2), qc)
+                    else:
+                        bmm_fp32(ds.transpose(1, 2), qc, out=dk[:, :s1, :])
+                elif c == n_chunks - 1:
                     torch.bmm(ds.transpose(1, 2), qc, out=dk)
                 else:
                     torch.baddbmm(dk[:, :s1, :], ds.transpose(1, 2), qc, out=dk[:, :s1, :])
@@ -806,7 +833,7 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
             dk_out = dk_out.to(kd)
         if dv_out is not None and dv_out.dtype != vd:
             dv_out = dv_out.to(vd)
-        return dq_out, dk_out, dv_out, None, None
+        return dq_out, dk_out, dv_out, None, None, None
 
 
 def warm_attention_layout_kernels(
@@ -846,7 +873,6 @@ def fused_causal_matmul_global_attention(
         n_chunks = 2
     if (
         not exact_fwd
-        and not save_fp32
         and n_chunks > 1
         and query.is_cuda
         and query.dtype == torch.bfloat16
@@ -857,10 +883,18 @@ def fused_causal_matmul_global_attention(
         and dim in _POWER2_HEAD_DIMS
     ):
         cuda_sm_ext = get_gemma4_cuda_ext()
-        if (
-            cuda_sm_ext is not None
-            and hasattr(cuda_sm_ext, "causal_softmax_chunk_fwd_exact")
-            and hasattr(cuda_sm_ext, "causal_softmax_chunk_bwd_bf16_exact")
-        ):
-            return _ChunkedCausalMatmulGlobalAttention.apply(query, key, value, float(scaling), n_chunks)
+        if cuda_sm_ext is not None:
+            has_ops = (
+                hasattr(cuda_sm_ext, "causal_softmax_chunk_fwd_fp32_exact")
+                and hasattr(cuda_sm_ext, "causal_softmax_chunk_bwd_fp32_exact")
+                if save_fp32
+                else (
+                    hasattr(cuda_sm_ext, "causal_softmax_chunk_fwd_exact")
+                    and hasattr(cuda_sm_ext, "causal_softmax_chunk_bwd_bf16_exact")
+                )
+            )
+            if has_ops:
+                return _ChunkedCausalMatmulGlobalAttention.apply(
+                    query, key, value, float(scaling), n_chunks, bool(save_fp32)
+                )
     return _FusedCausalMatmulGlobalAttention.apply(query, key, value, float(scaling), bool(save_fp32), bool(exact_fwd))
