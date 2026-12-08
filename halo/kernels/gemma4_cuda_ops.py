@@ -619,12 +619,14 @@ __global__ void router_warp_top8_exact_kernel(
     const int lane = threadIdx.x & 31;
 
     const int64_t row_off = static_cast<int64_t>(warp_global) * 128;
-    uint64_t raw = *reinterpret_cast<const uint64_t*>(logits + row_off + lane * 4);
-    const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-    float2 f01 = __bfloat1622float2(p2[0]);
-    float2 f23 = __bfloat1622float2(p2[1]);
-    float v[4] = {f01.x, f01.y, f23.x, f23.y};
-    int idx[4] = {lane * 4, lane * 4 + 1, lane * 4 + 2, lane * 4 + 3};
+    float v[4];
+    int idx[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int c = lane + i * 32;
+        v[i] = __bfloat162float(logits[row_off + c]);
+        idx[i] = c;
+    }
 
     float lmax = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
     float rmax = warp_max(lmax);
@@ -636,12 +638,11 @@ __global__ void router_warp_top8_exact_kernel(
         lsum += e[i];
     }
     float rsum = warp_sum(lsum);
-    float inv_s = 1.0f / rsum;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        v[i] = e[i] * inv_s;
+        v[i] = __fdiv_rn(e[i], rsum);
+        probs_out[row_off + idx[i]] = v[i];
     }
-    *reinterpret_cast<float4*>(probs_out + row_off + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 
     float top_w[8];
     int top_i[8];
@@ -680,8 +681,8 @@ __global__ void router_warp_top8_exact_kernel(
         float sc = __bfloat162float(per_expert_scale[i_k]);
         topk_idx[static_cast<int64_t>(warp_global) * 8 + lane] = static_cast<int64_t>(i_k);
         topk_p[static_cast<int64_t>(warp_global) * 8 + lane] = p_k;
-        topk_weights[static_cast<int64_t>(warp_global) * 8 + lane] = (p_k / wsum) * sc;
-        if (lane == 0) inv_sum_out[warp_global] = 1.0f / wsum;
+        topk_weights[static_cast<int64_t>(warp_global) * 8 + lane] = __fdiv_rn(p_k, wsum) * sc;
+        if (lane == 0) inv_sum_out[warp_global] = __fdiv_rn(1.0f, wsum);
     }
 }
 
@@ -695,22 +696,26 @@ __global__ void router_softmax_exact_kernel(
     const int lane = threadIdx.x & 31;
 
     const int64_t row_off = static_cast<int64_t>(warp_global) * 128;
-    uint64_t raw = *reinterpret_cast<const uint64_t*>(logits + row_off + lane * 4);
-    const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-    float2 f01 = __bfloat1622float2(p2[0]);
-    float2 f23 = __bfloat1622float2(p2[1]);
-    float v[4] = {f01.x, f01.y, f23.x, f23.y};
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = __bfloat162float(logits[row_off + lane + i * 32]);
+    }
 
     float lmax = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
     float rmax = warp_max(lmax);
-    float e0 = expf(v[0] - rmax);
-    float e1 = expf(v[1] - rmax);
-    float e2 = expf(v[2] - rmax);
-    float e3 = expf(v[3] - rmax);
-    float rsum = warp_sum((e0 + e1) + (e2 + e3));
-    float inv_s = 1.0f / rsum;
-    *reinterpret_cast<float4*>(probs_out + row_off + lane * 4) =
-        make_float4(e0 * inv_s, e1 * inv_s, e2 * inv_s, e3 * inv_s);
+    float e[4];
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        e[i] = expf(v[i] - rmax);
+        lsum += e[i];
+    }
+    float rsum = warp_sum(lsum);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        probs_out[row_off + lane + i * 32] = __fdiv_rn(e[i], rsum);
+    }
 }
 
 __global__ void router_post_topk_exact_kernel(
@@ -735,8 +740,8 @@ __global__ void router_post_topk_exact_kernel(
     sum_p += __shfl_xor_sync(sub_mask, sum_p, 2);
     sum_p += __shfl_xor_sync(sub_mask, sum_p, 1);
     float sc = __bfloat162float(per_expert_scale[idx]);
-    topk_weights[off] = (p / sum_p) * sc;
-    if (k == 0) inv_sum_out[row] = 1.0f / sum_p;
+    topk_weights[off] = __fdiv_rn(p, sum_p) * sc;
+    if (k == 0) inv_sum_out[row] = __fdiv_rn(1.0f, sum_p);
 }
 
 __global__ void __launch_bounds__(256, 4) router_bwd_128_8_kernel(
@@ -3177,7 +3182,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v9",
+                name="halo_gemma4_cuda_ops_v10",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
