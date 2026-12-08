@@ -16,6 +16,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend
+from halo.distributed.fsdp import prepare_fsdp2_copy_in
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.grad_norm import (
     clear_precomputed_l2_norm_sq,
@@ -85,6 +86,7 @@ class _CapturedUnit:
     static_expert_grads: tuple[torch.Tensor, ...]
     static_expert_l2_sq: tuple[torch.Tensor | None, ...]
     static_expert_l2_sq_sum: torch.Tensor | None = None
+    dense_unsharded_params: tuple[nn.Parameter, ...] = ()
 
 
 class _UnitGraphAutogradFn(torch.autograd.Function):
@@ -160,6 +162,7 @@ class _Gemma4UnitGraphRunner:
         """Restore FSDP2 free hooks, release pinned graphs/mempool, and unpin EP2 equal-len state."""
         clear_precomputed_l2_norm_sq()
         for u in self._units:
+            u.group._halo_copy_in_state = None
             if getattr(u.group, "_all_gather_result", None) is not None:
                 u.group.wait_for_unshard()
         for backend in self._ep_backends:
@@ -407,6 +410,7 @@ class _Gemma4UnitGraphRunner:
                     static_expert_grads=static_exp_grads,
                     static_expert_l2_sq=static_exp_l2,
                     static_expert_l2_sq_sum=static_exp_l2_sum,
+                    dense_unsharded_params=dense_unsharded,
                 )
                 fwd_records[idx] = (fwd_g, static_x, h_out.detach())
                 del grads, h_out
@@ -535,12 +539,17 @@ class _Gemma4UnitGraphRunner:
                 and unit.trainable_fsdp_params[0]._unsharded_param.data_ptr() != unit.first_dense_ptr
             ):
                 raise RuntimeError("FSDP2 unsharded parameter storage pointer drifted during CUDA graph replay")
-            h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
-            unit.group._training_state = TrainingState.IDLE
+            # Under CUDA_DEVICE_MAX_CONNECTIONS=1, queue next unit's AllGather (deferred split-out,
+            # 0 HoL blocker) and idx+2's single-kernel copy-in BEFORE unit's CUDA graph so AG + copy-in
+            # co-issue concurrently with unit.fwd_graph.replay().
             if idx + 1 < n_units:
                 nxt = units[idx + 1]
                 nxt.group._training_state = TrainingState.FORWARD
                 nxt.group.unshard(async_op=False)
+            if idx + 2 < n_units:
+                prepare_fsdp2_copy_in(units[idx + 2].group)
+            h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
+            unit.group._training_state = TrainingState.IDLE
         self._in_flight_out = weakref.ref(h)
         return h
 
@@ -602,7 +611,10 @@ class _Gemma4UnitGraphRunner:
         )
         if self._active_key == key and self._units and sliding_mask is self._active_sliding_mask:
             if all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units) and not any(
-                _unit_has_existing_grads(u.group, u.expert_params) for u in self._units
+                any(p.grad is not None for p in u.expert_params)
+                or any(up.grad is not None for up in u.dense_unsharded_params)
+                or any(fp.unsharded_accumulated_grad is not None for fp in u.trainable_fsdp_params)
+                for u in self._units
             ):
                 return self._replay(hidden_states, position_embeddings)
             self.invalidate()

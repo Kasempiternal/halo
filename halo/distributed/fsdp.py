@@ -14,7 +14,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     AllGatherResult,
     _div_if_needed,
     _get_gradient_divide_factors,
-    foreach_all_gather,
     foreach_reduce_scatter_copy_in,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
@@ -36,7 +35,13 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag, env_non_negative_int
-from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq, precompute_missing_l2_norm_sq
+from halo.kernels.grad_norm import (
+    AlignedCopyPlan,
+    build_aligned_copy_plan,
+    clear_precomputed_l2_norm_sq,
+    launch_aligned_copy_plan,
+    precompute_missing_l2_norm_sq,
+)
 from halo.models.families.gemma4_cudagraph import invalidate_gemma4_cudagraphs
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -836,6 +841,9 @@ def fsdp2_modules(model: nn.Module) -> list[FSDPModule]:
     return [module for module in model.modules() if isinstance(module, FSDPModule)]
 
 
+_ALIGNED_COPY_DTYPES = frozenset({torch.bfloat16, torch.float32})
+
+
 def _is_simple_dim0_sharded(fp) -> bool:
     return (
         fp.fsdp_placement.dim == 0
@@ -867,24 +875,138 @@ def _can_zero_copy_single_param_ag(group: FSDPParamGroup) -> bool:
     )
 
 
-def _can_async_pinned_multi_param_ag(group: FSDPParamGroup, async_op: bool, *, grad_enabled: bool) -> bool:
+def _can_aligned_multi_param_ag(group: FSDPParamGroup, async_op: bool) -> bool:
     if (
         async_op
-        or not grad_enabled
-        or group._training_state != TrainingState.FORWARD
-        or group._reshard_after_forward
         or len(group.fsdp_params) <= 1
         or not isinstance(group.mesh_info, FSDPMeshInfo)
         or compiled_autograd_enabled()
         or group._all_gather_process_group.size() <= 1
     ):
         return False
+    dtype0 = group.fsdp_params[0].param_dtype or group.fsdp_params[0].orig_dtype
+    if dtype0 not in _ALIGNED_COPY_DTYPES:
+        return False
     return all(
         _is_simple_dim0_sharded(fp)
-        and len(fp.all_gather_outputs) == 1
-        and fp.all_gather_outputs[0].untyped_storage().size() > 0
+        and (fp.param_dtype or fp.orig_dtype) == dtype0
+        and fp._sharded_param_data.dtype == dtype0
+        and fp._sharded_param_data.is_contiguous()
+        and fp._sharded_param_data.numel() == fp.padded_sharded_param_size.numel()
         for fp in group.fsdp_params
     )
+
+
+def _has_live_pinned_ag_outputs(group: FSDPParamGroup) -> bool:
+    return all(
+        len(fp.all_gather_outputs) == 1 and fp.all_gather_outputs[0].untyped_storage().size() > 0
+        for fp in group.fsdp_params
+    )
+
+
+def _aligned_slot_elems(raw_numel: int, elem_size: int) -> int:
+    align_elems = max(1, 16 // elem_size)
+    return ((raw_numel + align_elems - 1) // align_elems) * align_elems
+
+
+def _get_or_build_copy_in_plan(
+    group: FSDPParamGroup,
+) -> tuple[AlignedCopyPlan, torch.dtype, tuple[int, ...], tuple[int, ...], int] | None:
+    fps = group.fsdp_params
+    dtype = fps[0]._sharded_param_data.dtype
+    elem_size = fps[0]._sharded_param_data.element_size()
+    key = (dtype, tuple((fp._sharded_param_data.data_ptr(), fp._sharded_param_data.numel()) for fp in fps))
+    cached = getattr(group, "_halo_copy_in_plan", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    raw_splits = tuple(fp._sharded_param_data.numel() for fp in fps)
+    al_splits = tuple(_aligned_slot_elems(n, elem_size) for n in raw_splits)
+    segs: list[tuple[int, int, int]] = []
+    zeros: list[tuple[int, int]] = []
+    off = 0
+    for fp, n_raw, n_al in zip(fps, raw_splits, al_splits, strict=True):
+        segs.append((fp._sharded_param_data.data_ptr(), off * elem_size, n_raw * elem_size))
+        if n_al > n_raw:
+            zeros.append(((off + n_raw) * elem_size, (n_al - n_raw) * elem_size))
+        off += n_al
+    plan = build_aligned_copy_plan(segs, flat_is_dst=True, device=group.device, zeros=zeros)
+    if plan is None:
+        return None
+    res = (plan, dtype, raw_splits, al_splits, off)
+    group._halo_copy_in_plan = (key, res)
+    return res
+
+
+def _get_or_build_split_out_plan(
+    group: FSDPParamGroup,
+    world_size: int,
+    raw_splits: tuple[int, ...],
+    al_splits: tuple[int, ...],
+    in_numel_al: int,
+) -> AlignedCopyPlan | None:
+    fps = group.fsdp_params
+    elem_size = fps[0].all_gather_outputs[0].element_size()
+    key = (world_size, in_numel_al, tuple(fp.all_gather_outputs[0].data_ptr() for fp in fps))
+    cached = getattr(group, "_halo_split_out_plan", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    segs: list[tuple[int, int, int]] = []
+    for r in range(world_size):
+        off = r * in_numel_al
+        for fp, n_raw, n_al in zip(fps, raw_splits, al_splits, strict=True):
+            segs.append((fp.all_gather_outputs[0].data_ptr() + r * n_raw * elem_size, off * elem_size, n_raw * elem_size))
+            off += n_al
+    plan = build_aligned_copy_plan(segs, flat_is_dst=False, device=group.device)
+    if plan is None:
+        return None
+    group._halo_split_out_plan = (key, plan)
+    return plan
+
+
+def _get_or_build_chunk_cat_plan(
+    group: FSDPParamGroup,
+    unsharded_grads: list[torch.Tensor],
+    world_size: int,
+) -> tuple[AlignedCopyPlan, tuple[int, ...], int] | None:
+    dtype = unsharded_grads[0].dtype
+    if dtype not in _ALIGNED_COPY_DTYPES:
+        return None
+    elem_size = unsharded_grads[0].element_size()
+    key = (world_size, dtype, tuple((g.data_ptr(), g.shape) for g in unsharded_grads))
+    cached = getattr(group, "_halo_chunk_cat_plan", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    al_splits_list: list[int] = []
+    chunk_meta: list[tuple[int, int, int]] = []
+    for g in unsharded_grads:
+        if not g.is_contiguous() or g.ndim < 1:
+            return None
+        d0 = g.size(0)
+        c0 = (d0 + world_size - 1) // world_size
+        row_el = g.numel() // d0
+        al_splits_list.append(_aligned_slot_elems(c0 * row_el, elem_size))
+        chunk_meta.append((d0, c0, row_el))
+    al_splits = tuple(al_splits_list)
+    shard_numel_al = sum(al_splits)
+    segs: list[tuple[int, int, int]] = []
+    zeros: list[tuple[int, int]] = []
+    for r in range(world_size):
+        off = r * shard_numel_al
+        for g, (d0, c0, row_el), n_al in zip(unsharded_grads, chunk_meta, al_splits, strict=True):
+            r0 = min(r * c0, d0)
+            r1 = min((r + 1) * c0, d0)
+            actual = (r1 - r0) * row_el
+            if actual > 0:
+                segs.append((g.data_ptr() + r0 * row_el * elem_size, off * elem_size, actual * elem_size))
+            if actual < n_al:
+                zeros.append(((off + actual) * elem_size, (n_al - actual) * elem_size))
+            off += n_al
+    plan = build_aligned_copy_plan(segs, flat_is_dst=True, device=group.device, zeros=zeros)
+    if plan is None:
+        return None
+    res = (plan, al_splits, shard_numel_al)
+    group._halo_chunk_cat_plan = (key, res)
+    return res
 
 
 def _release_prev_ag_state(group: FSDPParamGroup) -> None:
@@ -894,14 +1016,82 @@ def _release_prev_ag_state(group: FSDPParamGroup) -> None:
         group.comm_ctx.all_gather_state = None
 
 
+@torch.no_grad()
+def prepare_fsdp2_copy_in(group: FSDPParamGroup) -> bool:
+    """Pre-launch single-kernel 16B-aligned AllGather copy-in on copy_in_stream without blocking ag_stream."""
+    if (
+        group.device.type != "cuda"
+        or group.is_unsharded
+        or group._all_gather_result is not None
+        or getattr(group, "_halo_copy_in_state", None) is not None
+        or not _can_aligned_multi_param_ag(group, async_op=False)
+    ):
+        return False
+    pg = group._all_gather_process_group
+    world_size, rank = pg.size(), pg.rank()
+    copy_in_stream = group.comm_ctx.all_gather_copy_in_stream
+    with group.device_handle.stream(copy_in_stream):
+        plan_bundle = _get_or_build_copy_in_plan(group)
+        if plan_bundle is None:
+            return False
+        plan, dtype, raw_splits, al_splits, in_numel_al = plan_bundle
+        ag_out = group._all_gather_comm.allocate((in_numel_al * world_size,), dtype=dtype, device=group.device)
+        ag_in = ag_out.narrow(0, in_numel_al * rank, in_numel_al)
+        if not launch_aligned_copy_plan(plan, ag_in):
+            return False
+        ci_ev = copy_in_stream.record_event()
+    ag_out.record_stream(copy_in_stream)
+    group._halo_copy_in_state = (ag_out, ag_in, ci_ev, dtype, raw_splits, al_splits, in_numel_al)
+    return True
+
+
+def _queue_async_split_out(group: FSDPParamGroup) -> bool:
+    """Queue 1-launch 16B-aligned split-out on ag_stream for an already-queued pinned group (prefetch-only)."""
+    if (
+        getattr(group, "_halo_ag_mode", None) != "deferred_split"
+        or not torch.is_grad_enabled()
+        or group._reshard_after_forward
+        or not _has_live_pinned_ag_outputs(group)
+    ):
+        return False
+    ag_res = group._all_gather_result
+    meta = getattr(group, "_halo_ag_meta", None)
+    if ag_res is None or meta is None:
+        return False
+    world_size, raw_splits, al_splits, in_numel_al = meta
+    ag_stream = group.comm_ctx.all_gather_stream
+    with torch.no_grad():
+        last_bwd_ev = getattr(group, "_halo_last_bwd_event", None)
+        if last_bwd_ev is not None:
+            ag_stream.wait_event(last_bwd_ev)
+            group._halo_last_bwd_event = None
+        else:
+            ag_stream.wait_stream(group.device_handle.current_stream())
+        with group.device_handle.stream(ag_stream):
+            sp_plan = _get_or_build_split_out_plan(group, world_size, raw_splits, al_splits, in_numel_al)
+            if sp_plan is None or not launch_aligned_copy_plan(sp_plan, ag_res.all_gather_output):
+                return False
+            copy_out_ev = ag_stream.record_event()
+        ag_res.all_gather_output.record_stream(ag_stream)
+        group._halo_ag_mode = "async_copy_out"
+        group._all_gather_result = AllGatherResult(
+            ag_res.all_gather_output,
+            copy_out_ev,
+            None,
+            ag_res.param_all_gather_input_dtypes,
+            ag_res.param_all_gather_input_numels,
+            ag_res.all_gather_input_split_sizes,
+        )
+    return True
+
+
 def _scatter_reduce_output_to_sharded_grads(
     fsdp_params: list,
-    padded_unsharded_sizes: tuple[torch.Size, ...],
+    shard_offsets_or_sizes: Sequence[int],
     reduce_output: torch.Tensor,
-    world_size: int,
 ) -> None:
     flat_grad_offset = 0
-    for padded_unsharded_size, fsdp_param in zip(padded_unsharded_sizes, fsdp_params, strict=True):
+    for shard_step, fsdp_param in zip(shard_offsets_or_sizes, fsdp_params, strict=True):
         new_sharded_grad = torch.as_strided(
             reduce_output,
             size=fsdp_param.sharded_size,
@@ -919,11 +1109,11 @@ def _scatter_reduce_output_to_sharded_grads(
         if not compiled_autograd_enabled():
             for hook in (getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", {}) or {}).values():
                 hook(fsdp_param.sharded_param)
-        flat_grad_offset += padded_unsharded_size.numel() // world_size
+        flat_grad_offset += shard_step
 
 
 def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
-    """Attach zero-copy 1-param AG/RS, async side-stream copy-out/chunk_cat, and record_stream RS release on CUDA."""
+    """Attach zero-copy 1-param AG/RS, HoL-free 16B-aligned Triton pack/unpack, and record_stream RS release on CUDA."""
     if group.device.type != "cuda" or getattr(group, "_halo_fast_collectives_installed", False):
         return
     orig_unshard = group.unshard
@@ -974,64 +1164,61 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
                 )
             return
 
-        if _can_async_pinned_multi_param_ag(group, async_op, grad_enabled=grad_enabled):
+        if _can_aligned_multi_param_ag(group, async_op):
             with torch.no_grad():
                 pg = group._all_gather_process_group
-                world_size = pg.size()
+                world_size, rank = pg.size(), pg.rank()
                 copy_in_stream, ag_stream = group.comm_ctx.get_all_gather_streams(False, group._training_state)
                 _release_prev_ag_state(group)
-                ag_res = foreach_all_gather(
-                    group.fsdp_params, pg, False, copy_in_stream, ag_stream, group.device, group._all_gather_comm
-                )
-                if ag_res is None:
-                    return
-                if len(ag_res.all_gather_input_split_sizes) != len(group.fsdp_params):
-                    group._halo_ag_mode = None
-                    group._all_gather_result = ag_res
-                    return
-                last_bwd_ev = getattr(group, "_halo_last_bwd_event", None)
-                if last_bwd_ev is not None:
-                    ag_stream.wait_event(last_bwd_ev)
-                    group._halo_last_bwd_event = None
+                pre = getattr(group, "_halo_copy_in_state", None)
+                group._halo_copy_in_state = None
+                if pre is not None:
+                    ag_out, ag_in, ci_ev, dtype, raw_splits, al_splits, in_numel_al = pre
+                    ag_stream.wait_event(ci_ev)
                 else:
-                    ag_stream.wait_stream(group.device_handle.current_stream())
-                ag_out_2d = ag_res.all_gather_output.view(world_size, -1)
-                outs = [
-                    fp.all_gather_outputs[0].view(world_size, -1).view(torch.uint8)
-                    if ag_res.all_gather_output.dtype == torch.uint8
-                    else fp.all_gather_outputs[0].view(world_size, -1)
-                    for fp in group.fsdp_params
-                ]
-                non_inf = [o for o in outs if not o.is_inference()]
-                with group.device_handle.stream(ag_stream):
-                    if non_inf:
-                        with torch.autograd._unsafe_preserve_version_counter(tuple(non_inf)):
-                            torch.ops.fsdp.split_with_sizes_copy(
-                                ag_out_2d, ag_res.all_gather_input_split_sizes, dim=1, out=outs
+                    launched = False
+                    with group.device_handle.stream(copy_in_stream):
+                        plan_bundle = _get_or_build_copy_in_plan(group)
+                        if plan_bundle is not None:
+                            plan, dtype, raw_splits, al_splits, in_numel_al = plan_bundle
+                            ag_out = group._all_gather_comm.allocate(
+                                (in_numel_al * world_size,), dtype=dtype, device=group.device
                             )
-                    else:
-                        torch.ops.fsdp.split_with_sizes_copy(
-                            ag_out_2d, ag_res.all_gather_input_split_sizes, dim=1, out=outs
-                        )
-                    copy_out_ev = ag_stream.record_event()
-                ag_res.all_gather_output.record_stream(ag_stream)
-                group._halo_ag_mode = "async_copy_out"
+                            ag_in = ag_out.narrow(0, in_numel_al * rank, in_numel_al)
+                            launched = launch_aligned_copy_plan(plan, ag_in)
+                    if not launched:
+                        group._halo_ag_mode = None
+                        orig_unshard(async_op=async_op)
+                        return
+                    ag_stream.wait_stream(copy_in_stream)
+                # Leave split-out deferred until wait_for_unshard so under CUDA_DEVICE_MAX_CONNECTIONS=1
+                # no dependent kernel on ag_stream head-of-line blocks the running compute CUDA graph.
+                ag_out.record_stream(ag_stream)
+                with group.device_handle.stream(ag_stream):
+                    work = group._all_gather_comm(
+                        output_tensor=ag_out, input_tensor=ag_in, group=pg, async_op=False
+                    )
+                    ag_ev = ag_stream.record_event()
+                group._halo_ag_mode = "deferred_split"
+                group._halo_ag_meta = (world_size, raw_splits, al_splits, in_numel_al)
                 group._all_gather_result = AllGatherResult(
-                    ag_res.all_gather_output,
-                    copy_out_ev,
-                    None,
-                    ag_res.param_all_gather_input_dtypes,
-                    ag_res.param_all_gather_input_numels,
-                    ag_res.all_gather_input_split_sizes,
+                    ag_out,
+                    ag_ev,
+                    work,
+                    [[dtype] for _ in raw_splits],
+                    [[n] for n in raw_splits],
+                    list(raw_splits),
                 )
             return
 
+        group._halo_copy_in_state = None
         group._halo_ag_mode = None
         orig_unshard(async_op=async_op)
 
     @torch.no_grad()
     def fast_wait_for_unshard() -> None:
-        if getattr(group, "_halo_ag_mode", None) not in ("zero_copy", "async_copy_out"):
+        mode = getattr(group, "_halo_ag_mode", None)
+        if mode not in ("zero_copy", "async_copy_out", "deferred_split"):
             orig_wait()
             return
         group._halo_ag_mode = None
@@ -1040,12 +1227,34 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
             return
         if group._training_state == TrainingState.FORWARD:
             _release_prev_ag_state(group)
+        cur_stream = group.device_handle.current_stream()
         if ag_res.all_gather_event is not None:
-            group.device_handle.current_stream().wait_event(ag_res.all_gather_event)
+            cur_stream.wait_event(ag_res.all_gather_event)
         if isinstance(ag_res.all_gather_work, dist.distributed_c10d.Work):
             ag_res.all_gather_work.wait()
-        for fp in group.fsdp_params:
-            fp.init_unsharded_param()
+        if mode == "deferred_split":
+            world_size, raw_splits, al_splits, in_numel_al = group._halo_ag_meta
+            group._halo_ag_meta = None
+            dtype = ag_res.all_gather_output.dtype
+            if not _has_live_pinned_ag_outputs(group):
+                for n_raw, fp in zip(raw_splits, group.fsdp_params, strict=True):
+                    fp.init_all_gather_outputs([n_raw], [dtype], world_size, group.device, False)
+                    fp.alloc_all_gather_outputs()
+            sp_plan = _get_or_build_split_out_plan(group, world_size, raw_splits, al_splits, in_numel_al)
+            if sp_plan is None or not launch_aligned_copy_plan(sp_plan, ag_res.all_gather_output):
+                ag_out_2d = ag_res.all_gather_output.view(world_size, in_numel_al)
+                off = 0
+                for fp, n_raw, n_al in zip(group.fsdp_params, raw_splits, al_splits, strict=True):
+                    fp.all_gather_outputs[0].view(world_size, n_raw).copy_(ag_out_2d[:, off : off + n_raw])
+                    off += n_al
+            ag_res.all_gather_output.record_stream(cur_stream)
+        else:
+            group._halo_ag_meta = None
+        if compiled_autograd_enabled() or not getattr(group, "_halo_unsharded_inited", False):
+            for fp in group.fsdp_params:
+                fp.init_unsharded_param()
+            if not compiled_autograd_enabled():
+                group._halo_unsharded_inited = True
         group._to_unsharded()
         group._all_gather_result = None
 
@@ -1112,9 +1321,6 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
         prediv, postdiv, rs_op, _ar_op = _get_gradient_divide_factors(
             pg, None, reduce_dtype, group.device.type, group.gradient_divide_factor, group.force_sum_reduction_for_comms
         )
-        padded_sizes = tuple(_get_dim0_padded_size(g.size(), world_size) for g in unsharded_grads)
-        rs_in_numel = sum(s.numel() for s in padded_sizes)
-        rs_out_numel = rs_in_numel // world_size
 
         rs_stream.wait_stream(cur_stream)
         for g in unsharded_grads:
@@ -1129,11 +1335,31 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
             and grad_dtype == reduce_dtype
         )
         with group.device_handle.stream(rs_stream):
+            cc_bundle = (
+                _get_or_build_chunk_cat_plan(group, unsharded_grads, world_size)
+                if (not single_zero_copy and grad_dtype == reduce_dtype)
+                else None
+            )
+            rs_in = None
             if single_zero_copy:
                 rs_in = unsharded_grads[0].view(-1)
-            else:
+                rs_out_numel = rs_in.numel() // world_size
+                shard_steps: Sequence[int] = (rs_out_numel,)
+            elif cc_bundle is not None:
+                cc_plan, al_splits, rs_out_numel = cc_bundle
+                cand = group._reduce_scatter_comm.allocate(
+                    (rs_out_numel * world_size,), dtype=reduce_dtype, device=group.device
+                )
+                if launch_aligned_copy_plan(cc_plan, cand):
+                    rs_in = cand
+                    shard_steps = al_splits
+            if rs_in is None:
+                padded_sizes = tuple(_get_dim0_padded_size(g.size(), world_size) for g in unsharded_grads)
+                rs_in_numel = sum(s.numel() for s in padded_sizes)
+                rs_out_numel = rs_in_numel // world_size
                 rs_in = group._reduce_scatter_comm.allocate((rs_in_numel,), dtype=reduce_dtype, device=group.device)
                 foreach_reduce_scatter_copy_in(unsharded_grads, rs_in, world_size)
+                shard_steps = tuple(s.numel() // world_size for s in padded_sizes)
             unsharded_grads.clear()
             reduce_output = group._reduce_scatter_comm.allocate(
                 (rs_out_numel,), dtype=reduce_dtype, device=group.device
@@ -1143,7 +1369,7 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
             rs_ev = rs_stream.record_event()
             _div_if_needed(reduce_output, postdiv)
             reduce_output = _to_dtype_if_needed(reduce_output, group._orig_dtype)
-            _scatter_reduce_output_to_sharded_grads(fsdp_params_with_grad, padded_sizes, reduce_output, world_size)
+            _scatter_reduce_output_to_sharded_grads(fsdp_params_with_grad, shard_steps, reduce_output)
             post_ev = rs_stream.record_event()
             group._post_reduce_event = post_ev
         group.comm_ctx.reduce_scatter_state = ReduceScatterState(rs_in, rs_ev)
@@ -1164,7 +1390,7 @@ def _install_fast_fsdp2_collectives(model: nn.Module) -> None:
 
 
 def prefetch_fsdp2_root(model: nn.Module) -> bool:
-    """Queue root FSDP2 group (and its configured forward-prefetch targets) ahead of start-of-step host overhead."""
+    """Queue root FSDP2 group and its forward-prefetch chain ahead of start-of-step host overhead, HoL-free."""
     if not (torch.cuda.is_available() and isinstance(model, FSDPModule)):
         return False
     state = model._get_fsdp_state()
@@ -1193,19 +1419,50 @@ def prefetch_fsdp2_root(model: nn.Module) -> bool:
         comm_ctx.all_gather_copy_in_stream.wait_event(optim_ev)
         comm_ctx.all_gather_stream.wait_event(optim_ev)
         state._state_ctx.post_optim_event = optim_ev
+
+    # 1. Queue Root zero-copy AllGather on ag_stream.
     with root_group.use_training_state(TrainingState.FORWARD):
         root_group.unshard(async_op=False)
-    for ahead_state in getattr(state, "_states_to_forward_prefetch", ()):
-        ahead_group = getattr(ahead_state, "_fsdp_param_group", None)
-        if (
-            ahead_group is not None
-            and ahead_group.device.type == "cuda"
-            and ahead_group._training_state == TrainingState.IDLE
-            and not ahead_group.is_unsharded
-            and ahead_group._all_gather_result is None
-            and ahead_group.fsdp_params
-        ):
-            FSDPParamGroup._prefetch_unshard(ahead_group, "forward")
+
+    ahead_states = [
+        s
+        for s in getattr(state, "_states_to_forward_prefetch", ())
+        if (g := getattr(s, "_fsdp_param_group", None)) is not None
+        and g.device.type == "cuda"
+        and g._training_state == TrainingState.IDLE
+        and not g.is_unsharded
+        and g._all_gather_result is None
+        and g.fsdp_params
+    ]
+    # 2. Overlap Unit 0's 1-launch copy-in (copy_in_stream) behind Root AG BEFORE queuing
+    #    embed_backbone AG on ag_stream (prevents HoL blocking under CUDA_DEVICE_MAX_CONNECTIONS=1).
+    for ahead_state in ahead_states:
+        ahead_group = ahead_state._fsdp_param_group
+        if len(ahead_group.fsdp_params) > 1:
+            prepare_fsdp2_copy_in(ahead_group)
+    # 3. Queue embed_backbone AG + Unit 0 AG (deferred split-out so Unit 1 copy-in overlaps Unit 0 AG!).
+    multi_ahead: list[tuple[object, FSDPParamGroup]] = []
+    for ahead_state in ahead_states:
+        ahead_group = ahead_state._fsdp_param_group
+        FSDPParamGroup._prefetch_unshard(ahead_group, "forward")
+        if len(ahead_group.fsdp_params) > 1:
+            multi_ahead.append((ahead_state, ahead_group))
+    # 4. Overlap Unit 1's 1-launch copy-in (copy_in_stream) behind Unit 0 AG, then unpack Unit 0 on ag_stream
+    #    while CPU runs logging/dataloader/BatchRecorder.
+    for ahead_state, ahead_group in multi_ahead:
+        for next_state in getattr(ahead_state, "_states_to_forward_prefetch", ()):
+            next_group = getattr(next_state, "_fsdp_param_group", None)
+            if (
+                next_group is not None
+                and next_group.device.type == "cuda"
+                and next_group._training_state == TrainingState.IDLE
+                and not next_group.is_unsharded
+                and next_group._all_gather_result is None
+                and len(next_group.fsdp_params) > 1
+            ):
+                prepare_fsdp2_copy_in(next_group)
+                break
+        _queue_async_split_out(ahead_group)
     return True
 
 
@@ -1215,13 +1472,16 @@ def cancel_fsdp2_root_prefetch(model: nn.Module) -> None:
         return
     state = model._get_fsdp_state()
     groups = [state._fsdp_param_group]
-    groups.extend(
-        getattr(ahead_state, "_fsdp_param_group", None)
-        for ahead_state in getattr(state, "_states_to_forward_prefetch", ())
-    )
+    for ahead_state in getattr(state, "_states_to_forward_prefetch", ()):
+        groups.append(getattr(ahead_state, "_fsdp_param_group", None))
+        for next_state in getattr(ahead_state, "_states_to_forward_prefetch", ()):
+            next_group = getattr(next_state, "_fsdp_param_group", None)
+            if next_group is not None:
+                next_group._halo_copy_in_state = None
     for group in groups:
         if group is None:
             continue
+        group._halo_copy_in_state = None
         if group._all_gather_result is not None:
             group.wait_for_unshard()
         if group.is_unsharded:
@@ -1238,10 +1498,12 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     invalidate_gemma4_cudagraphs(model)
     clear_precomputed_l2_norm_sq()
     for group in fsdp2_param_groups(model):
+        group._halo_copy_in_state = None
         if group._all_gather_result is not None:
             group.wait_for_unshard()
         group._training_state = TrainingState.IDLE
         group._halo_last_bwd_event = None
+        group._halo_unsharded_inited = False
     if isinstance(model, FSDPModule):
         state = model._get_fsdp_state()
         if hasattr(state, "_state_ctx"):

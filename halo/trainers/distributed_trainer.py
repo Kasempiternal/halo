@@ -667,6 +667,35 @@ class DistributedTrainerMixin(
             return False
         return prefetch_fsdp2_root(model)
 
+    def _can_prefetch_next_step(self, control) -> bool:
+        return (
+            control is not None
+            and not control.should_evaluate
+            and not control.should_save
+            and not control.should_training_stop
+            and not control.should_epoch_stop
+            and (self.state.max_steps <= 0 or self.state.global_step < self.state.max_steps)
+        )
+
+    def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
+        """Start FSDP2 root+Unit0 prefetch right after step-end sync when step metrics are already coalesced."""
+        prefetched = False
+        control = getattr(self, "control", None)
+        bundle = getattr(self, "_coalesced_step_log", None)
+        if (
+            bundle is not None
+            and hasattr(self, "state")
+            and self.state.global_step > 0
+            and bundle.get("step") == self.state.global_step
+            and self._can_prefetch_next_step(control)
+        ):
+            if hasattr(self, "_settle_device_verdict") and getattr(control, "should_log", False):
+                self._settle_device_verdict()
+            prefetched = self._maybe_prefetch_fsdp2_root()
+        super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
+        if prefetched and not self._can_prefetch_next_step(control):
+            cancel_fsdp2_root_prefetch(self._top_level_model())
+
     def get_batch_samples(self, epoch_iterator, *args, **kwargs):
         """Prefetch FSDP2 root weights ahead of DataLoader H2D and batch-recording overhead."""
         prefetched = self._maybe_prefetch_fsdp2_root()
@@ -696,26 +725,10 @@ class DistributedTrainerMixin(
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
-            if (
-                control is not None
-                and not control.should_evaluate
-                and not control.should_save
-                and not control.should_training_stop
-                and not control.should_epoch_stop
-                and (self.state.max_steps <= 0 or self.state.global_step < self.state.max_steps)
-            ):
+            if self._can_prefetch_next_step(control):
                 prefetched = self._maybe_prefetch_fsdp2_root()
         super().log(logs, start_time)
-        if (
-            prefetched
-            and control is not None
-            and (
-                control.should_evaluate
-                or control.should_save
-                or control.should_training_stop
-                or control.should_epoch_stop
-            )
-        ):
+        if prefetched and not self._can_prefetch_next_step(control):
             cancel_fsdp2_root_prefetch(self._top_level_model())
 
     def training_step(self, model, inputs, num_items_in_batch=None):
