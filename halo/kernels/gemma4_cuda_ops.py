@@ -752,31 +752,31 @@ __global__ void reduce_router_dscale_kernel(
 }
 
 // =========================================================================
-// 3. Causal Softmax (Full & Chunked) + GQA-2 KV Expand/Reduce (for attention)
+// 3. Causal Softmax (Full & Chunked, Continuous kv_len <= 4096) + GQA-2 KV
 // =========================================================================
-template<int BLOCK_THREADS, int MAX_S>
-__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_exact_kernel(
+template<int BLOCK_THREADS, int MAX_KV, bool USE_CS>
+__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_kernel(
     const float* __restrict__ scores,
     __nv_bfloat16* __restrict__ probs_bf16,
     float* __restrict__ probs_fp32,
-    int q_len,
-    float scale,
-    bool apply_scale,
-    bool save_fp32
+    int q_chunk, int q_offset, int kv_len, int group,
+    float scale, bool apply_scale, bool save_fp32
 ) {
     const int row = blockIdx.x;
-    const int q_pos = row % q_len;
-    const int valid_len = q_pos + 1;
+    const int local_q = (group == 1) ? (row % q_chunk) : ((row / group) % q_chunk);
+    const int raw_valid = q_offset + local_q + 1;
+    const int valid_len = (raw_valid < kv_len) ? raw_valid : kv_len;
     const int tid = threadIdx.x;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
-    constexpr int VEC_ITERS = MAX_S / (BLOCK_THREADS * 4);
+    constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 4 - 1) / (BLOCK_THREADS * 4);
 
-    const int64_t base = static_cast<int64_t>(row) * MAX_S;
+    const int64_t base = static_cast<int64_t>(row) * kv_len;
     const float4* s_v = reinterpret_cast<const float4*>(scores + base);
     uint64_t* pb_v = reinterpret_cast<uint64_t*>(probs_bf16 + base);
     float4* pf_v = save_fp32 ? reinterpret_cast<float4*>(probs_fp32 + base) : nullptr;
 
     __shared__ float smem[64];
+    const int n_vec_kv = kv_len >> 2;
     const int n_vec_valid = (valid_len + 3) >> 2;
 
     float4 regs[VEC_ITERS];
@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_exact_ker
     for (int k = 0; k < VEC_ITERS; ++k) {
         int vi = tid + k * BLOCK_THREADS;
         if (vi < n_vec_valid) {
-            float4 v = s_v[vi];
+            float4 v = ld_f4<USE_CS>(&s_v[vi]);
             int c0 = vi * 4;
             if (apply_scale) { v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale; }
             if (c0 + 3 >= valid_len) {
@@ -828,37 +828,36 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_exact_ker
             __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
             pp[0] = __floats2bfloat162_rn(v.x, v.y);
             pp[1] = __floats2bfloat162_rn(v.z, v.w);
-            pb_v[vi] = packed;
+            if constexpr (USE_CS) { __stcs(&pb_v[vi], packed); } else { pb_v[vi] = packed; }
             if (save_fp32) pf_v[vi] = v;
-        } else {
-            pb_v[vi] = 0ULL;
+        } else if (vi < n_vec_kv) {
+            if constexpr (USE_CS) { __stcs(&pb_v[vi], 0ULL); } else { pb_v[vi] = 0ULL; }
             if (save_fp32) pf_v[vi] = z4;
         }
     }
 }
 
-template<int BLOCK_THREADS, int MAX_S>
+template<int BLOCK_THREADS, int MAX_KV>
 __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_kernel(
     const __nv_bfloat16* __restrict__ dp,
     const float* __restrict__ probs_fp32,
     __nv_bfloat16* __restrict__ ds,
-    int q_len,
-    float scale,
-    bool apply_scale
+    int q_len, int kv_len, float scale, bool apply_scale
 ) {
     const int row = blockIdx.x;
-    const int q_pos = row % q_len;
-    const int valid_len = q_pos + 1;
+    const int raw_valid = (row % q_len) + 1;
+    const int valid_len = (raw_valid < kv_len) ? raw_valid : kv_len;
     const int tid = threadIdx.x;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
-    constexpr int VEC_ITERS = MAX_S / (BLOCK_THREADS * 4);
+    constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 4 - 1) / (BLOCK_THREADS * 4);
 
-    const int64_t base = static_cast<int64_t>(row) * MAX_S;
+    const int64_t base = static_cast<int64_t>(row) * kv_len;
     const uint64_t* dp_v = reinterpret_cast<const uint64_t*>(dp + base);
     const float4* p_v = reinterpret_cast<const float4*>(probs_fp32 + base);
     uint64_t* ds_v = reinterpret_cast<uint64_t*>(ds + base);
 
     __shared__ float smem[32];
+    const int n_vec_kv = kv_len >> 2;
     const int n_vec_valid = (valid_len + 3) >> 2;
 
     float4 dpr[VEC_ITERS], pr[VEC_ITERS];
@@ -906,32 +905,34 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_ker
             pp[0] = __floats2bfloat162_rn(x0, x1);
             pp[1] = __floats2bfloat162_rn(x2, x3);
             ds_v[vi] = packed;
-        } else {
+        } else if (vi < n_vec_kv) {
             ds_v[vi] = 0ULL;
         }
     }
 }
 
-template<int BLOCK_THREADS, int MAX_S>
-__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_bf16_exact_kernel(
+template<int BLOCK_THREADS, int MAX_KV, bool USE_CS>
+__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_bf16_kernel(
     const __nv_bfloat16* __restrict__ dp,
     const __nv_bfloat16* __restrict__ probs_bf16,
     __nv_bfloat16* __restrict__ ds,
-    int q_len, float scale, bool apply_scale
+    int q_chunk, int q_offset, int kv_len, int group, float scale, bool apply_scale
 ) {
     const int row = blockIdx.x;
-    const int q_pos = row % q_len;
-    const int valid_len = q_pos + 1;
+    const int local_q = (group == 1) ? (row % q_chunk) : ((row / group) % q_chunk);
+    const int raw_valid = q_offset + local_q + 1;
+    const int valid_len = (raw_valid < kv_len) ? raw_valid : kv_len;
     const int tid = threadIdx.x;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
-    constexpr int VEC_ITERS = MAX_S / (BLOCK_THREADS * 8);
+    constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 8 - 1) / (BLOCK_THREADS * 8);
 
-    const int64_t base = static_cast<int64_t>(row) * MAX_S;
+    const int64_t base = static_cast<int64_t>(row) * kv_len;
     const float4* dp_v = reinterpret_cast<const float4*>(dp + base);
     const float4* p_v = reinterpret_cast<const float4*>(probs_bf16 + base);
     float4* ds_v = reinterpret_cast<float4*>(ds + base);
 
     __shared__ float smem[32];
+    const int n_vec_kv = kv_len >> 3;
     const int n_vec_valid = (valid_len + 7) >> 3;
 
     float4 dpr[VEC_ITERS], pr[VEC_ITERS];
@@ -940,8 +941,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_bf16_exac
     for (int k = 0; k < VEC_ITERS; ++k) {
         int vi = tid + k * BLOCK_THREADS;
         if (vi < n_vec_valid) {
-            float4 dr = dp_v[vi];
-            float4 pv = p_v[vi];
+            float4 dr = ld_f4<USE_CS>(&dp_v[vi]);
+            float4 pv = ld_f4<USE_CS>(&p_v[vi]);
             dpr[k] = dr;
             pr[k] = pv;
             const __nv_bfloat162* db = reinterpret_cast<const __nv_bfloat162*>(&dr);
@@ -978,9 +979,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_bf16_exac
                 if (c0 + 2 * j + 1 >= valid_len) x1 = 0.0f;
                 ob[j] = __floats2bfloat162_rn(x0, x1);
             }
-            ds_v[vi] = outv;
-        } else {
-            ds_v[vi] = z4;
+            st_f4<USE_CS>(&ds_v[vi], outv);
+        } else if (vi < n_vec_kv) {
+            st_f4<USE_CS>(&ds_v[vi], z4);
         }
     }
 }
@@ -1031,179 +1032,51 @@ __global__ void reduce_dkv_gqa2_d256_kernel(
     __stcs(&dst[dst_off], out);
 }
 
-template<int BLOCK_THREADS, int MAX_KV>
-__global__ void causal_softmax_chunk_fwd_kernel(
-    const float* __restrict__ scores, __nv_bfloat16* __restrict__ probs_bf16,
-    int q_chunk, int q_offset, int kv_len, int group, float scale, bool apply_scale
+// =========================================================================
+// 4. Shared 16x8 Partial-dW Reduction + PostAttn, PostFFN, RMSNorm Bwd
+// =========================================================================
+__device__ __forceinline__ void reduce_16x8_tile_to_bf16(
+    const float* __restrict__ src_base,
+    __nv_bfloat16* __restrict__ dst_col,
+    float4* smr, int n_ctas, int stride_h, int tid
 ) {
-    const int row = blockIdx.x;
-    const int local_q = (row / group) % q_chunk;
-    const int valid_len = q_offset + local_q + 1;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
-    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
-    constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 4 - 1) / (BLOCK_THREADS * 4);
-
-    const int64_t base = static_cast<int64_t>(row) * kv_len;
-    const float4* s_v = reinterpret_cast<const float4*>(scores + base);
-    uint64_t* pb_v = reinterpret_cast<uint64_t*>(probs_bf16 + base);
-
-    __shared__ float smem[NUM_WARPS];
-    const int n_vec_kv = kv_len >> 2;
-    const int n_vec_valid = (valid_len + 3) >> 2;
-
-    float4 regs[VEC_ITERS];
-    float lmax = -INFINITY;
-    #pragma unroll
-    for (int k = 0; k < VEC_ITERS; ++k) {
-        int vi = tid + k * BLOCK_THREADS;
-        if (vi < n_vec_valid) {
-            float4 v = __ldcs(&s_v[vi]);
-            int c0 = vi * 4;
-            if (apply_scale) { v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale; }
-            if (c0 + 3 >= valid_len) {
-                if (c0 >= valid_len) v.x = -INFINITY;
-                if (c0 + 1 >= valid_len) v.y = -INFINITY;
-                if (c0 + 2 >= valid_len) v.z = -INFINITY;
-                if (c0 + 3 >= valid_len) v.w = -INFINITY;
-            }
-            regs[k] = v;
-            lmax = fmaxf(lmax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    const int tx = tid & 7;
+    const int ty = tid >> 3;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 128) {
+        for (int r = ty; r < n_ctas; r += 16) {
+            float4 v = *reinterpret_cast<const float4*>(src_base + static_cast<int64_t>(r) * stride_h);
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
         }
+        smr[ty * 8 + tx] = acc;
     }
-    lmax = warp_max(lmax);
-    if (lane == 0) smem[wid] = lmax;
     __syncthreads();
-    float rmax = (tid < NUM_WARPS) ? smem[tid] : -INFINITY;
-    if (wid == 0) { rmax = warp_max(rmax); if (lane == 0) smem[0] = rmax; }
-    __syncthreads();
-    rmax = smem[0];
-
-    float lsum = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < VEC_ITERS; ++k) {
-        int vi = tid + k * BLOCK_THREADS;
-        if (vi < n_vec_valid) {
-            float4 v = regs[k];
-            int c0 = vi * 4;
-            v.x = (c0 < valid_len) ? expf(v.x - rmax) : 0.0f;
-            v.y = (c0 + 1 < valid_len) ? expf(v.y - rmax) : 0.0f;
-            v.z = (c0 + 2 < valid_len) ? expf(v.z - rmax) : 0.0f;
-            v.w = (c0 + 3 < valid_len) ? expf(v.w - rmax) : 0.0f;
-            regs[k] = v;
-            lsum += (v.x + v.y) + (v.z + v.w);
-        }
+    if (tid < 64) {
+        float4 b = smr[(ty + 8) * 8 + tx];
+        acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
+        smr[ty * 8 + tx] = acc;
     }
-    lsum = warp_sum(lsum);
-    if (lane == 0) smem[wid] = lsum;
     __syncthreads();
-    float rsum = (tid < NUM_WARPS) ? smem[tid] : 0.0f;
-    if (wid == 0) { rsum = warp_sum(rsum); if (lane == 0) smem[0] = 1.0f / rsum; }
+    if (tid < 32) {
+        float4 b = smr[(ty + 4) * 8 + tx];
+        acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
+        smr[ty * 8 + tx] = acc;
+    }
     __syncthreads();
-    float inv_sum = smem[0];
-
-    #pragma unroll
-    for (int k = 0; k < VEC_ITERS; ++k) {
-        int vi = tid + k * BLOCK_THREADS;
-        if (vi < n_vec_valid) {
-            float4 v = regs[k];
-            v.x *= inv_sum; v.y *= inv_sum; v.z *= inv_sum; v.w *= inv_sum;
-            uint64_t packed;
-            __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-            pp[0] = __floats2bfloat162_rn(v.x, v.y);
-            pp[1] = __floats2bfloat162_rn(v.z, v.w);
-            __stcs(&pb_v[vi], packed);
-        } else if (vi < n_vec_kv) {
-            __stcs(&pb_v[vi], 0ULL);
-        }
+    if (tid < 8) {
+        float4 b1 = smr[8 + tx], b2 = smr[16 + tx], b3 = smr[24 + tx];
+        acc.x = (acc.x + b1.x) + (b2.x + b3.x);
+        acc.y = (acc.y + b1.y) + (b2.y + b3.y);
+        acc.z = (acc.z + b1.z) + (b2.z + b3.z);
+        acc.w = (acc.w + b1.w) + (b2.w + b3.w);
+        uint64_t packed;
+        __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
+        pp[0] = __floats2bfloat162_rn(acc.x, acc.y);
+        pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
+        *reinterpret_cast<uint64_t*>(dst_col) = packed;
     }
 }
 
-template<int BLOCK_THREADS, int MAX_KV>
-__global__ void causal_softmax_chunk_bwd_bf16_kernel(
-    const __nv_bfloat16* __restrict__ dp, const __nv_bfloat16* __restrict__ probs_bf16,
-    __nv_bfloat16* __restrict__ ds,
-    int q_chunk, int q_offset, int kv_len, int group, float scale, bool apply_scale
-) {
-    const int row = blockIdx.x;
-    const int local_q = (row / group) % q_chunk;
-    const int valid_len = q_offset + local_q + 1;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
-    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
-    constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 8 - 1) / (BLOCK_THREADS * 8);
-
-    const int64_t base = static_cast<int64_t>(row) * kv_len;
-    const float4* dp_v = reinterpret_cast<const float4*>(dp + base);
-    const float4* p_v = reinterpret_cast<const float4*>(probs_bf16 + base);
-    float4* ds_v = reinterpret_cast<float4*>(ds + base);
-
-    __shared__ float smem[NUM_WARPS];
-    const int n_vec_kv = kv_len >> 3;
-    const int n_vec_valid = (valid_len + 7) >> 3;
-
-    float4 dpr[VEC_ITERS], pr[VEC_ITERS];
-    float ldot = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < VEC_ITERS; ++k) {
-        int vi = tid + k * BLOCK_THREADS;
-        if (vi < n_vec_valid) {
-            float4 dr = __ldcs(&dp_v[vi]);
-            float4 pv = __ldcs(&p_v[vi]);
-            dpr[k] = dr;
-            pr[k] = pv;
-            const __nv_bfloat162* db = reinterpret_cast<const __nv_bfloat162*>(&dr);
-            const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&pv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 df = __bfloat1622float2(db[j]);
-                float2 pf = __bfloat1622float2(pb[j]);
-                ldot = fmaf(df.x, pf.x, ldot);
-                ldot = fmaf(df.y, pf.y, ldot);
-            }
-        }
-    }
-    ldot = warp_sum(ldot);
-    if (lane == 0) smem[wid] = ldot;
-    __syncthreads();
-    float dot = (tid < NUM_WARPS) ? smem[tid] : 0.0f;
-    if (wid == 0) { dot = warp_sum(dot); if (lane == 0) smem[0] = dot; }
-    __syncthreads();
-    dot = smem[0];
-
-    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    #pragma unroll
-    for (int k = 0; k < VEC_ITERS; ++k) {
-        int vi = tid + k * BLOCK_THREADS;
-        if (vi < n_vec_valid) {
-            const __nv_bfloat162* db = reinterpret_cast<const __nv_bfloat162*>(&dpr[k]);
-            const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&pr[k]);
-            float4 outv;
-            __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&outv);
-            int c0 = vi * 8;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 df = __bfloat1622float2(db[j]);
-                float2 pf = __bfloat1622float2(pb[j]);
-                float x0 = pf.x * (df.x - dot);
-                float x1 = pf.y * (df.y - dot);
-                if (apply_scale) { x0 *= scale; x1 *= scale; }
-                if (c0 + 2 * j >= valid_len) x0 = 0.0f;
-                if (c0 + 2 * j + 1 >= valid_len) x1 = 0.0f;
-                ob[j] = __floats2bfloat162_rn(x0, x1);
-            }
-            __stcs(&ds_v[vi], outv);
-        } else if (vi < n_vec_kv) {
-            __stcs(&ds_v[vi], z4);
-        }
-    }
-}
-
-// =========================================================================
-// 4. High-Occupancy 2D Partial-dW Reduction + PostAttn, PostFFN, RMSNorm Bwd
-// =========================================================================
 __global__ void __launch_bounds__(128, 4) reduce_partial_dw_fast_kernel(
     const float* __restrict__ partial_dw,
     __nv_bfloat16* __restrict__ dw0,
@@ -1216,9 +1089,9 @@ __global__ void __launch_bounds__(128, 4) reduce_partial_dw_fast_kernel(
 ) {
     constexpr int H = 2816;
     const int branch = blockIdx.y;
+    const int tid = threadIdx.y * 8 + threadIdx.x;
     if (branch == n_branches) {
         if (blockIdx.x == 0 && d_scalar != nullptr) {
-            int tid = threadIdx.y * 8 + threadIdx.x;
             float s = 0.0f;
             for (int i = tid; i < n_ctas; i += 128) s += partial_ds[i];
             s = warp_sum(s);
@@ -1233,44 +1106,11 @@ __global__ void __launch_bounds__(128, 4) reduce_partial_dw_fast_kernel(
         }
         return;
     }
-    const int tx = threadIdx.x;
-    const int ty = threadIdx.y;
-    const int col = blockIdx.x * 32 + tx * 4;
+    const int col = blockIdx.x * 32 + (tid & 7) * 4;
     const int64_t slab = static_cast<int64_t>(n_ctas) * H;
-    const float* base = partial_dw + branch * slab + col;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int r = ty; r < n_ctas; r += 16) {
-        float4 v = *reinterpret_cast<const float4*>(base + static_cast<int64_t>(r) * H);
-        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-    }
-    __shared__ float4 sm[16][8];
-    sm[ty][tx] = acc;
-    __syncthreads();
-    if (ty < 8) {
-        float4 b = sm[ty + 8][tx];
-        acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
-        sm[ty][tx] = acc;
-    }
-    __syncthreads();
-    if (ty < 4) {
-        float4 b = sm[ty + 4][tx];
-        acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
-        sm[ty][tx] = acc;
-    }
-    __syncthreads();
-    if (ty == 0) {
-        float4 b1 = sm[1][tx], b2 = sm[2][tx], b3 = sm[3][tx];
-        acc.x = (acc.x + b1.x) + (b2.x + b3.x);
-        acc.y = (acc.y + b1.y) + (b2.y + b3.y);
-        acc.z = (acc.z + b1.z) + (b2.z + b3.z);
-        acc.w = (acc.w + b1.w) + (b2.w + b3.w);
-        __nv_bfloat16* dst = (branch == 0) ? dw0 : ((branch == 1) ? dw1 : ((branch == 2) ? dw2 : dw3));
-        uint64_t packed;
-        __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-        pp[0] = __floats2bfloat162_rn(acc.x, acc.y);
-        pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
-        *reinterpret_cast<uint64_t*>(dst + col) = packed;
-    }
+    __nv_bfloat16* dst = (branch == 0) ? dw0 : ((branch == 1) ? dw1 : ((branch == 2) ? dw2 : dw3));
+    __shared__ float4 sm[128];
+    reduce_16x8_tile_to_bf16(partial_dw + branch * slab + col, dst + col, sm, n_ctas, H, tid);
 }
 
 __device__ __forceinline__ void coop_reduce_dw_2816(
@@ -1283,53 +1123,15 @@ __device__ __forceinline__ void coop_reduce_dw_2816(
 ) {
     constexpr int H = 2816;
     const int pid = blockIdx.x;
-    const int tid = threadIdx.x;
     if (pid < 88 * n_branches) {
-        float4* smr = reinterpret_cast<float4*>(sm_raw);
-        const int tx = tid & 7;
-        const int ty = tid >> 3;
-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (tid < 128) {
-            const int branch = pid / 88;
-            const int tile = pid % 88;
-            const int col = tile * 32 + tx * 4;
-            const int64_t slab = static_cast<int64_t>(n_ctas) * H;
-            const float* base = partial_dw + branch * slab + col;
-            for (int r = ty; r < n_ctas; r += 16) {
-                float4 v = *reinterpret_cast<const float4*>(base + static_cast<int64_t>(r) * H);
-                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-            }
-            smr[ty * 8 + tx] = acc;
-        }
-        __syncthreads();
-        if (tid < 64) {
-            float4 b = smr[(ty + 8) * 8 + tx];
-            acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
-            smr[ty * 8 + tx] = acc;
-        }
-        __syncthreads();
-        if (tid < 32) {
-            float4 b = smr[(ty + 4) * 8 + tx];
-            acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
-            smr[ty * 8 + tx] = acc;
-        }
-        __syncthreads();
-        if (tid < 8) {
-            const int branch = pid / 88;
-            const int tile = pid % 88;
-            const int col = tile * 32 + tx * 4;
-            float4 b1 = smr[8 + tx], b2 = smr[16 + tx], b3 = smr[24 + tx];
-            acc.x = (acc.x + b1.x) + (b2.x + b3.x);
-            acc.y = (acc.y + b1.y) + (b2.y + b3.y);
-            acc.z = (acc.z + b1.z) + (b2.z + b3.z);
-            acc.w = (acc.w + b1.w) + (b2.w + b3.w);
-            __nv_bfloat16* dst = (branch == 0) ? dw0 : ((branch == 1) ? dw1 : ((branch == 2) ? dw2 : dw3));
-            uint64_t packed;
-            __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-            pp[0] = __floats2bfloat162_rn(acc.x, acc.y);
-            pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
-            *reinterpret_cast<uint64_t*>(dst + col) = packed;
-        }
+        const int tid = threadIdx.x;
+        const int branch = pid / 88;
+        const int col = (pid % 88) * 32 + (tid & 7) * 4;
+        const int64_t slab = static_cast<int64_t>(n_ctas) * H;
+        __nv_bfloat16* dst = (branch == 0) ? dw0 : ((branch == 1) ? dw1 : ((branch == 2) ? dw2 : dw3));
+        reduce_16x8_tile_to_bf16(
+            partial_dw + branch * slab + col, dst + col, reinterpret_cast<float4*>(sm_raw), n_ctas, H, tid
+        );
     }
 }
 
@@ -2143,32 +1945,13 @@ __global__ void __launch_bounds__(128, 4) reduce_qkv_dw_kernel(
     int n_ctas, int D
 ) {
     const int branch = blockIdx.y;
+    const int tid = threadIdx.y * 8 + threadIdx.x;
+    const int col = blockIdx.x * 32 + (tid & 7) * 4;
+    if (col >= D) return;
+    __shared__ float4 sm[128];
     const float* src = (branch == 0) ? pdqw : pdkw;
     __nv_bfloat16* dst = (branch == 0) ? dqw : dkw;
-    const int tx = threadIdx.x, ty = threadIdx.y;
-    const int col = blockIdx.x * 32 + tx * 4;
-    if (col >= D) return;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int r = ty; r < n_ctas; r += 16) {
-        float4 v = *reinterpret_cast<const float4*>(src + static_cast<int64_t>(r) * D + col);
-        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-    }
-    __shared__ float4 sm[16][8];
-    sm[ty][tx] = acc;
-    __syncthreads();
-    if (ty < 8) { float4 b = sm[ty + 8][tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; sm[ty][tx] = acc; }
-    __syncthreads();
-    if (ty < 4) { float4 b = sm[ty + 4][tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; sm[ty][tx] = acc; }
-    __syncthreads();
-    if (ty == 0) {
-        float4 b1 = sm[1][tx], b2 = sm[2][tx], b3 = sm[3][tx];
-        acc.x = (acc.x + b1.x) + (b2.x + b3.x); acc.y = (acc.y + b1.y) + (b2.y + b3.y);
-        acc.z = (acc.z + b1.z) + (b2.z + b3.z); acc.w = (acc.w + b1.w) + (b2.w + b3.w);
-        uint64_t packed;
-        __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-        pp[0] = __floats2bfloat162_rn(acc.x, acc.y); pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
-        *reinterpret_cast<uint64_t*>(dst + col) = packed;
-    }
+    reduce_16x8_tile_to_bf16(src + col, dst + col, sm, n_ctas, D, tid);
 }
 
 // Zero-spill Sliding D=256 QKV Bwd (256t, 4 CTAs/SM = 528 CTAs, 64 regs, 0B spill, 3.71 TB/s!).
@@ -2355,35 +2138,10 @@ __global__ void __launch_bounds__(256, 4) qkv_bwd_slid256_kernel(
         if constexpr (COOP_REDUCE) {
             cg::this_grid().sync();
             if (pid < 16) {
-                float4* smr = &sm_q[0][0];
-                const int tx = tid & 7, ty = tid >> 3;
-                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (tid < 128) {
-                    const int branch = pid >> 3, tile = pid & 7;
-                    const int col = tile * 32 + tx * 4;
-                    const float* src = (branch == 0) ? pdqw : pdkw;
-                    for (int r = ty; r < n_ctas; r += 16) {
-                        float4 v = *reinterpret_cast<const float4*>(src + static_cast<int64_t>(r) * D + col);
-                        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-                    }
-                    smr[ty * 8 + tx] = acc;
-                }
-                __syncthreads();
-                if (tid < 64) { float4 b = smr[(ty + 8) * 8 + tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; smr[ty * 8 + tx] = acc; }
-                __syncthreads();
-                if (tid < 32) { float4 b = smr[(ty + 4) * 8 + tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; smr[ty * 8 + tx] = acc; }
-                __syncthreads();
-                if (tid < 8) {
-                    const int branch = pid >> 3, tile = pid & 7;
-                    const int col = tile * 32 + tx * 4;
-                    __nv_bfloat16* dst = (branch == 0) ? dqw_out : dkw_out;
-                    float4 b1 = smr[8 + tx], b2 = smr[16 + tx], b3 = smr[24 + tx];
-                    acc.x = (acc.x + b1.x) + (b2.x + b3.x); acc.y = (acc.y + b1.y) + (b2.y + b3.y);
-                    acc.z = (acc.z + b1.z) + (b2.z + b3.z); acc.w = (acc.w + b1.w) + (b2.w + b3.w);
-                    uint64_t packed; __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-                    pp[0] = __floats2bfloat162_rn(acc.x, acc.y); pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
-                    *reinterpret_cast<uint64_t*>(dst + col) = packed;
-                }
+                const int branch = pid >> 3, col = (pid & 7) * 32 + (tid & 7) * 4;
+                const float* src = (branch == 0) ? pdqw : pdkw;
+                __nv_bfloat16* dst = (branch == 0) ? dqw_out : dkw_out;
+                reduce_16x8_tile_to_bf16(src + col, dst + col, &sm_q[0][0], n_ctas, D, tid);
             }
         }
     }
@@ -2576,35 +2334,10 @@ __global__ void __launch_bounds__(320, 2) qkv_bwd_glob512_kernel(
         if constexpr (COOP_REDUCE) {
             cg::this_grid().sync();
             if (pid < 32) {
-                float4* smr = &sm[0][0];
-                const int tx = tid & 7, ty = tid >> 3;
-                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (tid < 128) {
-                    const int branch = pid >> 4, tile = pid & 15;
-                    const int col = tile * 32 + tx * 4;
-                    const float* src = (branch == 0) ? pdqw : pdkw;
-                    for (int r = ty; r < n_ctas; r += 16) {
-                        float4 v = *reinterpret_cast<const float4*>(src + static_cast<int64_t>(r) * D + col);
-                        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-                    }
-                    smr[ty * 8 + tx] = acc;
-                }
-                __syncthreads();
-                if (tid < 64) { float4 b = smr[(ty + 8) * 8 + tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; smr[ty * 8 + tx] = acc; }
-                __syncthreads();
-                if (tid < 32) { float4 b = smr[(ty + 4) * 8 + tx]; acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w; smr[ty * 8 + tx] = acc; }
-                __syncthreads();
-                if (tid < 8) {
-                    const int branch = pid >> 4, tile = pid & 15;
-                    const int col = tile * 32 + tx * 4;
-                    __nv_bfloat16* dst = (branch == 0) ? dqw_out : dkw_out;
-                    float4 b1 = smr[8 + tx], b2 = smr[16 + tx], b3 = smr[24 + tx];
-                    acc.x = (acc.x + b1.x) + (b2.x + b3.x); acc.y = (acc.y + b1.y) + (b2.y + b3.y);
-                    acc.z = (acc.z + b1.z) + (b2.z + b3.z); acc.w = (acc.w + b1.w) + (b2.w + b3.w);
-                    uint64_t packed; __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
-                    pp[0] = __floats2bfloat162_rn(acc.x, acc.y); pp[1] = __floats2bfloat162_rn(acc.z, acc.w);
-                    *reinterpret_cast<uint64_t*>(dst + col) = packed;
-                }
+                const int branch = pid >> 4, col = (pid & 15) * 32 + (tid & 7) * 4;
+                const float* src = (branch == 0) ? pdqw : pdkw;
+                __nv_bfloat16* dst = (branch == 0) ? dqw_out : dkw_out;
+                reduce_16x8_tile_to_bf16(src + col, dst + col, &sm[0][0], n_ctas, D, tid);
             }
         }
     }
@@ -2698,13 +2431,71 @@ __global__ void fast_sum_f32_stage2_kernel(
     }
 }
 
-int max_coop_grid_for(const void* fn, int block_size, size_t dyn_smem) {
-    int dev = 0;
+int get_sm_count() {
+    int dev = 0, num_sms = 0;
     cudaGetDevice(&dev);
-    int num_sms = 0, bpsm = 0;
     cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+    return num_sms;
+}
+
+int max_coop_grid_for(const void* fn, int block_size, size_t dyn_smem) {
+    int num_sms = get_sm_count(), bpsm = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, fn, block_size, dyn_smem);
     return num_sms * bpsm;
+}
+
+template<bool USE_CS>
+void launch_causal_softmax_fwd(
+    const float* sp, __nv_bfloat16* pp, float* pf,
+    int n_rows, int q_chunk, int q_offset, int kv_len, int group,
+    float fs, bool apply_scale, bool save_fp32, cudaStream_t stream
+) {
+    TORCH_CHECK(kv_len > 0 && kv_len <= 4096 && (kv_len & 7) == 0,
+                "causal_softmax_fwd requires 0 < kv_len <= 4096 and kv_len % 8 == 0");
+    if (n_rows <= 0) return;
+    if (kv_len <= 512) {
+        causal_softmax_fwd_kernel<128, 512, USE_CS><<<n_rows, 128, 0, stream>>>(
+            sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    } else if (kv_len <= 1024) {
+        causal_softmax_fwd_kernel<256, 1024, USE_CS><<<n_rows, 256, 0, stream>>>(
+            sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    } else if (kv_len <= 2048) {
+        causal_softmax_fwd_kernel<256, 2048, USE_CS><<<n_rows, 256, 0, stream>>>(
+            sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    } else if (kv_len <= 3072) {
+        causal_softmax_fwd_kernel<256, 3072, USE_CS><<<n_rows, 256, 0, stream>>>(
+            sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    } else {
+        causal_softmax_fwd_kernel<256, 4096, USE_CS><<<n_rows, 256, 0, stream>>>(
+            sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    }
+}
+
+template<bool USE_CS>
+void launch_causal_softmax_bwd_bf16(
+    const __nv_bfloat16* dpp, const __nv_bfloat16* pp, __nv_bfloat16* dsp,
+    int n_rows, int q_chunk, int q_offset, int kv_len, int group,
+    float fs, bool apply_scale, cudaStream_t stream
+) {
+    TORCH_CHECK(kv_len > 0 && kv_len <= 4096 && (kv_len & 7) == 0,
+                "causal_softmax_bwd_bf16 requires 0 < kv_len <= 4096 and kv_len % 8 == 0");
+    if (n_rows <= 0) return;
+    if (kv_len <= 512) {
+        causal_softmax_bwd_bf16_kernel<64, 512, USE_CS><<<n_rows, 64, 0, stream>>>(
+            dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 1024) {
+        causal_softmax_bwd_bf16_kernel<128, 1024, USE_CS><<<n_rows, 128, 0, stream>>>(
+            dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 2048) {
+        causal_softmax_bwd_bf16_kernel<256, 2048, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 3072) {
+        causal_softmax_bwd_bf16_kernel<256, 3072, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else {
+        causal_softmax_bwd_bf16_kernel<256, 4096, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    }
 }
 
 }  // namespace
@@ -2716,6 +2507,7 @@ void post_attn_pre_ffn_exact(
     double eps, double root_size) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(attn_out.size(0));
+    if (n_rows <= 0) return;
     auto a = reinterpret_cast<const __nv_bfloat16*>(attn_out.data_ptr());
     auto r = reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr());
     auto wpa = reinterpret_cast<const __nv_bfloat16*>(w_pa.data_ptr());
@@ -2741,6 +2533,7 @@ void post_ffn_res_scale_exact(
     torch::Tensor ffn_sum_out, torch::Tensor out, double eps) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(mlp_out.size(0));
+    if (n_rows <= 0) return;
     auto m1 = reinterpret_cast<const __nv_bfloat16*>(mlp_out.data_ptr());
     auto m2 = reinterpret_cast<const __nv_bfloat16*>(moe_out.data_ptr());
     auto rm = reinterpret_cast<const __nv_bfloat16*>(res_mid.data_ptr());
@@ -2765,6 +2558,7 @@ void post_ffn_res_scale_add_exact(
     torch::Tensor moe_out, torch::Tensor ffn_sum_out, torch::Tensor out, double eps) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(mlp_out.size(0));
+    if (n_rows <= 0) return;
     auto m1 = reinterpret_cast<const __nv_bfloat16*>(mlp_out.data_ptr());
     auto ml = reinterpret_cast<const __nv_bfloat16*>(moe_local.data_ptr());
     auto mp = reinterpret_cast<const __nv_bfloat16*>(moe_peer.data_ptr());
@@ -2791,6 +2585,7 @@ void router_warp_top8_exact(
     torch::Tensor topk_weights, torch::Tensor inv_sum) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(logits.size(0));
+    if (n_rows <= 0) return;
     int grid = (n_rows + 3) / 4;
     router_warp_top8_exact_kernel<<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()),
@@ -2806,6 +2601,7 @@ void router_warp_top8_exact(
 void router_softmax_exact(torch::Tensor logits, torch::Tensor probs_out) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(logits.size(0));
+    if (n_rows <= 0) return;
     int grid = (n_rows + 3) / 4;
     router_softmax_exact_kernel<<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()),
@@ -2818,6 +2614,7 @@ void router_post_topk_exact(
     torch::Tensor topk_weights, torch::Tensor inv_sum) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(topk_p.size(0));
+    if (n_rows <= 0) return;
     int grid = (n_rows + 15) / 16;
     router_post_topk_exact_kernel<<<grid, 128, 0, stream>>>(
         topk_p.data_ptr<float>(),
@@ -2835,6 +2632,7 @@ void router_topk_renorm_scale_bwd_exact(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(probs.size(0));
     int n_ctas = static_cast<int>(partial_dsc.size(0));
+    if (n_rows <= 0 || n_ctas <= 0) return;
     router_bwd_128_8_kernel<<<n_ctas, 256, 0, stream>>>(
         probs.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(scale.data_ptr()),
@@ -2857,38 +2655,33 @@ void causal_softmax_fwd_exact(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(scores.numel() / kv_len);
     float* pf = save_fp32 ? probs_fp32.data_ptr<float>() : nullptr;
-    if (kv_len == 4096) {
-        causal_softmax_fwd_exact_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(
-            scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
-            pf, q_len, static_cast<float>(scale), apply_scale, save_fp32);
-    } else if (kv_len == 2048) {
-        causal_softmax_fwd_exact_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(
-            scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
-            pf, q_len, static_cast<float>(scale), apply_scale, save_fp32);
-    } else if (kv_len == 1024) {
-        causal_softmax_fwd_exact_kernel<256, 1024><<<n_rows, 256, 0, stream>>>(
-            scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
-            pf, q_len, static_cast<float>(scale), apply_scale, save_fp32);
-    }
+    launch_causal_softmax_fwd<false>(
+        scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
+        pf, n_rows, q_len, 0, kv_len, 1, static_cast<float>(scale), apply_scale, save_fp32, stream);
 }
 
 void causal_softmax_bwd_exact(
     torch::Tensor dp, torch::Tensor probs_fp32, torch::Tensor ds,
     int q_len, int kv_len, double scale, bool apply_scale) {
+    TORCH_CHECK(kv_len > 0 && kv_len <= 4096 && (kv_len & 7) == 0,
+                "causal_softmax_bwd requires 0 < kv_len <= 4096 and kv_len % 8 == 0");
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
-    if (kv_len == 4096) {
-        causal_softmax_bwd_exact_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()), probs_fp32.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
-    } else if (kv_len == 2048) {
-        causal_softmax_bwd_exact_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()), probs_fp32.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
-    } else if (kv_len == 1024) {
-        causal_softmax_bwd_exact_kernel<256, 1024><<<n_rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()), probs_fp32.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
+    if (n_rows <= 0) return;
+    const __nv_bfloat16* dpp = reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr());
+    const float* pf = probs_fp32.data_ptr<float>();
+    __nv_bfloat16* dsp = reinterpret_cast<__nv_bfloat16*>(ds.data_ptr());
+    float fs = static_cast<float>(scale);
+    if (kv_len <= 512) {
+        causal_softmax_bwd_exact_kernel<128, 512><<<n_rows, 128, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
+    } else if (kv_len <= 1024) {
+        causal_softmax_bwd_exact_kernel<256, 1024><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
+    } else if (kv_len <= 2048) {
+        causal_softmax_bwd_exact_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
+    } else if (kv_len <= 3072) {
+        causal_softmax_bwd_exact_kernel<256, 3072><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
+    } else {
+        causal_softmax_bwd_exact_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
     }
 }
 
@@ -2897,22 +2690,11 @@ void causal_softmax_bwd_bf16_exact(
     int q_len, int kv_len, double scale, bool apply_scale) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
-    if (kv_len == 4096) {
-        causal_softmax_bwd_bf16_exact_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
-    } else if (kv_len == 2048) {
-        causal_softmax_bwd_bf16_exact_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
-    } else if (kv_len == 1024) {
-        causal_softmax_bwd_bf16_exact_kernel<128, 1024><<<n_rows, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()), q_len, static_cast<float>(scale), apply_scale);
-    }
+    launch_causal_softmax_bwd_bf16<false>(
+        reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()),
+        n_rows, q_len, 0, kv_len, 1, static_cast<float>(scale), apply_scale, stream);
 }
 
 void causal_softmax_chunk_fwd_exact(
@@ -2920,20 +2702,9 @@ void causal_softmax_chunk_fwd_exact(
     int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(scores.numel() / kv_len);
-    const float* sp = scores.data_ptr<float>();
-    __nv_bfloat16* pp = reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr());
-    float fs = static_cast<float>(scale);
-    if (kv_len <= 512) {
-        causal_softmax_chunk_fwd_kernel<128, 512><<<n_rows, 128, 0, stream>>>(sp, pp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 1024) {
-        causal_softmax_chunk_fwd_kernel<256, 1024><<<n_rows, 256, 0, stream>>>(sp, pp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 2048) {
-        causal_softmax_chunk_fwd_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(sp, pp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 3072) {
-        causal_softmax_chunk_fwd_kernel<256, 3072><<<n_rows, 256, 0, stream>>>(sp, pp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else {
-        causal_softmax_chunk_fwd_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(sp, pp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    }
+    launch_causal_softmax_fwd<true>(
+        scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
+        nullptr, n_rows, q_chunk, q_offset, kv_len, group, static_cast<float>(scale), apply_scale, false, stream);
 }
 
 void causal_softmax_chunk_bwd_bf16_exact(
@@ -2941,26 +2712,17 @@ void causal_softmax_chunk_bwd_bf16_exact(
     int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
-    const __nv_bfloat16* dpp = reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr());
-    const __nv_bfloat16* pp = reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr());
-    __nv_bfloat16* dsp = reinterpret_cast<__nv_bfloat16*>(ds.data_ptr());
-    float fs = static_cast<float>(scale);
-    if (kv_len <= 512) {
-        causal_softmax_chunk_bwd_bf16_kernel<64, 512><<<n_rows, 64, 0, stream>>>(dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 1024) {
-        causal_softmax_chunk_bwd_bf16_kernel<128, 1024><<<n_rows, 128, 0, stream>>>(dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 2048) {
-        causal_softmax_chunk_bwd_bf16_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else if (kv_len <= 3072) {
-        causal_softmax_chunk_bwd_bf16_kernel<256, 3072><<<n_rows, 256, 0, stream>>>(dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    } else {
-        causal_softmax_chunk_bwd_bf16_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(dpp, pp, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
-    }
+    launch_causal_softmax_bwd_bf16<true>(
+        reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()),
+        n_rows, q_chunk, q_offset, kv_len, group, static_cast<float>(scale), apply_scale, stream);
 }
 
 void expand_kv_gqa2_cuda(torch::Tensor k, torch::Tensor v, torch::Tensor ke, torch::Tensor ve) {
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int64_t total_rows = k.numel() / 256;
+    if (total_rows <= 0) return;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 grid((total_rows + 7) / 8, 2);
     expand_kv_gqa2_d256_kernel<<<grid, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(k.data_ptr()),
@@ -2971,8 +2733,9 @@ void expand_kv_gqa2_cuda(torch::Tensor k, torch::Tensor v, torch::Tensor ke, tor
 }
 
 void reduce_dkv_gqa2_cuda(torch::Tensor dke, torch::Tensor dve, torch::Tensor dk, torch::Tensor dv) {
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int64_t total_rows = dk.numel() / 256;
+    if (total_rows <= 0) return;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 grid((total_rows + 7) / 8, 2);
     reduce_dkv_gqa2_d256_kernel<<<grid, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(dke.data_ptr()),
@@ -3093,8 +2856,12 @@ void rmsnorm_bwd_2816_exact(
     auto pdx = reinterpret_cast<__nv_bfloat16*>(dx.data_ptr());
     float feps = static_cast<float>(eps);
 
+    if (n_rows <= 0) return;
     if (!need_dw) {
-        int n_ctas = (n_rows >= 2048) ? 528 : ((n_rows < 264) ? n_rows : 264);
+        static int sm_cnt = 0;
+        if (sm_cnt == 0) sm_cnt = get_sm_count();
+        int cap = (n_rows >= 2048) ? (4 * sm_cnt) : (2 * sm_cnt);
+        int n_ctas = (n_rows < cap) ? n_rows : cap;
         if (n_rows >= 2048) {
             rmsnorm_bwd_352_kernel<true, false, false><<<n_ctas, 352, 0, stream>>>(
                 px, pw, pdy, pdx, nullptr, nullptr, n_rows, feps);
@@ -3147,6 +2914,7 @@ void qkv_norm_rope_fwd_exact(
     double eps, bool out_bshd, bool k_eq_v) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_tok = B * S;
+    if (n_tok <= 0) return;
     auto pq = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     auto pk = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr());
     auto pv = reinterpret_cast<const __nv_bfloat16*>(v.data_ptr());
@@ -3200,6 +2968,7 @@ void qkv_norm_rope_bwd_exact(
     double eps, bool k_eq_v, bool need_dw) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_ctas = static_cast<int>(pdqw.size(0));
+    if (B <= 0 || S <= 0 || n_ctas <= 0) return;
     auto pgq = reinterpret_cast<const __nv_bfloat16*>(gq.data_ptr());
     auto pgk = reinterpret_cast<const __nv_bfloat16*>(gk.data_ptr());
     auto pgv = reinterpret_cast<const __nv_bfloat16*>(gv.data_ptr());
@@ -3276,6 +3045,7 @@ void fast_sum_f32_zero_memset(torch::Tensor x, torch::Tensor scratch, torch::Ten
     float* ps = scratch.data_ptr<float>();
     float* po = out.data_ptr<float>();
     int n_blocks = static_cast<int>(scratch.numel());
+    if (n_blocks <= 0) return;
 
     static int max_coop_sum = 0;
     if (max_coop_sum == 0) {

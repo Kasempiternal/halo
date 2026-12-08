@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -11,6 +13,11 @@ from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 
 _PERSISTENT_CTAS = 264
 _MAX_FAST_RMSNORM_ROWS = 16384
+
+
+@functools.lru_cache(maxsize=8)
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
 @triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_dy", "stride_dx"])
@@ -122,7 +129,8 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
                 w_c = weight if weight.is_contiguous() else weight.contiguous()
                 dx2d = torch.empty((n_rows, h_dim), device=x_c.device, dtype=x_c.dtype)
                 if needs_dw:
-                    n_ctas = 528 if n_rows >= 2048 else 264
+                    sm = _sm_count(x_c.device.index or 0)
+                    n_ctas = 4 * sm if n_rows >= 2048 else 2 * sm
                     dw = torch.empty_like(w_c)
                     partial_dw = torch.empty((n_ctas, h_dim), device=x_c.device, dtype=torch.float32)
                 else:

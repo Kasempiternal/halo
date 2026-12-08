@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -11,6 +13,11 @@ from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.gemma4_rope import _bf16_add_rn, _bf16_mul_rn, _bf16_neg
 
 _MAX_QKV_BWD_CHUNKS = 256
+
+
+@functools.lru_cache(maxsize=8)
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
 def _can_use_cuda_qkv(h_q: int, h_kv: int, d: int, k_eq_v: bool) -> bool:
@@ -406,53 +413,9 @@ def _reduce_partial_dw_1d_kernel(
     tl.store(out_ptr + cols, acc.to(out_ptr.dtype.element_ty), mask=cmask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_splits"])
-def _reduce_partial_stage1_2d_kernel(
-    partial_ptr,
-    mid_ptr,
-    n_rows,
-    n_splits,
-    D: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """Stage-1 parallel 2D partial-dW reduction using ``(D // BLOCK_C) * n_splits`` CTAs."""
-    pid_c = tl.program_id(0).to(tl.int64)
-    pid_s = tl.program_id(1).to(tl.int64)
-    rows_per_split = (n_rows.to(tl.int64) + n_splits.to(tl.int64) - 1) // n_splits.to(tl.int64)
-    r_start = pid_s * rows_per_split
-    r_end = tl.minimum(r_start + rows_per_split, n_rows.to(tl.int64))
-    cols = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    cmask = cols < D
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    r0 = r_start
-    while r0 < r_end:
-        rows = r0 + tl.arange(0, BLOCK_R)
-        rmask = rows < r_end
-        vals = tl.load(
-            partial_ptr + rows[:, None] * D + cols[None, :],
-            mask=rmask[:, None] & cmask[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        acc += tl.sum(vals, axis=0)
-        r0 += BLOCK_R
-    tl.store(mid_ptr + pid_s * D + cols, acc, mask=cmask)
-
-
 def _reduce_partial(partial: torch.Tensor, ref_w: torch.Tensor) -> torch.Tensor:
     n_rows, d = partial.shape
     out = torch.empty_like(ref_w)
-    if n_rows > 128 and d >= 128:
-        n_splits = min(16, triton.cdiv(n_rows, 64))
-        mid = torch.empty((n_splits, d), device=partial.device, dtype=torch.float32)
-        _reduce_partial_stage1_2d_kernel[(triton.cdiv(d, 32), n_splits)](
-            partial, mid, n_rows, n_splits, D=d, BLOCK_C=32, BLOCK_R=64, num_warps=4
-        )
-        _reduce_partial_dw_1d_kernel[(triton.cdiv(d, 64),)](
-            mid, out, n_splits, D=d, BLOCK_C=64, BLOCK_R=16, num_warps=4
-        )
-        return out
     _reduce_partial_dw_1d_kernel[(triton.cdiv(d, 64),)](
         partial, out, n_rows, D=d, BLOCK_C=64, BLOCK_R=64, num_warps=4
     )
@@ -661,7 +624,8 @@ class _FusedGemma4QKVNormRoPE(torch.autograd.Function):
             cuda_ext = get_gemma4_cuda_ext()
             if cuda_ext is not None and hasattr(cuda_ext, "qkv_norm_rope_bwd_exact"):
                 need_dw = need_dqw
-                base_ctas = 528 if d == 256 else 264
+                sm = _sm_count(q_c.device.index or 0)
+                base_ctas = 4 * sm if d == 256 else 2 * sm
                 n_ctas = base_ctas if need_dw else min(base_ctas, total_bs)
                 if need_dw:
                     dqw_t = torch.empty_like(qw_c)
