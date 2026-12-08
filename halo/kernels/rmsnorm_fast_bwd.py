@@ -130,7 +130,8 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
                 dx2d = torch.empty((n_rows, h_dim), device=x_c.device, dtype=x_c.dtype)
                 if needs_dw:
                     sm = _sm_count(x_c.device.index or 0)
-                    n_ctas = 4 * sm if n_rows >= 2048 else 2 * sm
+                    eff_sm = sm - 24 if sm >= 64 else sm
+                    n_ctas = 4 * eff_sm if n_rows >= 2048 else 2 * eff_sm
                     dw = torch.empty_like(w_c)
                     partial_dw = torch.empty((n_ctas, h_dim), device=x_c.device, dtype=torch.float32)
                 else:

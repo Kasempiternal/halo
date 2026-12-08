@@ -241,7 +241,7 @@ def _resolve_flash_sliding_varlen_fn(
         if is_hopper_gpu():
             if sliding_window is not None and sliding_window > 0 and seq_len is not None:
                 if (seq_len >= 8 * sliding_window) or (
-                    seq_len <= 2 * sliding_window and total_tokens is not None and total_tokens >= min_tokens
+                    seq_len <= sliding_window and total_tokens is not None and total_tokens >= min_tokens
                 ):
                     return _cached_flash_sliding_varlen_fn("fa3")
                 return None

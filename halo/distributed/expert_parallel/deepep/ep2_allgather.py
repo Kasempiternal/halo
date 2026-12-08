@@ -13,6 +13,7 @@ import triton.language as tl
 from halo.distributed.expert_parallel.deepep.backends import DeepEPBackend
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
+from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 
 try:
@@ -987,8 +988,9 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.pack_hdls[slot]
-            # Pre-copy barrier guarantees the peer's compute stream has finished reading pack_bufs[slot].
-            hdl.barrier(channel=slot)
+            if not env_flag("HALO_EP2_SINGLE_BARRIER", True):
+                # Pre-copy barrier guarantees the peer's compute stream has finished reading pack_bufs[slot].
+                hdl.barrier(channel=slot)
             arena.pack_peers[slot][my_off : my_off + n_local].copy_(my_pack)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -1039,7 +1041,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
-            hdl.barrier(channel=slot)
+            if not env_flag("HALO_EP2_SINGLE_BARRIER", True):
+                hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_half)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -1071,7 +1074,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl = arena.act_hdls[slot]
-            hdl.barrier(channel=slot)
+            if not env_flag("HALO_EP2_SINGLE_BARRIER", True):
+                hdl.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(g_src)
             hdl.barrier(channel=slot)
             done_ev.record(arena.p2p_stream)
@@ -1117,7 +1121,8 @@ class EP2SymmP2PBackend(DeepEPBackend):
         with torch.cuda.stream(arena.p2p_stream):
             arena.p2p_stream.wait_event(ready_ev)
             hdl_a = arena.act_hdls[slot]
-            hdl_a.barrier(channel=slot)
+            if not env_flag("HALO_EP2_SINGLE_BARRIER", True):
+                hdl_a.barrier(channel=slot)
             arena.act_peers[slot][my_off : my_off + n].copy_(peer_gx)
             if peer_gw is not None:
                 arena.w_peers[slot][my_off : my_off + n].copy_(peer_gw)

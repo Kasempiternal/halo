@@ -3523,16 +3523,21 @@ void softcap_ce_inplace_bf16_exact(
     torch::Tensor correct_out, torch::Tensor inv_denom_t,
     double logit_scale, double softcap, double inv_softcap, double inv_denom_scalar,
     bool has_scale, bool has_softcap, bool has_inv_denom_ptr) {
+    TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == torch::kBFloat16, "logits must be CUDA bf16");
+    TORCH_CHECK(logits.dim() == 2 && logits.stride(1) == 1, "logits must be 2D with last-dim stride 1");
     int n_rows = static_cast<int>(logits.size(0));
     int n_cols = static_cast<int>(logits.size(1));
     if (n_rows <= 0 || n_cols <= 0) return;
+    int64_t stride_row = logits.stride(0);
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(logits.data_ptr()) & 15) == 0 && (stride_row & 7) == 0,
+        "softcap_ce_inplace_bf16_exact requires 16-byte aligned logits base pointer and row stride multiple of 8");
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     auto lp = bf16_ptr(logits);
     const int64_t* tp = targets.data_ptr<int64_t>();
     float* lop = loss_out.data_ptr<float>();
     int32_t* cop = correct_out.data_ptr<int32_t>();
     const float* idp = has_inv_denom_ptr ? inv_denom_t.data_ptr<float>() : nullptr;
-    int64_t stride_row = logits.stride(0);
     float ls = static_cast<float>(logit_scale);
     float sc = static_cast<float>(softcap);
     float isc = static_cast<float>(inv_softcap);
@@ -3582,7 +3587,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v13",
+                name="halo_gemma4_cuda_ops_v14",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[

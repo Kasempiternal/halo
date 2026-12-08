@@ -158,7 +158,9 @@ class _PostAttnParallelPreFFN(torch.autograd.Function):
             torch.empty_like(we_c),
             torch.empty_like(wr_c),
         )
-        n_ctas = 3 * _sm_count(rm_c.device.index or 0)
+        sm = _sm_count(rm_c.device.index or 0)
+        eff_sm = sm - 24 if sm >= 64 else sm
+        n_ctas = 3 * eff_sm
         partial_dw = torch.empty((4, n_ctas, h_dim), device=rm_c.device, dtype=torch.float32)
         cuda_ext = get_gemma4_cuda_ext()
         assert cuda_ext is not None

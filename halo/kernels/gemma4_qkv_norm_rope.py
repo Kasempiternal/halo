@@ -155,7 +155,8 @@ class _FusedGemma4QKVNormRoPE(torch.autograd.Function):
 
         need_dw = need_dqw or need_dkw
         sm = _sm_count(q_c.device.index or 0)
-        base_ctas = 4 * sm if d == 256 else 2 * sm
+        eff_sm = sm - 24 if sm >= 64 else sm
+        base_ctas = 4 * eff_sm if d == 256 else 2 * eff_sm
         n_ctas = base_ctas if need_dw else min(base_ctas, b * s)
         if need_dw:
             dqw_t, dkw_t = torch.empty_like(qw_c), torch.empty_like(kw_c)

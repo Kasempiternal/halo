@@ -2105,7 +2105,9 @@ def prefetch_fsdp2_root(model: nn.Module) -> bool:
                 next_unit_group = next_group
                 break
         _queue_async_split_out(ahead_group)
-        if next_unit_group is not None:
+        # When sharded tied embed defers Root AG, keep Unit 1's copy-in overlapped but defer its NCCL AG
+        # until Unit 0 starts so begin_fsdp2_step_modality_check's 32-byte AllReduce is never HoL-blocked.
+        if next_unit_group is not None and not skip_root_ag:
             FSDPParamGroup._prefetch_unshard(next_unit_group, "forward")
     return True
 
