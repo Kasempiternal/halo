@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(128, 8) post_attn_pre_ffn_exact_kernel(
             st_u2<USE_CS>(rm_v + vi, outv);
         }
     }
-    float rstd_rm = rsqrtf(block_sum_down<4>(sum_rm, smem) / static_cast<float>(H) + eps);
+    float rstd_rm = rsqrtf(block_sum_down<4>(sum_rm, smem + 32) / static_cast<float>(H) + eps);
 
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
@@ -497,7 +497,7 @@ __global__ void __launch_bounds__(128, 8) post_ffn_res_scale_exact_kernel(
     uint2* ffn_v = reinterpret_cast<uint2*>(ffn_sum_out + row_off);
     uint2* out_v = reinterpret_cast<uint2*>(out + row_off);
 
-    __shared__ float smem[64];
+    __shared__ float smem[96];
 
     uint2 r1[6], r2[6];
     float s1 = 0.0f, s2 = 0.0f;
@@ -568,7 +568,7 @@ __global__ void __launch_bounds__(128, 8) post_ffn_res_scale_exact_kernel(
         }
     }
 
-    float rstd_f = rsqrtf(block_sum_down<4>(sf, smem) / static_cast<float>(H) + eps);
+    float rstd_f = rsqrtf(block_sum_down<4>(sf, smem + 64) / static_cast<float>(H) + eps);
     float sc = __bfloat162float(layer_scalar[0]);
 
     #pragma unroll
@@ -846,7 +846,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS >= 1024 ? 2 : 4)
     __nv_bfloat16* pb_r = probs_bf16 + base;
     float* pf_r = save_fp32 ? (probs_fp32 + base) : nullptr;
 
-    __shared__ float smem[32];
+    __shared__ float smem[64];
     float regs[ITERS];
     float lmax = -INFINITY;
     #pragma unroll
@@ -871,7 +871,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS >= 1024 ? 2 : 4)
             lsum += e;
         }
     }
-    float rsum = block_sum_down<NUM_WARPS>(lsum, smem);
+    float rsum = block_sum_down<NUM_WARPS>(lsum, smem + 32);
 
     const __nv_bfloat16 z_bf16 = __float2bfloat16(0.0f);
     #pragma unroll
@@ -3177,7 +3177,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v8",
+                name="halo_gemma4_cuda_ops_v9",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
