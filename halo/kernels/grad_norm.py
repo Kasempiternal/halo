@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -334,8 +335,221 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
     return torch.zeros((), device=device, dtype=torch.float32) if acc is None else acc
 
 
+_COPY_BLOCK_I32 = 4096
+_COPY_MAX_SEGS = 1024
+_COPY_HALVINGS = _COPY_MAX_SEGS.bit_length() - 1
+_empty_i64_cache: dict[int, torch.Tensor] = {}
+
+
+@dataclass(frozen=True)
+class AlignedCopyPlan:
+    """Cached GPU metadata for single-launch 16B-aligned multi-segment pack/unpack."""
+
+    device: torch.device
+    flat_is_dst: bool
+    param_ptrs: torch.Tensor
+    flat_offs: torch.Tensor
+    n_i32s: torch.Tensor
+    first_blk: torch.Tensor
+    n_segs: int
+    total_blks: int
+    small_ptrs: torch.Tensor
+    small_offs: torch.Tensor
+    small_n16: torch.Tensor
+    n_small: int
+    zero_offs: torch.Tensor
+    zero_n16: torch.Tensor
+    n_zeros: int
+
+
+@triton.jit(do_not_specialize=["n_segs", "total_blks", "grid_size", "n_small", "n_zeros"])
+def _aligned16_flat_copy_kernel(
+    flat_ptr,
+    param_ptrs,
+    flat_offs,
+    n_i32s,
+    first_blk,
+    n_segs,
+    total_blks,
+    grid_size,
+    small_ptrs,
+    small_offs,
+    small_n16,
+    n_small,
+    zero_offs,
+    zero_n16,
+    n_zeros,
+    FLAT_IS_DST: tl.constexpr,
+    BLOCK_I32: tl.constexpr,
+    MAX_SEGS: tl.constexpr,
+    HALVINGS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    flat_i64 = flat_ptr.to(tl.int64)
+    if pid == 0:
+        for s in range(n_small):
+            p16 = tl.load(small_ptrs + s).to(tl.pointer_type(tl.uint16))
+            f16 = (flat_i64 + tl.load(small_offs + s)).to(tl.pointer_type(tl.uint16))
+            cnt = tl.load(small_n16 + s)
+            for j in range(cnt):
+                if FLAT_IS_DST:
+                    tl.store(f16 + j, tl.load(p16 + j))
+                else:
+                    tl.store(p16 + j, tl.load(f16 + j))
+        if FLAT_IS_DST:
+            for z in range(n_zeros):
+                z16 = (flat_i64 + tl.load(zero_offs + z)).to(tl.pointer_type(tl.uint16))
+                cnt = tl.load(zero_n16 + z)
+                for j in range(cnt):
+                    tl.store(z16 + j, tl.zeros((), dtype=tl.uint16))
+
+    ns = n_segs.to(tl.int64)
+    nb = total_blks.to(tl.int64)
+    g = grid_size.to(tl.int64)
+    per = (nb + g - 1) // g
+    b_start = pid * per
+    b_end = tl.minimum(b_start + per, nb)
+    if b_start >= b_end or ns <= 0:
+        return
+    slot = tl.zeros((), dtype=tl.int64)
+    for lvl in tl.static_range(HALVINGS):
+        probe = tl.minimum(slot + (MAX_SEGS >> (lvl + 1)), ns - 1)
+        slot = tl.where(tl.load(first_blk + probe) <= b_start, probe, slot)
+    offs = tl.arange(0, BLOCK_I32)
+    b = b_start
+    while b < b_end:
+        fb = tl.load(first_blk + slot)
+        ne = tl.load(n_i32s + slot)
+        p4 = tl.multiple_of(tl.load(param_ptrs + slot).to(tl.pointer_type(tl.int32)), 4)
+        f4 = tl.multiple_of((flat_i64 + tl.load(flat_offs + slot)).to(tl.pointer_type(tl.int32)), 4)
+        sp = p4 if FLAT_IS_DST else f4
+        dp = f4 if FLAT_IS_DST else p4
+        s_blks = (ne + BLOCK_I32 - 1) // BLOCK_I32
+        end_b = tl.minimum(fb + s_blks, b_end)
+        full_b = tl.minimum(fb + (ne // BLOCK_I32), end_b)
+        while b < full_b:
+            base = (b - fb) * BLOCK_I32
+            x = tl.load(sp + base + offs, eviction_policy="evict_first")
+            tl.store(dp + base + offs, x, eviction_policy="evict_first")
+            b += 1
+        if b < end_b:
+            base = (b - fb) * BLOCK_I32
+            rem = (ne - base).to(tl.int32)
+            m = offs < rem
+            x = tl.load(sp + base + offs, mask=m, other=0, eviction_policy="evict_first")
+            tl.store(dp + base + offs, x, mask=m, eviction_policy="evict_first")
+            b += 1
+        slot += 1
+
+
+def _empty_i64(device: torch.device) -> torch.Tensor:
+    dev_idx = 0 if device.index is None else device.index
+    t = _empty_i64_cache.get(dev_idx)
+    if t is None:
+        t = torch.empty(0, device=device, dtype=torch.int64)
+        _empty_i64_cache[dev_idx] = t
+    return t
+
+
+def build_aligned_copy_plan(
+    segments: Sequence[tuple[int, int, int]],
+    *,
+    flat_is_dst: bool,
+    device: torch.device,
+    zeros: Sequence[tuple[int, int]] = (),
+) -> AlignedCopyPlan | None:
+    """Build GPU segment table for ``(param_ptr, flat_byte_off, n_bytes)`` copies with 16B alignment."""
+    pp, fo, ni, fb = [], [], [], []
+    sp, so, sn = [], [], []
+    tot = 0
+    for param_ptr, flat_off, n_bytes in segments:
+        if n_bytes <= 0:
+            continue
+        if (n_bytes & 1) != 0 or (param_ptr & 1) != 0 or (flat_off & 1) != 0:
+            return None
+        if (param_ptr & 15) == 0 and (flat_off & 15) == 0:
+            vec_bytes = n_bytes & ~15
+            tail_bytes = n_bytes & 15
+            if vec_bytes > 0:
+                n_i32 = vec_bytes >> 2
+                pp.append(param_ptr)
+                fo.append(flat_off)
+                ni.append(n_i32)
+                fb.append(tot)
+                tot += (n_i32 + _COPY_BLOCK_I32 - 1) // _COPY_BLOCK_I32
+            if tail_bytes > 0:
+                sp.append(param_ptr + vec_bytes)
+                so.append(flat_off + vec_bytes)
+                sn.append(tail_bytes >> 1)
+        elif n_bytes <= 4096:
+            sp.append(param_ptr)
+            so.append(flat_off)
+            sn.append(n_bytes >> 1)
+        else:
+            return None
+    if len(pp) > _COPY_MAX_SEGS:
+        return None
+    zo, zn = [], []
+    for z_off, z_bytes in zeros:
+        if z_bytes <= 0:
+            continue
+        if (z_off & 1) != 0 or (z_bytes & 1) != 0:
+            return None
+        zo.append(z_off)
+        zn.append(z_bytes >> 1)
+    emp = _empty_i64(device)
+    return AlignedCopyPlan(
+        device=device,
+        flat_is_dst=flat_is_dst,
+        param_ptrs=torch.tensor(pp, device=device, dtype=torch.int64) if pp else emp,
+        flat_offs=torch.tensor(fo, device=device, dtype=torch.int64) if fo else emp,
+        n_i32s=torch.tensor(ni, device=device, dtype=torch.int64) if ni else emp,
+        first_blk=torch.tensor(fb, device=device, dtype=torch.int64) if fb else emp,
+        n_segs=len(pp),
+        total_blks=tot,
+        small_ptrs=torch.tensor(sp, device=device, dtype=torch.int64) if sp else emp,
+        small_offs=torch.tensor(so, device=device, dtype=torch.int64) if so else emp,
+        small_n16=torch.tensor(sn, device=device, dtype=torch.int64) if sn else emp,
+        n_small=len(sp),
+        zero_offs=torch.tensor(zo, device=device, dtype=torch.int64) if zo else emp,
+        zero_n16=torch.tensor(zn, device=device, dtype=torch.int64) if zn else emp,
+        n_zeros=len(zo),
+    )
+
+
+def launch_aligned_copy_plan(plan: AlignedCopyPlan, flat_buf: torch.Tensor, *, max_ctas: int | None = None) -> bool:
+    """Launch cached 16B-aligned multi-segment pack/unpack against ``flat_buf`` on the active CUDA stream."""
+    if (flat_buf.data_ptr() & 15) != 0:
+        return False
+    cap = max_ctas if max_ctas is not None else max(64, _max_ctas_for(plan.device) // 2)
+    grid = max(1, min(cap, max(plan.total_blks, 1)))
+    _aligned16_flat_copy_kernel[(grid,)](
+        flat_buf,
+        plan.param_ptrs,
+        plan.flat_offs,
+        plan.n_i32s,
+        plan.first_blk,
+        plan.n_segs,
+        plan.total_blks,
+        grid,
+        plan.small_ptrs,
+        plan.small_offs,
+        plan.small_n16,
+        plan.n_small,
+        plan.zero_offs,
+        plan.zero_n16,
+        plan.n_zeros,
+        FLAT_IS_DST=plan.flat_is_dst,
+        BLOCK_I32=_COPY_BLOCK_I32,
+        MAX_SEGS=_COPY_MAX_SEGS,
+        HALVINGS=_COPY_HALVINGS,
+        num_warps=8,
+    )
+    return True
+
+
 def warm_grad_norm_kernels(device: torch.device) -> None:
-    """Pre-compile the persistent multi-tensor squared L2 norm kernels at load time."""
+    """Pre-compile the persistent multi-tensor L2 norm and aligned pack/unpack Triton kernels at load time."""
     if device.type != "cuda":
         return
     for dtype in (torch.bfloat16, torch.float32):
@@ -343,3 +557,14 @@ def warm_grad_norm_kernels(device: torch.device) -> None:
         multi_tensor_l2_norm_sq([t_aligned], device=device)
         t_unaligned = torch.zeros((17,), device=device, dtype=dtype)[1:]
         multi_tensor_l2_norm_sq([t_unaligned], device=device)
+    buf_a = torch.zeros((32,), device=device, dtype=torch.bfloat16)
+    buf_b = torch.zeros((32,), device=device, dtype=torch.bfloat16)
+    for flat_is_dst in (True, False):
+        plan = build_aligned_copy_plan(
+            [(buf_a.data_ptr(), 0, 32)],
+            flat_is_dst=flat_is_dst,
+            device=device,
+            zeros=[(32, 4)] if flat_is_dst else (),
+        )
+        if plan is not None:
+            launch_aligned_copy_plan(plan, buf_b)
