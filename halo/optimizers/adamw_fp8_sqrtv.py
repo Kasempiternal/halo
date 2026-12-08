@@ -1,8 +1,7 @@
 """Multi-tensor clip-fused AdamW with FP8 E4M3 moments (``m`` and ``sqrt(v)``) and B=128 BF16 block scales.
 
-Stores ``m`` and ``sqrt(v)`` in ``torch.float8_e4m3fn`` (``tl.float8e4nv``) with one BF16 block scale per 128
-contiguous elements, cutting per-parameter HBM traffic by 28.1% (14.00 -> 10.0625 B/param) and optimizer-state VRAM
-from 4.00 to 2.03125 B/param while preserving BF16 master weights with unbiased 1-shot Philox4x32-7 stochastic rounding.
+Owns the SM90+ Triton FP8 SqrtV kernel, block-scale state initialization/boxing, and multi-tensor launcher
+consumed by :class:`halo.optimizers.adamw_bf16.AdamWBF16`.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from halo.env import env_flag
 from halo.optimizers.stochastic_rounding import sr_param_index, sr_round_to_bf16, sr_seed_pair
@@ -24,13 +23,19 @@ from halo.runtime.dtensor import to_local
 
 # Block size for blockwise BF16 scales (every Gemma-4 expert proj 2816x704 = 15,488 * 128 has zero cross-expert bleed).
 FP8_SCALE_BLOCK_SIZE = 128
-# Exact FP8 E4M3FN finite max (448.0). Using the exact grid point avoids systematic +0.9%/step compounding inflation
-# under beta2=0.999 while Hopper's cvt.rn.satfinite.e4m3x2.f32 clamps slight scale round-down cleanly to +/-448.0.
+# Exact FP8 E4M3FN finite max (448.0) for RNE first moment m.
 _FP8_E4M3_MAX = 448.0
 _INV_FP8_E4M3_MAX = tl.constexpr(1.0 / _FP8_E4M3_MAX)
-# Smallest positive normal BF16 (2^-126, exact 0x0080): keeps 1.0 / scale <= 2^126 finite in FP32 and avoids subnormal SR.
+# Second-moment sqrt(v) scale target (416.0, one E4M3 step below 448.0): even under worst-case BF16 scale round-down
+# (-0.39%), amax / scale <= 417.63 < 448.0, so stochastic rounding to E4M3FN never hits the 448.0 ceiling and remains
+# strictly unbiased for every element in the 128-element block (both outlier max and non-max channels).
+_FP8_SV_SR_MAX = 416.0
+_INV_FP8_SV_SR_MAX = tl.constexpr(1.0 / _FP8_SV_SR_MAX)
+# Smallest positive normal BF16 (2^-126, exact 0x0080): keeps 1.0 / scale <= 2^126 finite in FP32.
 _MIN_NORMAL_BF16 = tl.constexpr(1.1754943508222875e-38)
 _MIN_NORMAL_BF16_PY = 2.0**-126
+# Smallest normal FP8 E4M3FN magnitude (2^-6 = 0.015625) and subnormal grid step (2^-9 = 1/512).
+_FP8_E4M3_MIN_NORMAL = tl.constexpr(0.015625)
 
 # Rows of the int64 index table: first_program, n_blocks, seed, and 6 role element offsets.
 _FP8_ROW_FIRST_PROGRAM = tl.constexpr(0)
@@ -58,18 +63,22 @@ _FP8_ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _FP8_ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 _FP8_HPARAM_ROWS = _FP8_ROW_ONE_MINUS_BETA2.value + 1
 
-# Up to 64 tensors per multi-tensor launch (6 branchless binary-search probes; fires the first launch mid-step after
-# ~0.15 ms so Python table construction for remaining tensors overlaps 100% behind the GPU kernel).
+# Up to 64 tensors per multi-tensor launch (6 branchless binary-search probes; fires launch 1 mid-step after ~0.15 ms
+# so host table construction for remaining tensors overlaps 100% behind the GPU kernel).
 FP8_MAX_TENSORS_PER_LAUNCH = 64
 _FP8_MAX_STAGING_SLOTS_PER_DEVICE = 16
+# Pre-reserved untouched pinned slots (~6.65 KB each -> ~106 KB total) so multi-launch CUDA Graph captures
+# (e.g., 6-7 launches on 12.62B params) never call cudaHostAlloc inside stream capture.
+_FP8_CAPTURE_RESERVE_SLOTS = 16
 # Per CUDA device index: list of [event | None, index_pinned_buf, hparams_pinned_buf].
 _fp8_staging_pool: dict[int, list[list[Any]]] = {}
+# Per CUDA device index: pre-allocated untouched pinned slots reserved for CUDA Graph capture.
+_fp8_capture_reserve: dict[int, list[tuple[Tensor, Tensor]]] = {}
 # Pinned host buffers consumed by CUDA Graph capture (kept alive so graph replay never reads recycled/freed host RAM).
 _fp8_captured_keepalive: list[tuple[Tensor, Tensor]] = []
 
-# Tuned on H200 SXM (3.98 TB/s = 93.3% STREAM peak, 56 regs, 0 B spills, 16 B SMEM):
-# 8 sub-blocks = 1024 elems/tile, 4 warps = 128 threads, 8 elems/lane -> 128b BF16 & 64b FP8 evict_first accesses,
-# 1 Philox4x32-7 call per 8 elements, 16 tiles/program (16,384 elems/CTA).
+# Tuned on H200 SXM (0 B spills, 16 B SMEM): 8 sub-blocks = 1024 elems/tile, 4 warps = 128 threads, 8 elems/lane ->
+# 128b BF16 & 64b FP8 evict_first accesses, 1-shot Philox4x32-7, 16 tiles/program (16,384 elems/CTA).
 _FP8_SUBBLOCKS = 8
 _FP8_TILES_PER_PROGRAM = 16
 _FP8_BLOCK_SIZE = _FP8_SUBBLOCKS * FP8_SCALE_BLOCK_SIZE  # 1024
@@ -79,9 +88,6 @@ _FP8_ELEMS_PER_LANE = 8
 _DIVISIBILITY = tl.constexpr(16)
 _FP8_ALIGN_FLAGS = ("P_ALIGNED", "GRAD_ALIGNED", "MQ_ALIGNED", "SVQ_ALIGNED")
 
-# Domain separation mask so sv_scale SR noise is independent of weight SR noise.
-_SCALE_SR_SEED_XOR = tl.constexpr(0x5CA1E5)
-
 
 @triton.constexpr_function
 def _fp8_halvings(size: int) -> int:
@@ -89,13 +95,33 @@ def _fp8_halvings(size: int) -> int:
 
 
 @triton.jit
-def _murmur3_u16(x_i32, seed_i32):
-    """Bijective 32-bit Murmur3 finalizer returning 16 uniform random bits in int32 [0, 65535]."""
-    h = (x_i32 ^ seed_i32).to(tl.uint32, bitcast=True)
-    h = (h ^ (h >> 16)) * 0x85EBCA6B
-    h = (h ^ (h >> 13)) * 0xC2B2AE35
-    h = h ^ (h >> 16)
-    return (h & 0xFFFF).to(tl.int32)
+def _philox_u16_8per_lane(seed, sub_idx, SUBBLOCKS: tl.constexpr):
+    """1-shot bit-sliced Philox4x32-7 producing eight independent 16-bit draws in ``int32 [0, 65535]`` per call."""
+    lane_q = sub_idx[:, None] * 16 + tl.arange(0, 16)[None, :]
+    r0, r1, r2, r3 = tl.randint4x(seed, lane_q, n_rounds=7)
+    u0 = r0.to(tl.uint32, bitcast=True)
+    u1 = r1.to(tl.uint32, bitcast=True)
+    u2 = r2.to(tl.uint32, bitcast=True)
+    u3 = r3.to(tl.uint32, bitcast=True)
+    j0 = tl.join((u0 & 0xFFFF).to(tl.int32), (u0 >> 16).to(tl.int32))
+    j1 = tl.join((u1 & 0xFFFF).to(tl.int32), (u1 >> 16).to(tl.int32))
+    j2 = tl.join((u2 & 0xFFFF).to(tl.int32), (u2 >> 16).to(tl.int32))
+    j3 = tl.join((u3 & 0xFFFF).to(tl.int32), (u3 >> 16).to(tl.int32))
+    return tl.reshape(tl.join(tl.join(j0, j1), tl.join(j2, j3)), (SUBBLOCKS, 128))
+
+
+@triton.jit
+def _sr_round_nonneg_to_fp8_e4m3(y_fp32, noise16_i32):
+    """Unbiased stochastic rounding of non-negative ``y_fp32`` (in ``[0, 417.63] < 448.0``) to FP8 E4M3FN.
+
+    Normal E4M3FN (``>= 2^-6``) drops 20 FP32 mantissa bits. For subnormals (``< 2^-6``, spacing ``2^-9``), adding
+    ``2^-6`` places ``y + 2^-6`` in ``[2^-6, 2^-5)`` where 1 ULP of 3-bit-mantissa FP32 is identically ``2^-9``,
+    giving exact subnormal + normal SR in one shared bit-add + mask with zero ``floor`` or int-to-float casts.
+    """
+    is_sub = y_fp32 < _FP8_E4M3_MIN_NORMAL
+    y_biased = tl.where(is_sub, y_fp32 + _FP8_E4M3_MIN_NORMAL, y_fp32)
+    r_biased = ((y_biased.to(tl.int32, bitcast=True) + (noise16_i32 << 4)) & -1048576).to(tl.float32, bitcast=True)
+    return tl.where(is_sub, r_biased - _FP8_E4M3_MIN_NORMAL, r_biased).to(tl.float8e4nv)
 
 
 @triton.jit(do_not_specialize=["num_tensors"])
@@ -121,11 +147,11 @@ def _adamw_fp8_sqrtv_kernel(
     TILES_PER_PROGRAM: tl.constexpr,
     SUBBLOCKS: tl.constexpr,
 ):
-    """Multi-tensor clip-fused AdamW with FP8 E4M3 ``m`` & ``sqrt(v)``, B=128 BF16 scales, and BF16 SR.
+    """Multi-tensor clip-fused AdamW with FP8 E4M3 ``m`` & ``sqrt(v)``, B=128 BF16 scales, and BF16/FP8 SR.
 
     100% branchless (``tl.where`` only; no nested ``if/else`` divergence), upfront parallel ``evict_first`` HBM loads
     for full memory-level parallelism, native SM90 ``cvt.rn.satfinite.e4m3x2.f32``, and 1-shot bit-sliced Philox4x32-7
-    (8 elements per call) with 0 register spills (56 regs, 16 B SMEM on SM90).
+    for unbiased BF16 weight SR and FP8 E4M3 ``sqrt(v)`` SR with 0 register spills on SM90.
     """
     pid = tl.program_id(0)
     tensor = 0
@@ -177,7 +203,6 @@ def _adamw_fp8_sqrtv_kernel(
         g_scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
 
     TILE_ELEMS: tl.constexpr = SUBBLOCKS * 128
-    scale_seed = seed ^ _SCALE_SR_SEED_XOR
 
     for tile in range(first_tile, end_tile):
         sub_idx = tile * SUBBLOCKS + tl.arange(0, SUBBLOCKS)
@@ -210,7 +235,7 @@ def _adamw_fp8_sqrtv_kernel(
         v_new = tl.fma(one_minus_beta2 * grad, grad, beta2 * (sv * sv))
         sv_new = tl.math.sqrt(tl.maximum(v_new, 0.0))
 
-        # B=128 blockwise FP8 E4M3FN quantization for m (native SM90 cvt.rn.satfinite.e4m3x2.f32).
+        # B=128 blockwise FP8 E4M3FN quantization for m (deterministic native SM90 cvt.rn.satfinite.e4m3x2.f32).
         m_amax = tl.max(tl.abs(m_new), axis=1)
         m_scale_bf16 = tl.where(m_amax > 0.0, tl.maximum(m_amax * _INV_FP8_E4M3_MAX, _MIN_NORMAL_BF16), 0.0).to(
             tl.bfloat16
@@ -218,41 +243,43 @@ def _adamw_fp8_sqrtv_kernel(
         m_scale_f32 = m_scale_bf16.to(tl.float32)
         m_inv = tl.where(m_scale_f32 > 0.0, 1.0 / m_scale_f32, 0.0)
         mq_out = (m_new * m_inv[:, None]).to(tl.float8e4nv)
+        tl.store(mq_ptr + tile_elem_base + local_offs, mq_out, mask=mask2d, eviction_policy="evict_first")
+        tl.store(ms_ptr + sub_idx, m_scale_bf16, mask=sub_mask, eviction_policy="evict_first")
 
-        # B=128 blockwise FP8 E4M3FN quantization for sqrt(v):
-        # Unbiased BF16 SR on sv_scale (1 scalar per 128 elems) prevents beta2=0.999 stall; native RNE on FP8.
+        # B=128 blockwise BF16 scale for sqrt(v) (amax/416 ceiling guarantees y_sv <= 417.63 < 448.0 for unbiased SR).
         sv_amax = tl.max(sv_new, axis=1)
-        sv_scale_raw = tl.where(sv_amax > 0.0, tl.maximum(sv_amax * _INV_FP8_E4M3_MAX, _MIN_NORMAL_BF16), 0.0)
-        sv_scale_bf16 = sr_round_to_bf16(sv_scale_raw, _murmur3_u16(sub_idx, scale_seed))
+        sv_scale_bf16 = tl.where(sv_amax > 0.0, tl.maximum(sv_amax * _INV_FP8_SV_SR_MAX, _MIN_NORMAL_BF16), 0.0).to(
+            tl.bfloat16
+        )
         sv_scale_f32 = sv_scale_bf16.to(tl.float32)
         sv_inv = tl.where(sv_scale_f32 > 0.0, 1.0 / sv_scale_f32, 0.0)
-        svq_out = (sv_new * sv_inv[:, None]).to(tl.float8e4nv)
-
-        tl.store(mq_ptr + tile_elem_base + local_offs, mq_out, mask=mask2d, eviction_policy="evict_first")
-        tl.store(svq_ptr + tile_elem_base + local_offs, svq_out, mask=mask2d, eviction_policy="evict_first")
-        tl.store(ms_ptr + sub_idx, m_scale_bf16, mask=sub_mask, eviction_policy="evict_first")
         tl.store(svs_ptr + sub_idx, sv_scale_bf16, mask=sub_mask, eviction_policy="evict_first")
 
-        # Weight update reusing exact FP32 m_new and sv_new + 1-shot Bit-Sliced Philox4x32-7 BF16 SR (8 elems/call).
+        # Update p and normalize y_sv BEFORE Philox so m_new and sv_new die before RNG registers open (keeps <=64 regs).
         p = tl.fma(p, wd_factor, -(step_size * m_new / tl.fma(sv_new, inv_bc2_sqrt, eps)))
+        y_sv = sv_new * sv_inv[:, None]
 
-        lane_q = sub_idx[:, None] * 16 + tl.arange(0, 16)[None, :]
-        r0, r1, r2, r3 = tl.randint4x(seed, lane_q, n_rounds=7)
-        u0 = r0.to(tl.uint32, bitcast=True)
-        u1 = r1.to(tl.uint32, bitcast=True)
-        u2 = r2.to(tl.uint32, bitcast=True)
-        u3 = r3.to(tl.uint32, bitcast=True)
-        j0 = tl.join((u0 & 0xFFFF).to(tl.int32), (u0 >> 16).to(tl.int32))
-        j1 = tl.join((u1 & 0xFFFF).to(tl.int32), (u1 >> 16).to(tl.int32))
-        j2 = tl.join((u2 & 0xFFFF).to(tl.int32), (u2 >> 16).to(tl.int32))
-        j3 = tl.join((u3 & 0xFFFF).to(tl.int32), (u3 >> 16).to(tl.int32))
-        rand_noise = tl.reshape(tl.join(tl.join(j0, j1), tl.join(j2, j3)), (SUBBLOCKS, 128))
+        # 1-shot Bit-Sliced Philox4x32-7 (8 elems/call): store p first (frees p), then permute noise for FP8 sqrt(v) SR
+        # (svq_out is only read on step t+1 under an independent Philox seed).
+        p_noise = _philox_u16_8per_lane(seed, sub_idx, SUBBLOCKS)
         tl.store(
             p_ptr + tile_elem_base + local_offs,
-            sr_round_to_bf16(p, rand_noise),
+            sr_round_to_bf16(p, p_noise),
             mask=mask2d,
             eviction_policy="evict_first",
         )
+        sv_noise = (p_noise * 40503 + 12345) & 0xFFFF
+        svq_out = _sr_round_nonneg_to_fp8_e4m3(y_sv, sv_noise)
+        tl.store(svq_ptr + tile_elem_base + local_offs, svq_out, mask=mask2d, eviction_policy="evict_first")
+
+
+class _RawTensorBox:
+    """Shields FP8 and block-scale state tensors from ``Optimizer.load_state_dict``'s cast to ``param.dtype``."""
+
+    __slots__ = ("tensor",)
+
+    def __init__(self, tensor: Tensor) -> None:
+        self.tensor = tensor
 
 
 class _FP8FusedUpdate(NamedTuple):
@@ -290,27 +317,6 @@ def is_fp8_sqrtv_eligible(local_param: Tensor) -> bool:
     )
 
 
-def init_fp8_sqrtv_state(p: Tensor, state: dict[str, Any]) -> None:
-    """Allocate FP8 E4M3FN ``exp_avg`` & ``exp_avg_sq`` (``sqrt(v)``) + BF16 ``B=128`` block scales."""
-    p_local = to_local(p)
-    n_blocks = p_local.numel() // FP8_SCALE_BLOCK_SIZE
-    state["exp_avg"] = torch.zeros_like(p, dtype=torch.float8_e4m3fn)
-    state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float8_e4m3fn)
-    state["exp_avg_scale"] = torch.zeros(n_blocks, dtype=torch.bfloat16, device=p_local.device)
-    state["exp_avg_sq_scale"] = torch.zeros(n_blocks, dtype=torch.bfloat16, device=p_local.device)
-
-
-def is_fp8_sqrtv_state(state: dict[str, Any]) -> bool:
-    return (
-        "exp_avg_scale" in state
-        and "exp_avg_sq_scale" in state
-        and torch.is_tensor(state.get("exp_avg"))
-        and state["exp_avg"].dtype == torch.float8_e4m3fn
-        and torch.is_tensor(state.get("exp_avg_sq"))
-        and state["exp_avg_sq"].dtype == torch.float8_e4m3fn
-    )
-
-
 def _wrap_like(param: Tensor, local_tensor: Tensor) -> Tensor:
     if isinstance(param, DTensor):
         return DTensor.from_local(
@@ -323,30 +329,122 @@ def _wrap_like(param: Tensor, local_tensor: Tensor) -> Tensor:
     return local_tensor
 
 
+def _wrap_scale_like(param: Tensor, local_scale: Tensor) -> Tensor:
+    """Wrap a 1D block-scale tensor as a 1D ``DTensor`` matching ``param``'s mesh when ``param`` is evenly sharded
+    along at most one mesh axis (so ``full_state_dict=True`` / multi-rank DCP gathers every rank's scales cleanly);
+    falls back to a plain local tensor on uneven or multi-axis sharding."""
+    if not isinstance(param, DTensor):
+        return local_scale
+    shard_axes = [(mesh_dim, pl) for mesh_dim, pl in enumerate(param.placements) if isinstance(pl, Shard)]
+    if len(shard_axes) > 1:
+        return local_scale
+    if len(shard_axes) == 1:
+        mesh_dim, pl = shard_axes[0]
+        mesh_size = param.device_mesh.size(mesh_dim)
+        if param.shape[pl.dim] % mesh_size != 0:
+            return local_scale
+        global_len = local_scale.numel() * mesh_size
+    else:
+        global_len = local_scale.numel()
+    scale_placements = tuple(Shard(0) if isinstance(pl, Shard) else pl for pl in param.placements)
+    return DTensor.from_local(
+        local_scale,
+        param.device_mesh,
+        scale_placements,
+        shape=(global_len,),
+        stride=(1,),
+    )
+
+
+def init_fp8_sqrtv_state(p: Tensor, state: dict[str, Any]) -> None:
+    """Allocate FP8 E4M3FN ``exp_avg`` & ``exp_avg_sq`` (``sqrt(v)``) + BF16 ``B=128`` block scales."""
+    p_local = to_local(p)
+    n_blocks = p_local.numel() // FP8_SCALE_BLOCK_SIZE
+    state["exp_avg"] = torch.zeros_like(p, dtype=torch.float8_e4m3fn)
+    state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float8_e4m3fn)
+    state["exp_avg_scale"] = _wrap_scale_like(p, torch.zeros(n_blocks, dtype=torch.bfloat16, device=p_local.device))
+    state["exp_avg_sq_scale"] = _wrap_scale_like(p, torch.zeros(n_blocks, dtype=torch.bfloat16, device=p_local.device))
+
+
+def is_fp8_sqrtv_state(state: dict[str, Any]) -> bool:
+    if "exp_avg_scale" not in state or "exp_avg_sq_scale" not in state:
+        return False
+    ea = state.get("exp_avg")
+    easq = state.get("exp_avg_sq")
+    return (
+        isinstance(ea, Tensor)
+        and ea.dtype is torch.float8_e4m3fn
+        and isinstance(easq, Tensor)
+        and easq.dtype is torch.float8_e4m3fn
+    )
+
+
+def box_fp8_state_dict(state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``state_dict`` with FP8 and block-scale tensors shielded from ``Optimizer.load_state_dict``."""
+    raw_state = state_dict.get("state")
+    if not isinstance(raw_state, dict):
+        return state_dict
+    boxed_state: dict[Any, Any] = {}
+    any_boxed = False
+    for k, entry in raw_state.items():
+        if isinstance(entry, dict) and any(
+            (isinstance(v, Tensor) and v.dtype is torch.float8_e4m3fn) or sk in ("exp_avg_scale", "exp_avg_sq_scale")
+            for sk, v in entry.items()
+        ):
+            any_boxed = True
+            boxed_state[k] = {
+                sk: _RawTensorBox(v)
+                if isinstance(v, Tensor)
+                and (v.dtype is torch.float8_e4m3fn or sk in ("exp_avg_scale", "exp_avg_sq_scale"))
+                else v
+                for sk, v in entry.items()
+            }
+        else:
+            boxed_state[k] = entry
+    return {**state_dict, "state": boxed_state} if any_boxed else state_dict
+
+
+def unbox_fp8_state_entry(param: Tensor, entry: dict[str, Any]) -> None:
+    """Unbox any :class:`_RawTensorBox` entries in ``entry`` onto ``param``'s device without casting FP8 dtypes."""
+    dev = to_local(param).device
+    for sk, val in list(entry.items()):
+        if isinstance(val, _RawTensorBox):
+            t = val.tensor
+            if to_local(t).device != dev:
+                moved = to_local(t).to(device=dev)
+                if sk in ("exp_avg", "exp_avg_sq"):
+                    entry[sk] = _wrap_like(param, moved)
+                elif sk in ("exp_avg_scale", "exp_avg_sq_scale"):
+                    entry[sk] = _wrap_scale_like(param, moved)
+                else:
+                    entry[sk] = moved
+            else:
+                entry[sk] = t
+
+
 def quantize_moment_to_fp8_blockwise(tensor: Tensor, *, take_sqrt: bool = False) -> tuple[Tensor, Tensor]:
     """Quantize a BF16/FP32 moment (or its ``sqrt(max(x, 0))``) into FP8 E4M3FN + BF16 B=128 scales."""
     local = to_local(tensor).contiguous()
     flat = local.reshape(-1, FP8_SCALE_BLOCK_SIZE).float()
+    max_target = _FP8_SV_SR_MAX if take_sqrt else _FP8_E4M3_MAX
     if take_sqrt:
         flat = flat.clamp_min(0.0).sqrt()
     amax = flat.abs().amax(dim=1)
-    scale_raw = torch.where(amax > 0.0, torch.clamp(amax * (1.0 / _FP8_E4M3_MAX), min=_MIN_NORMAL_BF16_PY), 0.0)
+    scale_raw = torch.where(amax > 0.0, torch.clamp(amax * (1.0 / max_target), min=_MIN_NORMAL_BF16_PY), 0.0)
     scale_bf16 = scale_raw.to(torch.bfloat16)
     scale_f32 = scale_bf16.float()
     inv_scale = torch.where(scale_f32 > 0.0, 1.0 / scale_f32, 0.0)
     q_local = (
         (flat * inv_scale[:, None]).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(local.shape)
     )
-    return _wrap_like(tensor, q_local), scale_bf16
+    return _wrap_like(tensor, q_local), _wrap_scale_like(tensor, scale_bf16)
 
 
 def dequantize_fp8_moment_to_bf16(q_tensor: Tensor, scale: Tensor, *, square: bool = False) -> Tensor:
     """Dequantize an FP8 E4M3FN moment + BF16 B=128 scale back to BF16 (squaring ``sqrt(v)`` -> ``v`` if requested)."""
     q_local = to_local(q_tensor).contiguous()
-    flat = (
-        q_local.reshape(-1, FP8_SCALE_BLOCK_SIZE).float()
-        * scale.to(device=q_local.device, dtype=torch.float32)[:, None]
-    )
+    scale_local = to_local(scale).to(device=q_local.device, dtype=torch.float32)
+    flat = q_local.reshape(-1, FP8_SCALE_BLOCK_SIZE).float() * scale_local[:, None]
     if square:
         flat = flat * flat
     bf16_local = flat.to(torch.bfloat16).view(q_local.shape)
@@ -434,13 +532,37 @@ def make_fp8_fused_update(
         svq_local = to_local(svq)
         ms_local = to_local(ms)
         svs_local = to_local(svs)
+        n_elem = p_local.numel()
+        n_blocks = n_elem // FP8_SCALE_BLOCK_SIZE
+        if (
+            n_elem < FP8_SCALE_BLOCK_SIZE
+            or n_elem % FP8_SCALE_BLOCK_SIZE != 0
+            or mq_local.dtype is not torch.float8_e4m3fn
+            or svq_local.dtype is not torch.float8_e4m3fn
+            or ms_local.dtype is not torch.bfloat16
+            or svs_local.dtype is not torch.bfloat16
+            or mq_local.numel() != n_elem
+            or svq_local.numel() != n_elem
+            or ms_local.numel() != n_blocks
+            or svs_local.numel() != n_blocks
+            or not p_local.is_contiguous()
+            or not mq_local.is_contiguous()
+            or not svq_local.is_contiguous()
+            or not ms_local.is_contiguous()
+            or not svs_local.is_contiguous()
+        ):
+            raise ValueError(
+                f"AdamWBF16 FP8 SqrtV requires contiguous BF16 param (numel%128==0), float8_e4m3fn moments, and "
+                f"bfloat16 B=128 scales; got p={p_local.dtype}{tuple(p_local.shape)}, "
+                f"mq={mq_local.dtype}{tuple(mq_local.shape)}, svq={svq_local.dtype}{tuple(svq_local.shape)}, "
+                f"ms={ms_local.dtype}{tuple(ms_local.shape)}, svs={svs_local.dtype}{tuple(svs_local.shape)}"
+            )
         p_lptr = p_local.data_ptr()
         mq_lptr = mq_local.data_ptr()
         svq_lptr = svq_local.data_ptr()
         ms_lptr = ms_local.data_ptr()
         svs_lptr = svs_local.data_ptr()
         loc_ptrs = (p_lptr, mq_lptr, svq_lptr, ms_lptr, svs_lptr)
-        n_elem = p_local.numel()
         divisor = _DIVISIBILITY.value
         p_al = p_lptr % divisor == 0
         mq_al = mq_lptr % divisor == 0
@@ -541,30 +663,37 @@ def build_fp8_launch_tables(
     return index, hparams, num_programs
 
 
-def _new_fp8_staging_slot() -> list[Any]:
-    return [
-        None,
+def _new_fp8_pinned_pair() -> tuple[Tensor, Tensor]:
+    return (
         torch.empty(_FP8_INDEX_ROWS * FP8_MAX_TENSORS_PER_LAUNCH, dtype=torch.int64, pin_memory=True),
         torch.empty(_FP8_HPARAM_ROWS * FP8_MAX_TENSORS_PER_LAUNCH, dtype=torch.float32, pin_memory=True),
-    ]
+    )
+
+
+def _new_fp8_staging_slot() -> list[Any]:
+    idx_buf, hp_buf = _new_fp8_pinned_pair()
+    return [None, idx_buf, hp_buf]
+
+
+def _ensure_capture_reserve(dev_idx: int) -> None:
+    """Keep pre-allocated pinned staging buffers ready outside stream capture (~106 KB for 16 launches)."""
+    reserve = _fp8_capture_reserve.setdefault(dev_idx, [])
+    while len(reserve) < _FP8_CAPTURE_RESERVE_SLOTS:
+        reserve.append(_new_fp8_pinned_pair())
 
 
 def _acquire_fp8_staging_slot(device: torch.device) -> list[Any]:
     dev_idx = 0 if device.index is None else device.index
+    _ensure_capture_reserve(dev_idx)
     pool = _fp8_staging_pool.setdefault(dev_idx, [])
     for idx, slot in enumerate(pool):
         if slot[0] is None or slot[0].query():
             chosen = pool.pop(idx)
             pool.append(chosen)
-            # Keep one untouched spare slot pre-allocated so a subsequent CUDA Graph capture never calls cudaHostAlloc.
-            if len(pool) < 2:
-                pool.insert(0, _new_fp8_staging_slot())
             return chosen
     if len(pool) < _FP8_MAX_STAGING_SLOTS_PER_DEVICE:
         slot = _new_fp8_staging_slot()
         pool.append(slot)
-        if len(pool) < 2:
-            pool.insert(0, _new_fp8_staging_slot())
         return slot
     oldest = pool.pop(0)
     oldest[0].synchronize()
@@ -573,20 +702,17 @@ def _acquire_fp8_staging_slot(device: torch.device) -> list[Any]:
 
 
 def _acquire_fp8_capture_buffers(device: torch.device, n: int) -> tuple[Tensor, Tensor]:
-    """Acquire pinned host staging buffers safely inside CUDA Graph capture without cudaHostAlloc or event queries."""
+    """Acquire pre-allocated pinned staging buffers safely inside CUDA Graph capture without ``cudaHostAlloc``."""
     dev_idx = 0 if device.index is None else device.index
-    pool = _fp8_staging_pool.get(dev_idx, [])
-    for idx, slot in enumerate(pool):
-        if slot[0] is None:
-            taken = pool.pop(idx)
-            _fp8_captured_keepalive.append((taken[1], taken[2]))
-            return taken[1][: _FP8_INDEX_ROWS * n].view(_FP8_INDEX_ROWS, n), taken[2][: _FP8_HPARAM_ROWS * n].view(
-                _FP8_HPARAM_ROWS, n
-            )
-    index_buf = torch.empty((_FP8_INDEX_ROWS, n), dtype=torch.int64, pin_memory=True)
-    hparams_buf = torch.empty((_FP8_HPARAM_ROWS, n), dtype=torch.float32, pin_memory=True)
-    _fp8_captured_keepalive.append((index_buf, hparams_buf))
-    return index_buf, hparams_buf
+    reserve = _fp8_capture_reserve.get(dev_idx)
+    if reserve:
+        idx_raw, hp_raw = reserve.pop()
+    else:
+        idx_raw, hp_raw = _new_fp8_pinned_pair()
+    _fp8_captured_keepalive.append((idx_raw, hp_raw))
+    return idx_raw[: _FP8_INDEX_ROWS * n].view(_FP8_INDEX_ROWS, n), hp_raw[: _FP8_HPARAM_ROWS * n].view(
+        _FP8_HPARAM_ROWS, n
+    )
 
 
 def launch_fp8_sqrtv_fused(
@@ -673,6 +799,8 @@ def fused_adam_fp8_sqrtv_step(
             n_tiles = (n_blocks + _FP8_SUBBLOCKS - 1) // _FP8_SUBBLOCKS
             p0, p1, p2, p3, p4, p5 = update.ptrs
             g_t = u_tensors[1]
+            mq_t = u_tensors[2]
+            svq_t = u_tensors[3]
             off0 = p0 - b0
             off1 = p1 - b1
             off4 = p4 - b4
@@ -680,14 +808,17 @@ def fused_adam_fp8_sqrtv_step(
             if (
                 g_t.numel() != elem_count
                 or not g_t.is_contiguous()
+                or mq_t.dtype is not torch.float8_e4m3fn
+                or svq_t.dtype is not torch.float8_e4m3fn
                 or off0 % s0
                 or off1 % s1
                 or off4 % s4
                 or off5 % s5
             ):
                 raise ValueError(
-                    f"AdamWBF16 FP8 SqrtV steps contiguous, element-aligned local shards: got a "
-                    f"{tuple(g_t.shape)} grad tensor with strides {g_t.stride()} beside a {elem_count}-element param"
+                    f"AdamWBF16 FP8 SqrtV steps contiguous, element-aligned local shards with float8_e4m3fn moments: "
+                    f"got grad {tuple(g_t.shape)} (strides {g_t.stride()}), mq={mq_t.dtype}, svq={svq_t.dtype} "
+                    f"beside a {elem_count}-element param"
                 )
             idx_np[0, col] = num_programs
             idx_np[1, col] = n_blocks

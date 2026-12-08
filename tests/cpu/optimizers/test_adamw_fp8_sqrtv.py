@@ -27,6 +27,7 @@ from triton.compiler import ASTSource
 from halo.optimizers import adamw_bf16, adamw_fp8_sqrtv
 from halo.optimizers.adamw_bf16 import AdamWBF16, adamw_bf16_optimizer_from_args
 from halo.optimizers.adamw_fp8_sqrtv import (
+    _FP8_CAPTURE_RESERVE_SLOTS,
     _FP8_NUM_WARPS,
     _FP8_ROW_FIRST_PROGRAM,
     _FP8_ROW_N_BLOCKS,
@@ -46,6 +47,8 @@ from halo.optimizers.adamw_fp8_sqrtv import (
     make_fp8_fused_update,
     quantize_moment_to_fp8_blockwise,
 )
+from halo.optimizers.muon import build_muon_optimizer
+from halo.runtime.dtensor import to_local
 
 
 class _FakeCudaParameter(nn.Parameter):
@@ -138,23 +141,22 @@ def test_launch_fp8_rejects_bad_table_size_and_ineligible_tensors():
     with pytest.raises(ValueError, match="power-of-two table"):
         launch_fp8_sqrtv_fused([u, u, u], index, hparams, num_programs, None, None, table_size=3)
 
-    bad_p = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
-    bad_p.grad = torch.zeros_like(bad_p)
-    bad_u = make_fp8_fused_update(
-        bad_p,
-        "bad",
-        {
-            "step": 1,
-            "exp_avg": torch.zeros(64, dtype=torch.float8_e4m3fn),
-            "exp_avg_sq": torch.zeros(64, dtype=torch.float8_e4m3fn),
-            "exp_avg_scale": torch.zeros(1, dtype=torch.bfloat16),
-            "exp_avg_sq_scale": torch.zeros(1, dtype=torch.bfloat16),
-        },
-        {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0},
-        sr_key=1,
-    )
-    with pytest.raises(ValueError, match="divisible by 128"):
-        build_fp8_launch_tables([bad_u])
+        bad_p = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
+        bad_p.grad = torch.zeros_like(bad_p)
+        with pytest.raises(ValueError, match="numel%128==0"):
+            make_fp8_fused_update(
+                bad_p,
+                "bad",
+                {
+                    "step": 1,
+                    "exp_avg": torch.zeros(64, dtype=torch.float8_e4m3fn),
+                    "exp_avg_sq": torch.zeros(64, dtype=torch.float8_e4m3fn),
+                    "exp_avg_scale": torch.zeros(1, dtype=torch.bfloat16),
+                    "exp_avg_sq_scale": torch.zeros(1, dtype=torch.bfloat16),
+                },
+                {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0},
+                sr_key=1,
+            )
 
 
 def test_adamw_bf16_routes_eligible_params_to_fp8_and_small_params_to_bf16(monkeypatch):
@@ -293,9 +295,11 @@ def test_dcp_sharded_state_dict_roundtrip_mixed_dtensor_and_plain(monkeypatch):
         for p in (m1.dense, m1.expert):
             st = {"step": 5}
             init_fp8_sqrtv_state(p, st)
-            st["exp_avg_scale"].fill_(0.25)
-            st["exp_avg_sq_scale"].fill_(0.125)
+            to_local(st["exp_avg_scale"]).fill_(0.25)
+            to_local(st["exp_avg_sq_scale"]).fill_(0.125)
             opt1.state[p] = st
+        assert isinstance(opt1.state[m1.dense]["exp_avg_scale"], DTensor)
+        assert isinstance(opt1.state[m1.dense]["exp_avg_sq_scale"], DTensor)
         opt1.state[m1.norm] = {
             "step": 5,
             "exp_avg": torch.zeros_like(m1.norm),
@@ -303,7 +307,6 @@ def test_dcp_sharded_state_dict_roundtrip_mixed_dtensor_and_plain(monkeypatch):
         }
 
         osd = get_optimizer_state_dict(m1, opt1, options=StateDictOptions(full_state_dict=False, cpu_offload=True))
-
         m2 = _MixedModel()
         opt2 = AdamWBF16(m2.named_parameters(), lr=1e-3, fp8_sqrtv=True)
         monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
@@ -325,12 +328,98 @@ def test_dcp_sharded_state_dict_roundtrip_mixed_dtensor_and_plain(monkeypatch):
             assert is_fp8_sqrtv_state(st)
             assert st["exp_avg"].shape == p.shape
             assert st["exp_avg_sq"].shape == p.shape
-            assert torch.equal(st["exp_avg_scale"], torch.full((p.numel() // 128,), 0.25, dtype=torch.bfloat16))
+            assert torch.equal(
+                to_local(st["exp_avg_scale"]), torch.full((p.numel() // 128,), 0.25, dtype=torch.bfloat16)
+            )
         assert isinstance(opt2.state[m2.dense]["exp_avg"], DTensor)
+        assert isinstance(opt2.state[m2.dense]["exp_avg_scale"], DTensor)
+        assert opt2.state[m2.dense]["exp_avg_scale"].placements == (Shard(0),)
         assert not is_fp8_sqrtv_state(opt2.state[m2.norm])
         assert opt2.state[m2.norm]["exp_avg"].dtype == torch.bfloat16
     finally:
         dist.destroy_process_group()
+
+
+def test_muon_load_state_dict_preserves_scalar_fp8_moments_and_clears_caches(monkeypatch):
+    """Muon.load_state_dict must box/unbox scalar_optimizer's FP8 moments so PyTorch does not cast them to BF16."""
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.LayerNorm(128)).to(torch.bfloat16)
+    opt = build_muon_optimizer(model, lr=1e-2, ns_use_kernels=False)
+    scalar_opt = opt.scalar_optimizer
+    assert scalar_opt is not None
+    scalar_opt._fp8_sqrtv = True
+
+    norm_w = model[1].weight
+    st = {"step": 4}
+    init_fp8_sqrtv_state(norm_w, st)
+    st["exp_avg"].copy_(torch.full((128,), 3.0).to(torch.float8_e4m3fn))
+    st["exp_avg_sq"].copy_(torch.full((128,), 12.0).to(torch.float8_e4m3fn))
+    st["exp_avg_scale"].fill_(0.5)
+    st["exp_avg_sq_scale"].fill_(0.25)
+    scalar_opt.state[norm_w] = st
+
+    saved = copy.deepcopy(opt.state_dict())
+
+    model2 = nn.Sequential(nn.Linear(16, 16, bias=False), nn.LayerNorm(128)).to(torch.bfloat16)
+    opt2 = build_muon_optimizer(model2, lr=1e-2, ns_use_kernels=False)
+    opt2.scalar_optimizer._fp8_sqrtv = True
+    opt2.scalar_optimizer._fp8_meta_cache[999] = ("stale",)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    opt2.load_state_dict(copy.deepcopy(saved))
+
+    restored = opt2.scalar_optimizer.state[model2[1].weight]
+    assert is_fp8_sqrtv_state(restored)
+    assert torch.equal(restored["exp_avg"].view(torch.uint8), st["exp_avg"].view(torch.uint8))
+    assert torch.equal(restored["exp_avg_sq"].view(torch.uint8), st["exp_avg_sq"].view(torch.uint8))
+    assert torch.equal(restored["exp_avg_scale"], st["exp_avg_scale"])
+    assert torch.equal(restored["exp_avg_sq_scale"], st["exp_avg_sq_scale"])
+    assert opt2.scalar_optimizer._fp8_meta_cache == {}
+
+
+def test_live_env_toggle_dispatches_existing_state_by_actual_format_without_cache_crash(monkeypatch):
+    """Flipping HALO_ADAMW_FP8_SQRTV mid-run keeps initialized FP8 params on FP8 and BF16 params on BF16."""
+    fp8_ids: list[int] = []
+    bf16_ids: list[int] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setattr(adamw_fp8_sqrtv, "is_sm90_or_newer", lambda dev: True)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda dev: 256)
+    monkeypatch.setattr(
+        adamw_bf16,
+        "fused_adam_fp8_sqrtv_step",
+        lambda updates, scale, skip: fp8_ids.extend(id(u.param) for u in updates),
+    )
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, index, hp, nprog, scale, skip, width: bf16_ids.extend(id(u.param) for u in updates),
+    )
+
+    p1 = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
+    p2 = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
+    opt = AdamWBF16([("p1", p1), ("p2", p2)], lr=1e-3)
+
+    # Step 1: env=1 -> p1 initializes FP8; p2 has no grad yet.
+    monkeypatch.setenv("HALO_ADAMW_FP8_SQRTV", "1")
+    p1.grad = torch.randn_like(p1)
+    p2.grad = None
+    opt.step()
+    assert fp8_ids == [id(p1)] and bf16_ids == []
+
+    # Step 2: flip env=0 mid-run -> p1 stays on FP8 (no _fused_meta_cache crash!), p2 initializes BF16.
+    fp8_ids.clear()
+    bf16_ids.clear()
+    monkeypatch.setenv("HALO_ADAMW_FP8_SQRTV", "0")
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    opt.step()
+    assert fp8_ids == [id(p1)] and bf16_ids == [id(p2)]
+    assert is_fp8_sqrtv_state(opt.state[p1])
+    assert not is_fp8_sqrtv_state(opt.state[p2])
+
+
+def test_capture_reserve_preallocates_multi_launch_slots():
+    assert _FP8_CAPTURE_RESERVE_SLOTS >= 16
 
 
 def test_build_log_reports_fp8_moments_while_keeping_named_step_contract(monkeypatch, caplog):
