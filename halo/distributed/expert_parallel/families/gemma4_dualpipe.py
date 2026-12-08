@@ -12,6 +12,7 @@ import triton.language as tl
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend, EP2ZeroSyncBackend
 from halo.env import env_flag
+from halo.hardware import is_hopper_gpu
 from halo.kernels.fused_glu import (
     GELU_SQRT_2_OVER_PI,
     GELU_TANH_COEFF,
@@ -30,6 +31,8 @@ from halo.kernels.moe_fused_grouped import (
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_quack_grouped import (
     quack_dense_linear_zero_memset,
+    quack_dense_matmul_nn,
+    quack_dense_wgrad_tn,
     quack_grouped_mm,
     quack_grouped_mm_with_l2_sq,
 )
@@ -100,6 +103,78 @@ def _gelu_tanh_mul_bwd_recompute_kernel(
     tl.store(dup_ptr + out_row, du, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_elem"])
+def _gelu_tanh_mul_fwd_1d_kernel(
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    n_elem,
+    BLOCK_N: tl.constexpr,
+):
+    """Zero-flip 1D contiguous ``gelu_tanh(gate) * up`` eliminating 2D tail-masked CTAs."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs = tl.max_contiguous(tl.multiple_of(offs, 8), BLOCK_N)
+    mask = offs < n_elem
+    g = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    u = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    activated, _ = gelu_tanh_terms(g)
+    tl.store(out_ptr + offs, (activated * u).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elem"])
+def _gelu_tanh_mul_bwd_recompute_1d_kernel(
+    gate_ptr,
+    up_ptr,
+    dout_ptr,
+    act_out_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n_elem,
+    BLOCK_N: tl.constexpr,
+):
+    """Zero-flip 1D contiguous recompute of ``act`` and ``(dgate, dup)`` for contiguous Dense MLP tensors."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs = tl.max_contiguous(tl.multiple_of(offs, 8), BLOCK_N)
+    mask = offs < n_elem
+    g = tl.load(gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    u = tl.load(up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    do = tl.load(dout_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    activated, tanh_inner = gelu_tanh_terms(g)
+    act = activated * u
+    inner_grad = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * GELU_TANH_COEFF * (g * g))
+    act_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * g * (1.0 - tanh_inner * tanh_inner) * inner_grad
+    tl.store(act_out_ptr + offs, act.to(tl.bfloat16), mask=mask)
+    tl.store(dgate_ptr + offs, (do * u * act_grad).to(tl.bfloat16), mask=mask)
+    tl.store(dup_ptr + offs, (do * activated).to(tl.bfloat16), mask=mask)
+
+
+def _gelu_tanh_mul_fwd(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """Bit-exact (0-flip) 1D contiguous ``gelu_tanh(gate) * up`` for ``M > 2560`` on CUDA bf16 with 2D fallback."""
+    if (
+        gate.is_cuda
+        and up.is_cuda
+        and gate.dtype == torch.bfloat16
+        and up.dtype == torch.bfloat16
+        and gate.ndim == 2
+        and gate.shape[0] > 2560
+        and gate.is_contiguous()
+        and up.is_contiguous()
+        and combine.activation == 1
+        and gate.numel() > 0
+        and gate.numel() % 8 == 0
+    ):
+        n_elem = gate.numel()
+        out = torch.empty_like(gate)
+        block_n = 512
+        _gelu_tanh_mul_fwd_1d_kernel[(triton.cdiv(n_elem, block_n),)](
+            gate, up, out, n_elem, BLOCK_N=block_n, num_warps=4
+        )
+        return out
+    return combine(gate, up)
+
+
 def _gelu_tanh_mul_bwd_recompute(
     gate: torch.Tensor, up: torch.Tensor, dout: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -112,6 +187,21 @@ def _gelu_tanh_mul_bwd_recompute(
         act = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
         dgate = torch.empty_like(act)
         dup = torch.empty_like(act)
+        n_elem = n_rows * width
+        if (
+            n_rows > 2560
+            and gate.dtype == torch.bfloat16
+            and g_c.is_contiguous()
+            and u_c.is_contiguous()
+            and do_c.is_contiguous()
+            and n_elem > 0
+            and n_elem % 8 == 0
+        ):
+            block_n = 256
+            _gelu_tanh_mul_bwd_recompute_1d_kernel[(triton.cdiv(n_elem, block_n),)](
+                g_c, u_c, do_c, act, dgate, dup, n_elem, BLOCK_N=block_n, num_warps=4
+            )
+            return act, dgate, dup
         block_m = 512
         grid = (n_rows, triton.cdiv(width, block_m))
         use_mufu = False
@@ -159,10 +249,19 @@ def _grouped_mm_cpu_or_cuda(
     transpose_a: bool = False,
     cu_seqlens: torch.Tensor | None = None,
     alpha: float = 1.0,
+    expected_tokens: int | None = None,
 ) -> torch.Tensor:
     """Hopper SM90 CuTe DSL / ``F.grouped_mm`` on CUDA; exact per-group matmul reference on CPU for unit testing."""
     if a.is_cuda:
-        return quack_grouped_mm(a, b, offs, transpose_a=transpose_a, cu_seqlens=cu_seqlens, alpha=alpha)
+        return quack_grouped_mm(
+            a,
+            b,
+            offs,
+            transpose_a=transpose_a,
+            cu_seqlens=cu_seqlens,
+            alpha=alpha,
+            expected_tokens=expected_tokens,
+        )
     n_groups = offs.shape[0]
     offs_list = [0, *offs.tolist()]
     if transpose_a:
@@ -208,17 +307,25 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         inv_grad_divisor: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         out_dtype = moe_in.dtype
-        # On M >= 4096 Hopper uses zero-memset CuTe GEMM for both gate and up, so dispatch can start immediately
-        # and overlap the full dense_gate + dense_up + GLU window; below 4096 keep dense_gate ahead of P2P.
-        if dense_in.is_cuda and dense_in.shape[0] >= 4096 and env_flag("HALO_QUACK_GROUPED_MM", True):
+        # On M >= 1024 both dense_gate and dense_up have zero cuBLAS Stream-K memsets (cuBLAS on M <= 2560,
+        # direct zero-memset SM90 CuTe GEMM on M > 2560), so dispatch starts immediately and overlaps the full
+        # dense_gate + dense_up window. On M <= 2048 deferring dense_act hides GLU behind combine_forward_async.
+        defer_dense_act = False
+        if (
+            dense_in.is_cuda
+            and dense_in.shape[0] >= 1024
+            and is_hopper_gpu()
+            and env_flag("HALO_QUACK_GROUPED_MM", True)
+        ):
             disp = backend.dispatch_forward_async(moe_in, top_k_index.long(), top_k_weights.float())
             dense_gate = quack_dense_linear_zero_memset(dense_in, mlp_gate_w)
             dense_up = quack_dense_linear_zero_memset(dense_in, mlp_up_w)
+            defer_dense_act = dense_in.shape[0] <= 2048
         else:
             dense_gate = F.linear(dense_in, mlp_gate_w)
             disp = backend.dispatch_forward_async(moe_in, top_k_index.long(), top_k_weights.float())
             dense_up = quack_dense_linear_zero_memset(dense_in, mlp_up_w)
-        dense_act = combine(dense_gate, dense_up)
+        dense_act = None if defer_dense_act else _gelu_tanh_mul_fwd(dense_gate, dense_up, combine)
 
         est_n_cap = 2 * moe_in.shape[0] * top_k_index.shape[1]
         use_split_dispatch = (
@@ -283,7 +390,14 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     if compact
                     else gather_rows_bounded(recv_x, sorted_token_idx, n_valid_ptr)
                 )
-            gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens, exp_gate_up_w, offs_i32, cu_seqlens=cu_seqlens)
+            expected_valid = n_rows_buf if compact else (n_rows_buf // 2)
+            gate_up = _grouped_mm_cpu_or_cuda(
+                sorted_tokens,
+                exp_gate_up_w,
+                offs_i32,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
+            )
             if save_sorted:
                 saved_sorted_tokens = sorted_tokens
             del sorted_tokens
@@ -306,12 +420,20 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 n_v = int(n_valid_ptr.item())
                 if n_v > 0:
                     act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
-            expert_out = _grouped_mm_cpu_or_cuda(act_out, exp_down_w, offs_i32, cu_seqlens=cu_seqlens)
+            expert_out = _grouped_mm_cpu_or_cuda(
+                act_out,
+                exp_down_w,
+                offs_i32,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
+            )
             del act_out
             moe_local_out = gather_reduce_rows(expert_out, inv_map, sorted_weights_dtype)
             del expert_out
 
         comb = backend.combine_forward_async(moe_local_out, ep_handle)
+        if dense_act is None:
+            dense_act = _gelu_tanh_mul_fwd(dense_gate, dense_up, combine)
         mlp_out = quack_dense_linear_zero_memset(dense_act, mlp_down_w)
         del dense_act
         moe_out = comb.wait()
@@ -381,25 +503,34 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         if ctx.compact:
             dense_gate = F.linear(dense_in, mlp_gate_w)
             dense_up = F.linear(dense_in, mlp_up_w)
-        # Run memset-issuing Dense MLP d_act / d_in before EP2 Copy-Engine P2P so cuBLAS 4-byte workspace memsets
-        # never head-of-line block behind EP2 barrier+P2P; all three zero-memset wgrad GEMMs overlap P2P cleanly.
-        d_dense_act = torch.matmul(grad_mlp_c, mlp_down_w)
+        # On all non-compact M >= 1024, all 6 Dense MLP bwd GEMMs have zero memsets (cuBLAS NN + Quack TN on
+        # M <= 2560, direct SM90 Quack on M > 2560), so combine_backward_async overlaps the full Dense MLP bwd window.
+        early_cbwd = (
+            dense_in.is_cuda
+            and not ctx.compact
+            and dense_in.shape[0] >= 1024
+            and is_hopper_gpu()
+            and env_flag("HALO_QUACK_GROUPED_MM", True)
+        )
+        cbwd = backend.combine_backward_async(grad_moe_out.contiguous(), ep_handle) if early_cbwd else None
+        d_dense_act = quack_dense_matmul_nn(grad_mlp_c, mlp_down_w)
         dense_act, d_dense_gate, d_dense_up = _gelu_tanh_mul_bwd_recompute(dense_gate, dense_up, d_dense_act)
         del d_dense_act
         if need_dense_in:
             if d_dense_gate.ndim == 2 and mlp_gate_w.ndim == 2:
-                d_dense_in = torch.mm(d_dense_gate, mlp_gate_w)
-                torch.addmm(d_dense_in, d_dense_up, mlp_up_w, out=d_dense_in)
+                d_dense_in = quack_dense_matmul_nn(d_dense_gate, mlp_gate_w)
+                quack_dense_matmul_nn(d_dense_up, mlp_up_w, out=d_dense_in, add_in_place=True)
             else:
                 d_dense_in = torch.matmul(d_dense_gate, mlp_gate_w) + torch.matmul(d_dense_up, mlp_up_w)
         else:
             d_dense_in = None
-        cbwd = backend.combine_backward_async(grad_moe_out.contiguous(), ep_handle)
-        d_mlp_down_w = torch.matmul(grad_mlp_c.transpose(-2, -1), dense_act) if need_md else None
+        if cbwd is None:
+            cbwd = backend.combine_backward_async(grad_moe_out.contiguous(), ep_handle)
+        d_mlp_down_w = quack_dense_wgrad_tn(grad_mlp_c, dense_act) if need_md else None
         del dense_act
-        d_mlp_gate_w = torch.matmul(d_dense_gate.transpose(-2, -1), dense_in) if need_mg else None
+        d_mlp_gate_w = quack_dense_wgrad_tn(d_dense_gate, dense_in) if need_mg else None
         del d_dense_gate
-        d_mlp_up_w = torch.matmul(d_dense_up.transpose(-2, -1), dense_in) if need_mu else None
+        d_mlp_up_w = quack_dense_wgrad_tn(d_dense_up, dense_in) if need_mu else None
         del d_dense_up
 
         if n_cap == 0:
@@ -440,14 +571,25 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                 else gather_rows_bounded(grad_moe_full, sorted_token_idx, n_valid_ptr)
             )
             del grad_moe_full
+        expected_valid = n_cap if ctx.compact else (n_cap // 2)
         d_act_raw = _grouped_mm_cpu_or_cuda(
-            grad_out_sorted, exp_down_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
+            grad_out_sorted,
+            exp_down_w.transpose(-2, -1),
+            offs,
+            cu_seqlens=cu_seqlens,
+            expected_tokens=expected_valid,
         )
 
         sorted_tokens_recomp = None
         if ctx.compact:
             sorted_tokens_recomp = recv_x.index_select(0, sorted_token_idx)
-            gate_up = _grouped_mm_cpu_or_cuda(sorted_tokens_recomp, exp_gate_up_w, offs, cu_seqlens=cu_seqlens)
+            gate_up = _grouped_mm_cpu_or_cuda(
+                sorted_tokens_recomp,
+                exp_gate_up_w,
+                offs,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
+            )
 
         d_gate_up = torch.empty_like(gate_up)
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
@@ -501,7 +643,11 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
 
         if need_moe_in:
             grad_sorted_tokens = _grouped_mm_cpu_or_cuda(
-                d_gate_up, exp_gate_up_w.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
+                d_gate_up,
+                exp_gate_up_w.transpose(-2, -1),
+                offs,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
             )
             grad_recv_x = gather_reduce_rows(grad_sorted_tokens, inv_map)
             del grad_sorted_tokens
@@ -521,13 +667,22 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         if need_edn:
             if act_weighted.is_cuda:
                 d_exp_down_w, sq_dn = quack_grouped_mm_with_l2_sq(
-                    act_weighted, grad_out_sorted, offs, cu_seqlens=cu_seqlens
+                    act_weighted,
+                    grad_out_sorted,
+                    offs,
+                    cu_seqlens=cu_seqlens,
+                    expected_tokens=expected_valid,
                 )
                 if sq_dn is not None:
                     register_precomputed_l2_norm_sq(d_exp_down_w, sq_dn)
             else:
                 d_exp_down_w = _grouped_mm_cpu_or_cuda(
-                    act_weighted, grad_out_sorted, offs, transpose_a=True, cu_seqlens=cu_seqlens
+                    act_weighted,
+                    grad_out_sorted,
+                    offs,
+                    transpose_a=True,
+                    cu_seqlens=cu_seqlens,
+                    expected_tokens=expected_valid,
                 )
         else:
             d_exp_down_w = None
@@ -552,6 +707,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     offs,
                     cu_seqlens=cu_seqlens,
                     alpha=ctx.inv_grad_divisor,
+                    expected_tokens=expected_valid,
                 )
                 if sq_gu is not None:
                     register_precomputed_l2_norm_sq(d_exp_gu_w, sq_gu)
@@ -563,6 +719,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     transpose_a=True,
                     cu_seqlens=cu_seqlens,
                     alpha=ctx.inv_grad_divisor,
+                    expected_tokens=expected_valid,
                 )
             del sorted_tokens
         else:
@@ -633,8 +790,17 @@ def can_use_gemma4_dualpipe(layer: nn.Module, dense_in: torch.Tensor, moe_in: to
 
 
 def warm_gemma4_dualpipe_kernels(width: int, device: torch.device, dtype: torch.dtype) -> None:
-    """Pre-compile the Dense MLP recompute backward kernel ahead of the first DualPipe step."""
+    """Pre-compile the Dense MLP 2D and 1D GLU forward and recompute backward kernels ahead of the first DualPipe step."""
     if device.type != "cuda":
         return
+    combine = GluCombine.gelu_tanh()
     g = torch.zeros((16, width), device=device, dtype=dtype)
+    _gelu_tanh_mul_fwd(g, g, combine)
     _gelu_tanh_mul_bwd_recompute(g, g, g)
+    if dtype == torch.bfloat16 and width % 8 == 0:
+        n_el = 16 * width
+        o = torch.empty_like(g)
+        _gelu_tanh_mul_fwd_1d_kernel[(triton.cdiv(n_el, 512),)](g, g, o, n_el, BLOCK_N=512, num_warps=4)
+        _gelu_tanh_mul_bwd_recompute_1d_kernel[(triton.cdiv(n_el, 256),)](
+            g, g, g, o, o, o, n_el, BLOCK_N=256, num_warps=4
+        )
