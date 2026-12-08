@@ -526,7 +526,7 @@ class _ExactEffFwdFA3BwdAttention(torch.autograd.Function):
         q, k, v = to_autocast_dtype(query, key, value)
         batch, heads, seq_len, dim = q.shape
         group = heads // k.shape[1]
-        use_native_causal = env_flag("HALO_EFF_ATTN_CAUSAL", True)
+        use_native_causal = env_flag("HALO_EFF_ATTN_CAUSAL", False)
         bias = (
             None
             if use_native_causal

@@ -176,7 +176,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_D512_SM90_MIN_SEQ` | `2048` | Minimum sequence length at which `HALO_GEMMA4_D512_SM90` dispatches `D=512` global causal attention to the SM90a vertical split-D kernel. |
 | `HALO_D512_SM90_SAVE_O_FP32` | `0` | `1` retains FP32 forward output `O` for the SM90a `D=512` global causal attention backward instead of recomputing from BF16 `O`. |
 | `HALO_EARLY_TIED_LM_HEAD_RS` | `1` | `0` disables launching zero-copy `lm_head` `ReduceScatter` early and sparsely accumulating sharded tied `embed_tokens` gradients onto its output shard. |
-| `HALO_EFF_ATTN_CAUSAL` | `1` | `0` switches `_ExactEffFwdFA3BwdAttention` from native `is_causal=True` mem-efficient forward back to an explicit causal bias tensor. |
+| `HALO_EFF_ATTN_CAUSAL` | `0` | `1` switches `_ExactEffFwdFA3BwdAttention` from the explicit causal bias tensor to native `is_causal=True` mem-efficient forward. |
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SINGLE_BARRIER` | `1` | `0` re-enables the pre-copy SymmetricMemory barrier before every EP=2 P2P DMA transfer on `EP2SymmP2PBackend`. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
