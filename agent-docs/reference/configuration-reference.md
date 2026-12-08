@@ -168,10 +168,12 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TORCH_NUM_THREADS` | `1` | CPU threads per rank, applied with `torch.set_num_threads` at package import (one process per GPU, so 1 avoids contention); it overrides `OMP_NUM_THREADS`, PyTorch's own knob. Must be `>= 1`; a non-positive value warns and keeps the default. |
 | `HALO_ASYNC_MASKED_CE_IDX` | `1` | `0` disables side-stream async D2H extraction of masked-token `valid_idx` ahead of `self.model(...)` in `lce_forward` for `fused_masked_softcap_ce`. |
 | `HALO_COALESCE_STEP_LOG_SYNC` | `1` | `0` disables coalescing the per-step logging collectives (token counts, data wait, `tr_loss`, and sum-only `WorldMetrics`) into one all-reduce. |
+| `HALO_CUDNN_SLIDING_1K` | `0` | `1` routes static-causal short-window sliding layers (`seq_len <= sliding_window`) through cuDNN SDPA forward paired with Hopper WGMMA FA3 backward instead of mem-efficient forward. |
 | `HALO_EFF_ATTN_CAUSAL` | `1` | `0` switches `_ExactEffFwdFA3BwdAttention` from native `is_causal=True` mem-efficient forward back to an explicit causal bias tensor. |
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
 | `HALO_EXACT_FWD_FA3_BWD` | `1` | `0` disables pairing bit-exact mem-efficient or FlexAttention forward with Hopper WGMMA FA3 backward on static causal/sliding masks in `sdpa_flex_sliding`. |
+| `HALO_FA3_MHA_BWD` | `1` | `0` disables expanding GQA `K`/`V` into dense MHA for Hopper FA3 backward on sliding layers to avoid `CollectiveEpilogueBwdGQA` fp32 atomic contention. |
 | `HALO_FAST_MODEL_TRAIN` | `1` | `0` disables caching the `model.train()` recursion guard on the trainer step path. |
 | `HALO_FAST_RMSNORM_BWD` | `1` | `0` disables the single-pass Triton backward for `native_rms_norm_forward` (`1024 <= H <= 4096`, `n_rows <= 16384`, bf16) and uses PyTorch's default two-pass backward. |
 | `HALO_FLASH_SLIDING` | `fa3` for `(S <= 2048 and B*S >= 2048)` or `S >= 8192` on Hopper, else `0` | Sliding-window attention override on `sdpa_flex_sliding`: unset uses Hopper WGMMA FA3 when `(seq_len <= 2048 and batch * seq_len >= HALO_FLASH_SLIDING_MIN_TOKENS)` or `seq_len >= 8192` (keeping exact mem-efficient forward on `1024x1` and exact FlexAttention forward on `4096x1`); `0` disables FA3/FA2 and `fa2`/`fa3`/`1` forces a specific FlashAttention kernel. |
@@ -190,6 +192,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_GEMMA4_DUALPIPE` | `1` | `0` disables DualPipe 4-collective overlap between the parallel Gemma 4 Dense MLP and EP=2 MoE branches. |
 | `HALO_GEMMA4_FUSED_ROUTER` | `1` | `0` disables the bit-exact post-topk Triton renorm & per-expert scale forward + fused Triton backward kernel on `Gemma4TextRouter`. |
 | `HALO_GEMMA4_PTX_FUSIONS` | `1` | `0` disables SM90+ PTX layer fusions on Gemma 4 (bit-exact forward + fused 4-way post-attention & pre-FFN RMSNorm backward and post-FFN dual+outer RMSNorm + residual + `layer_scalar` backward). |
+| `HALO_GLOBAL_ATTN_CHUNKS` | auto (`4` when `S >= 1024` and `B*S >= 4096`, `2` when `S >= 1536` and `B*S >= 2048`, else `1`) | Number of block-triangular chunks along the sequence dimension for wide-head (`D=512`) causal matmul global attention; `1` disables chunking. |
 | `HALO_MASKED_SOFTCAP_CE` | `1` | `0` disables the compacted masked-token fused softcap cross-entropy kernel and uses Liger FLCE instead. |
 | `HALO_OVERLAP_RS_GRAD_NORM` | `1` | `0` disables overlapping full-speed expert squared L2 gradient norm computation on the compute stream with the final root FSDP2 `ReduceScatter`. |
 | `HALO_QUACK_FIXED_SMALL_M` | `1` | `0` disables the fixed `128x128` pingpong SM90 config for small-M (`M <= 16384`) quack grouped GEMMs and falls back to `tuned=False`. |

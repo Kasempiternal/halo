@@ -31,6 +31,11 @@ from halo.kernels.gemma4_router import (
 from halo.kernels.grad_norm import warm_grad_norm_kernels
 from halo.kernels.masked_softcap_ce import warm_gemma4_masked_softcap_ce
 from halo.kernels.moe_permute import atomic_free_index_1d
+from halo.kernels.moe_quack_grouped import (
+    quack_dense_linear_autograd,
+    quack_fused_qkv_linear,
+    warm_quack_attention_dense_kernels,
+)
 from halo.kernels.rmsnorm_fast_bwd import warm_rmsnorm_fast_bwd
 from halo.kernels.tied_embed_grad import tied_scaled_embedding, warm_tied_embed_grad
 from halo.models.attention.layout import attention_calls
@@ -86,6 +91,17 @@ def _module_has_hooks(module: nn.Module) -> bool:
         or module._forward_pre_hooks
         or module._backward_hooks
         or module._backward_pre_hooks
+    )
+
+
+def _is_plain_bf16_linear(module: nn.Module | None) -> bool:
+    return (
+        module is not None
+        and type(module) is nn.Linear
+        and module.bias is None
+        and module.weight.is_cuda
+        and module.weight.dtype == torch.bfloat16
+        and not _module_has_hooks(module)
     )
 
 
@@ -417,9 +433,25 @@ def _patch_gemma4_attention() -> bool:
                 input_shape = hidden_states.shape[:-1]
                 hidden_shape = (*input_shape, -1, self.head_dim)
                 cos, sin = position_embeddings
-                q_raw = self.q_proj(hidden_states).view(hidden_shape)
-                k_raw = self.k_proj(hidden_states).view(hidden_shape)
-                v_raw = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else None
+                use_quack_qkv = (
+                    _is_plain_bf16_linear(self.q_proj)
+                    and _is_plain_bf16_linear(self.k_proj)
+                    and (self.v_proj is None or _is_plain_bf16_linear(self.v_proj))
+                )
+                if use_quack_qkv:
+                    q_lin, k_lin, v_lin = quack_fused_qkv_linear(
+                        hidden_states,
+                        self.q_proj.weight,
+                        self.k_proj.weight,
+                        self.v_proj.weight if self.v_proj is not None else None,
+                    )
+                    q_raw = q_lin.view(hidden_shape)
+                    k_raw = k_lin.view(hidden_shape)
+                    v_raw = v_lin.view(hidden_shape) if v_lin is not None else None
+                else:
+                    q_raw = self.q_proj(hidden_states).view(hidden_shape)
+                    k_raw = self.k_proj(hidden_states).view(hidden_shape)
+                    v_raw = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else None
                 if can_use_fused_qkv_norm_rope(q_raw, k_raw, v_raw, self.q_norm.weight, self.k_norm.weight, cos, sin):
                     use_bshd = bool(self.sliding_window)
                     query_out, key_out, value_out = gemma4_qkv_norm_rope(
@@ -454,7 +486,10 @@ def _patch_gemma4_attention() -> bool:
                         **kwargs,
                     )
                     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-                    attn_output = self.o_proj(attn_output)
+                    if _is_plain_bf16_linear(self.o_proj) and attn_output.dtype == torch.bfloat16:
+                        attn_output = quack_dense_linear_autograd(attn_output, self.o_proj.weight)
+                    else:
+                        attn_output = self.o_proj(attn_output)
                     return attn_output, attn_weights
 
         return orig_forward(
@@ -533,6 +568,8 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
             warm_gemma4_ptx_ops(int(hidden_size), device, dtype)
         if env_flag("HALO_TRITON_GRAD_NORM", True):
             warm_grad_norm_kernels(device)
+        if env_flag("HALO_QUACK_GROUPED_MM", True):
+            warm_quack_attention_dense_kernels(device, dtype)
         warm_exact_fwd_fa3_bwd_kernels(model, dtype=dtype, device=device)
 
 

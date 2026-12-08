@@ -174,6 +174,7 @@ class _FusedGemma4RouterTopKScale(torch.autograd.Function):
         ctx.scale_dtype = per_expert_scale.dtype
         ctx.num_experts = num_experts
         ctx.top_k = top_k
+        ctx.use_cuda_bwd = cuda_ext is not None
         ctx.mark_non_differentiable(topk_idx)
         return topk_w, topk_idx
 
@@ -186,6 +187,39 @@ class _FusedGemma4RouterTopKScale(torch.autograd.Function):
         n_rows = probs_c.shape[0]
         num_experts = ctx.num_experts
         top_k = ctx.top_k
+        cuda_ext = (
+            get_gemma4_cuda_ext()
+            if (
+                ctx.use_cuda_bwd
+                and num_experts == 128
+                and top_k == 8
+                and probs_c.is_cuda
+                and probs_c.dtype == torch.float32
+                and ctx.scores_dtype == torch.bfloat16
+                and ctx.scale_dtype == torch.bfloat16
+                and sc_c.dtype == torch.bfloat16
+            )
+            else None
+        )
+        if cuda_ext is not None:
+            gw_f32 = grad_w if (grad_w.dtype == torch.float32 and grad_w.is_contiguous()) else grad_w.float().contiguous()
+            d_scores = torch.empty((n_rows, num_experts), device=probs_c.device, dtype=torch.bfloat16)
+            d_scale = torch.empty((num_experts,), device=probs_c.device, dtype=torch.bfloat16)
+            n_ctas = min(_ROUTER_BWD_CTAS, max(1, (n_rows + 7) // 8))
+            partial_dsc = torch.empty((n_ctas, num_experts), device=probs_c.device, dtype=torch.float32)
+            cuda_ext.router_topk_renorm_scale_bwd_exact(
+                probs_c,
+                sc_c,
+                topk_idx,
+                topk_p,
+                inv_sum,
+                gw_f32,
+                d_scores,
+                d_scale,
+                partial_dsc,
+            )
+            return d_scores if need_ds else None, d_scale if need_dsc else None, None
+
         gw_c = grad_w if (grad_w.stride(-1) == 1) else grad_w.contiguous()
 
         d_scores = (
