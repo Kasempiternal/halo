@@ -187,8 +187,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+agents:
+  - {name: "Antigravity CLI", model: "Gemini"}
+notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). Agent trajectories are omitted because local session logs span multiple tracks and tooling outside this branch and are optional for opt-* tracks."
 limitations: >-
   Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO (non-CP, non-PP)
   on models whose sequence mixers pass reject_unpackable_model (isolated by seq_idx / cu_seq_lens); other

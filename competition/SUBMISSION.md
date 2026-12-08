@@ -8,6 +8,7 @@
 - Reference row: `nemotron-3.5-lightning-offline-grpo-ep8`
 - Best-use tracks: `modal`
 - Team lead: @Kasempiternal
+- Team / Author: @jusKnows, @Kasempiternal
 - Branch of the public fork that holds the final code: `opt-nemotron`
 
 ## What changed and why
