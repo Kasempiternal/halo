@@ -487,7 +487,7 @@ class _FusedCausalMatmulGlobalAttention(torch.autograd.Function):
             if (q.is_cuda and q.dtype == torch.bfloat16 and scores.is_contiguous() and kv_len <= 4096)
             else None
         )
-        if _supports_cuda_softmax(cuda_ext, kv_len):
+        if (not exact_fwd) and _supports_cuda_softmax(cuda_ext, kv_len):
             probs_low = torch.empty((batch * kv_heads, group * q_len, kv_len), device=q.device, dtype=q.dtype)
             probs_fp32 = torch.empty_like(scores) if save_fp32 else scores.new_empty(0)
             cuda_ext.causal_softmax_fwd_exact(
