@@ -815,7 +815,7 @@ class _PostAttnParallelPreFFN(torch.autograd.Function):
                 dwm = torch.empty_like(wm_c)
                 dwe = torch.empty_like(we_c)
                 dwr = torch.empty_like(wr_c)
-                n_ctas = min(132, n_rows)
+                n_ctas = 396
                 partial_dw = torch.empty((4, n_ctas, h_dim), device=rm_c.device, dtype=torch.float32)
                 cuda_ext.post_attn_pre_ffn_bwd_exact(
                     a_c,
@@ -1756,7 +1756,6 @@ class _PostFFNResidualScale(torch.autograd.Function):
 
         if (
             h_dim == 2816
-            and n_rows >= 2048
             and x1_2d.is_cuda
             and x1_2d.dtype == torch.bfloat16
             and need_dx1
@@ -1785,7 +1784,7 @@ class _PostFFNResidualScale(torch.autograd.Function):
                 dw2 = torch.empty_like(w2_c)
                 dw_post = torch.empty_like(wp_c)
                 d_scalar = torch.empty_like(sc_c)
-                n_ctas = min(132, n_rows)
+                n_ctas = 396 if n_rows >= 2048 else min(264, n_rows)
                 partial_dw = torch.empty((3, n_ctas, h_dim), device=x1_c.device, dtype=torch.float32)
                 partial_ds = torch.empty((n_ctas,), device=x1_c.device, dtype=torch.float32)
                 cuda_ext.post_ffn_res_scale_bwd_exact(
@@ -1960,6 +1959,255 @@ def gemma4_post_ffn_residual_scale(
         ffn_sum = F.rms_norm(mlp_out, (h_dim,), w1, eps) + F.rms_norm(moe_out, (h_dim,), w2, eps)
         return (residual_mid + F.rms_norm(ffn_sum, (h_dim,), w_post, eps)) * layer_scalar
     return _PostFFNResidualScale.apply(mlp_out, moe_out, residual_mid, w1, w2, w_post, layer_scalar, float(eps))
+
+
+class _PostFFNResidualScaleAdd(torch.autograd.Function):
+    """Bit-exact post-FFN dual+outer RMSNorm fusing ``moe_local + moe_peer`` in registers (0 flips)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        mlp_out: torch.Tensor,
+        moe_local: torch.Tensor,
+        moe_peer: torch.Tensor,
+        residual_mid: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w_post: torch.Tensor,
+        layer_scalar: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        h_dim = mlp_out.shape[-1]
+        cuda_ext = (
+            get_gemma4_cuda_ext()
+            if (
+                h_dim == 2816
+                and mlp_out.numel() > 0
+                and mlp_out.is_cuda
+                and mlp_out.dtype == torch.bfloat16
+                and moe_local.dtype == torch.bfloat16
+                and moe_peer.dtype == torch.bfloat16
+                and residual_mid.dtype == torch.bfloat16
+                and w1.dtype == torch.bfloat16
+                and w2.dtype == torch.bfloat16
+                and w_post.dtype == torch.bfloat16
+                and layer_scalar.dtype == torch.bfloat16
+            )
+            else None
+        )
+        if cuda_ext is not None and hasattr(cuda_ext, "post_ffn_res_scale_add_exact"):
+            m1_2d = mlp_out.reshape(-1, h_dim)
+            ml_2d = moe_local.reshape(-1, h_dim)
+            mp_2d = moe_peer.reshape(-1, h_dim)
+            rm_2d = residual_mid.reshape(-1, h_dim)
+            m1_c = m1_2d if m1_2d.is_contiguous() else m1_2d.contiguous()
+            ml_c = ml_2d if ml_2d.is_contiguous() else ml_2d.contiguous()
+            mp_c = mp_2d if mp_2d.is_contiguous() else mp_2d.contiguous()
+            rm_c = rm_2d if rm_2d.is_contiguous() else rm_2d.contiguous()
+            w1_c = w1 if w1.is_contiguous() else w1.contiguous()
+            w2_c = w2 if w2.is_contiguous() else w2.contiguous()
+            wp_c = w_post if w_post.is_contiguous() else w_post.contiguous()
+            sc_c = layer_scalar if layer_scalar.is_contiguous() else layer_scalar.contiguous()
+            moe_out_2d = torch.empty_like(m1_c)
+            ffn_sum_2d = torch.empty_like(m1_c)
+            out_2d = torch.empty_like(m1_c)
+            cuda_ext.post_ffn_res_scale_add_exact(
+                m1_c,
+                ml_c,
+                mp_c,
+                rm_c,
+                w1_c,
+                w2_c,
+                wp_c,
+                sc_c,
+                moe_out_2d,
+                ffn_sum_2d,
+                out_2d,
+                float(eps),
+            )
+            moe_out = moe_out_2d.view(mlp_out.shape)
+            ffn_sum = ffn_sum_2d.view(mlp_out.shape)
+            out = out_2d.view(residual_mid.shape)
+        else:
+            moe_out = moe_local + moe_peer
+            ffn_sum = F.rms_norm(mlp_out, (h_dim,), w1, eps) + F.rms_norm(moe_out, (h_dim,), w2, eps)
+            out = (residual_mid + F.rms_norm(ffn_sum, (h_dim,), w_post, eps)) * layer_scalar
+        ctx.save_for_backward(mlp_out, moe_out, ffn_sum, residual_mid, w1, w2, w_post, layer_scalar)
+        ctx.eps = float(eps)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        need_dx1, need_dml, need_dmp, need_dres, need_dw1, need_dw2, need_dwpost, need_dsc = ctx.needs_input_grad[:8]
+        need_dx2 = need_dml or need_dmp
+        if not (need_dx1 or need_dx2 or need_dres or need_dw1 or need_dw2 or need_dwpost or need_dsc):
+            return None, None, None, None, None, None, None, None, None
+        x1, x2, ffn_sum, res, w1, w2, w_post, scalar = ctx.saved_tensors
+        orig_shape = x1.shape
+        h_dim = orig_shape[-1]
+
+        def _as_2d(t: torch.Tensor) -> torch.Tensor:
+            t2 = t.reshape(-1, h_dim)
+            return t2 if (t2.dtype == x1.dtype and t2.stride(-1) == 1) else t2.to(x1.dtype).contiguous()
+
+        x1_2d = _as_2d(x1)
+        x2_2d = _as_2d(x2)
+        s_2d = _as_2d(ffn_sum)
+        res_2d = _as_2d(res)
+        dy_2d = _as_2d(grad_out)
+        n_rows = x1_2d.shape[0]
+        if n_rows == 0:
+            z_x2 = torch.empty(orig_shape, device=x2.device, dtype=x2.dtype) if need_dx2 else None
+            return (
+                torch.empty(orig_shape, device=x1.device, dtype=x1.dtype) if need_dx1 else None,
+                z_x2 if need_dml else None,
+                z_x2 if need_dmp else None,
+                torch.empty(orig_shape, device=res.device, dtype=res.dtype) if need_dres else None,
+                torch.zeros_like(w1) if need_dw1 else None,
+                torch.zeros_like(w2) if need_dw2 else None,
+                torch.zeros_like(w_post) if need_dwpost else None,
+                torch.zeros_like(scalar) if need_dsc else None,
+                None,
+            )
+
+        if (
+            h_dim == 2816
+            and x1_2d.is_cuda
+            and x1_2d.dtype == torch.bfloat16
+            and need_dx1
+            and need_dx2
+            and need_dres
+            and need_dw1
+            and need_dw2
+            and need_dwpost
+            and need_dsc
+        ):
+            cuda_ext = get_gemma4_cuda_ext()
+            if cuda_ext is not None:
+                x1_c = x1_2d if x1_2d.is_contiguous() else x1_2d.contiguous()
+                x2_c = x2_2d if x2_2d.is_contiguous() else x2_2d.contiguous()
+                s_c = s_2d if s_2d.is_contiguous() else s_2d.contiguous()
+                res_c = res_2d if res_2d.is_contiguous() else res_2d.contiguous()
+                dy_c = dy_2d if dy_2d.is_contiguous() else dy_2d.contiguous()
+                w1_c = w1 if w1.is_contiguous() else w1.contiguous()
+                w2_c = w2 if w2.is_contiguous() else w2.contiguous()
+                wp_c = w_post if w_post.is_contiguous() else w_post.contiguous()
+                sc_c = scalar if scalar.is_contiguous() else scalar.contiguous()
+                dx1_2d = torch.empty((n_rows, h_dim), device=x1_c.device, dtype=x1_c.dtype)
+                dx2_2d = torch.empty((n_rows, h_dim), device=x1_c.device, dtype=x1_c.dtype)
+                dres_2d = torch.empty((n_rows, h_dim), device=x1_c.device, dtype=x1_c.dtype)
+                dw1 = torch.empty_like(w1_c)
+                dw2 = torch.empty_like(w2_c)
+                dw_post = torch.empty_like(wp_c)
+                d_scalar = torch.empty_like(sc_c)
+                n_ctas = 396 if n_rows >= 2048 else min(264, n_rows)
+                partial_dw = torch.empty((3, n_ctas, h_dim), device=x1_c.device, dtype=torch.float32)
+                partial_ds = torch.empty((n_ctas,), device=x1_c.device, dtype=torch.float32)
+                cuda_ext.post_ffn_res_scale_bwd_exact(
+                    x1_c,
+                    x2_c,
+                    s_c,
+                    res_c,
+                    w1_c,
+                    w2_c,
+                    wp_c,
+                    sc_c,
+                    dy_c,
+                    dx1_2d,
+                    dx2_2d,
+                    dres_2d,
+                    dw1,
+                    dw2,
+                    dw_post,
+                    d_scalar,
+                    partial_dw,
+                    partial_ds,
+                    ctx.eps,
+                )
+                dx2_view = dx2_2d.view(orig_shape)
+                return (
+                    dx1_2d.view(orig_shape),
+                    dx2_view if need_dml else None,
+                    dx2_view if need_dmp else None,
+                    dres_2d.view(orig_shape),
+                    dw1,
+                    dw2,
+                    dw_post,
+                    d_scalar,
+                    None,
+                )
+
+        # Fallback: delegate to Triton path via saved moe_out
+        class _CtxProxy:
+            saved_tensors = ctx.saved_tensors
+            eps = ctx.eps
+            needs_input_grad = (need_dx1, need_dx2, need_dres, need_dw1, need_dw2, need_dwpost, need_dsc, False)
+
+        dx1, dx2, dres, dw1, dw2, dw_post, d_scalar, _ = _PostFFNResidualScale.backward(_CtxProxy, grad_out)
+        return (
+            dx1,
+            dx2 if need_dml else None,
+            dx2 if need_dmp else None,
+            dres,
+            dw1,
+            dw2,
+            dw_post,
+            d_scalar,
+            None,
+        )
+
+
+def gemma4_post_ffn_residual_scale_add(
+    mlp_out: torch.Tensor,
+    moe_local: torch.Tensor,
+    moe_peer: torch.Tensor,
+    residual_mid: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w_post: torch.Tensor,
+    layer_scalar: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Bit-exact post-FFN residual-scale fusing ``moe_local + moe_peer`` in registers (eliminates bf16 add kernel)."""
+    h_dim = mlp_out.shape[-1]
+    n_rows = mlp_out.numel() // h_dim if h_dim > 0 else 0
+    if not (
+        mlp_out.is_cuda
+        and moe_local.is_cuda
+        and moe_peer.is_cuda
+        and residual_mid.is_cuda
+        and w1.is_cuda
+        and w2.is_cuda
+        and w_post.is_cuda
+        and layer_scalar.is_cuda
+        and mlp_out.shape == moe_local.shape == moe_peer.shape == residual_mid.shape
+        and (
+            mlp_out.dtype
+            == moe_local.dtype
+            == moe_peer.dtype
+            == residual_mid.dtype
+            == w1.dtype
+            == w2.dtype
+            == w_post.dtype
+            == layer_scalar.dtype
+            == torch.bfloat16
+        )
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w_post.is_contiguous()
+        and layer_scalar.numel() == 1
+        and 1024 <= h_dim <= 4096
+        and 0 < n_rows <= _MAX_PARALLEL_NORM_ROWS
+        and _supports_sm90_ptx(mlp_out.device)
+        and torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+    ):
+        moe_out = moe_local + moe_peer
+        ffn_sum = F.rms_norm(mlp_out, (h_dim,), w1, eps) + F.rms_norm(moe_out, (h_dim,), w2, eps)
+        return (residual_mid + F.rms_norm(ffn_sum, (h_dim,), w_post, eps)) * layer_scalar
+    return _PostFFNResidualScaleAdd.apply(
+        mlp_out, moe_local, moe_peer, residual_mid, w1, w2, w_post, layer_scalar, float(eps)
+    )
 
 
 def warm_gemma4_ptx_ops(hidden_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:

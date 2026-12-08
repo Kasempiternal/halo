@@ -7,6 +7,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
+
 _PERSISTENT_CTAS = 264
 _MAX_FAST_RMSNORM_ROWS = 16384
 
@@ -112,6 +114,23 @@ class _ExactFwdFastBwdRMSNorm(torch.autograd.Function):
             dw = torch.zeros_like(weight) if needs_dw else None
             return dx, dw, None
 
+        if h_dim == 2816 and x2d.is_cuda and x2d.dtype == torch.bfloat16 and needs_dx:
+            cuda_ext = get_gemma4_cuda_ext()
+            if cuda_ext is not None and hasattr(cuda_ext, "rmsnorm_bwd_2816_exact"):
+                x_c = x2d if x2d.is_contiguous() else x2d.contiguous()
+                dy_c = dy2d if dy2d.is_contiguous() else dy2d.contiguous()
+                w_c = weight if weight.is_contiguous() else weight.contiguous()
+                dx2d = torch.empty((n_rows, h_dim), device=x_c.device, dtype=x_c.dtype)
+                if needs_dw:
+                    n_ctas = 528 if n_rows >= 2048 else 264
+                    dw = torch.empty_like(w_c)
+                    partial_dw = torch.empty((n_ctas, h_dim), device=x_c.device, dtype=torch.float32)
+                else:
+                    dw = w_c
+                    partial_dw = torch.empty((1,), device=x_c.device, dtype=torch.float32)
+                cuda_ext.rmsnorm_bwd_2816_exact(x_c, w_c, dy_c, dx2d, dw, partial_dw, ctx.eps, needs_dw)
+                return dx2d.view(orig_shape), (dw if needs_dw else None), None
+
         block_h = max(128, triton.next_power_of_2(h_dim))
         n_ctas = min(_PERSISTENT_CTAS, n_rows)
         num_warps = 16 if block_h >= 2048 else (8 if block_h >= 1024 else 4)
@@ -177,6 +196,8 @@ def warm_rmsnorm_fast_bwd(hidden_size: int, device: torch.device, dtype: torch.d
     """Pre-compile the 1-pass RMSNorm backward kernels at load time across all input-grad combinations."""
     if device.type != "cuda" or dtype != torch.bfloat16 or not (1024 <= hidden_size <= 4096):
         return
+    if hidden_size == 2816:
+        get_gemma4_cuda_ext()
     for req_x, req_w in ((True, True), (True, False), (False, True)):
         x = torch.zeros((16, hidden_size), device=device, dtype=dtype, requires_grad=req_x)
         w = torch.ones((hidden_size,), device=device, dtype=dtype, requires_grad=req_w)
