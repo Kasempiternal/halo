@@ -53,8 +53,14 @@ void causal_softmax_bwd_bf16_exact(
 void causal_softmax_chunk_fwd_exact(
     torch::Tensor scores, torch::Tensor probs_bf16,
     int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale);
+void causal_softmax_chunk_fwd_fp32_exact(
+    torch::Tensor scores, torch::Tensor probs_bf16, torch::Tensor probs_fp32,
+    int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale);
 void causal_softmax_chunk_bwd_bf16_exact(
     torch::Tensor dp, torch::Tensor probs_bf16, torch::Tensor ds,
+    int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale);
+void causal_softmax_chunk_bwd_fp32_exact(
+    torch::Tensor dp, torch::Tensor probs_fp32, torch::Tensor ds,
     int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale);
 void expand_kv_gqa2_cuda(
     torch::Tensor k, torch::Tensor v, torch::Tensor ke, torch::Tensor ve);
@@ -772,7 +778,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_kernel(
 
     const int64_t base = static_cast<int64_t>(row) * kv_len;
     const float4* s_v = reinterpret_cast<const float4*>(scores + base);
-    uint64_t* pb_v = reinterpret_cast<uint64_t*>(probs_bf16 + base);
+    uint2* pb_v = reinterpret_cast<uint2*>(probs_bf16 + base);
     float4* pf_v = save_fp32 ? reinterpret_cast<float4*>(probs_fp32 + base) : nullptr;
 
     __shared__ float smem[64];
@@ -818,43 +824,45 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_fwd_kernel(
     float inv_sum = 1.0f / block_sum_1sync<NUM_WARPS>(lsum, smem + 32);
 
     const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint2 z2 = make_uint2(0u, 0u);
     #pragma unroll
     for (int k = 0; k < VEC_ITERS; ++k) {
         int vi = tid + k * BLOCK_THREADS;
         if (vi < n_vec_valid) {
             float4 v = regs[k];
             v.x *= inv_sum; v.y *= inv_sum; v.z *= inv_sum; v.w *= inv_sum;
-            uint64_t packed;
+            uint2 packed;
             __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
             pp[0] = __floats2bfloat162_rn(v.x, v.y);
             pp[1] = __floats2bfloat162_rn(v.z, v.w);
-            if constexpr (USE_CS) { __stcs(&pb_v[vi], packed); } else { pb_v[vi] = packed; }
-            if (save_fp32) pf_v[vi] = v;
+            st_u2<USE_CS>(&pb_v[vi], packed);
+            if (save_fp32) st_f4<USE_CS>(&pf_v[vi], v);
         } else if (vi < n_vec_kv) {
-            if constexpr (USE_CS) { __stcs(&pb_v[vi], 0ULL); } else { pb_v[vi] = 0ULL; }
-            if (save_fp32) pf_v[vi] = z4;
+            st_u2<USE_CS>(&pb_v[vi], z2);
+            if (save_fp32) st_f4<USE_CS>(&pf_v[vi], z4);
         }
     }
 }
 
-template<int BLOCK_THREADS, int MAX_KV>
-__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_kernel(
+template<int BLOCK_THREADS, int MAX_KV, bool USE_CS>
+__global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_fp32_kernel(
     const __nv_bfloat16* __restrict__ dp,
     const float* __restrict__ probs_fp32,
     __nv_bfloat16* __restrict__ ds,
-    int q_len, int kv_len, float scale, bool apply_scale
+    int q_chunk, int q_offset, int kv_len, int group, float scale, bool apply_scale
 ) {
     const int row = blockIdx.x;
-    const int raw_valid = (row % q_len) + 1;
+    const int local_q = (group == 1) ? (row % q_chunk) : ((row / group) % q_chunk);
+    const int raw_valid = q_offset + local_q + 1;
     const int valid_len = (raw_valid < kv_len) ? raw_valid : kv_len;
     const int tid = threadIdx.x;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
     constexpr int VEC_ITERS = (MAX_KV + BLOCK_THREADS * 4 - 1) / (BLOCK_THREADS * 4);
 
     const int64_t base = static_cast<int64_t>(row) * kv_len;
-    const uint64_t* dp_v = reinterpret_cast<const uint64_t*>(dp + base);
+    const uint2* dp_v = reinterpret_cast<const uint2*>(dp + base);
     const float4* p_v = reinterpret_cast<const float4*>(probs_fp32 + base);
-    uint64_t* ds_v = reinterpret_cast<uint64_t*>(ds + base);
+    uint2* ds_v = reinterpret_cast<uint2*>(ds + base);
 
     __shared__ float smem[32];
     const int n_vec_kv = kv_len >> 2;
@@ -866,11 +874,11 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_ker
     for (int k = 0; k < VEC_ITERS; ++k) {
         int vi = tid + k * BLOCK_THREADS;
         if (vi < n_vec_valid) {
-            uint64_t raw = dp_v[vi];
+            uint2 raw = ld_u2<USE_CS>(&dp_v[vi]);
             const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
             float2 f01 = __bfloat1622float2(bp[0]);
             float2 f23 = __bfloat1622float2(bp[1]);
-            float4 pv = p_v[vi];
+            float4 pv = ld_f4<USE_CS>(&p_v[vi]);
             float4 dv = make_float4(f01.x, f01.y, f23.x, f23.y);
             dpr[k] = dv;
             pr[k] = pv;
@@ -882,6 +890,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_ker
     }
     float dot = block_sum_1sync<NUM_WARPS>(ldot, smem);
 
+    const uint2 z2 = make_uint2(0u, 0u);
     #pragma unroll
     for (int k = 0; k < VEC_ITERS; ++k) {
         int vi = tid + k * BLOCK_THREADS;
@@ -900,13 +909,13 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) causal_softmax_bwd_exact_ker
                 if (c0 + 2 >= valid_len) x2 = 0.0f;
                 if (c0 + 3 >= valid_len) x3 = 0.0f;
             }
-            uint64_t packed;
+            uint2 packed;
             __nv_bfloat162* pp = reinterpret_cast<__nv_bfloat162*>(&packed);
             pp[0] = __floats2bfloat162_rn(x0, x1);
             pp[1] = __floats2bfloat162_rn(x2, x3);
-            ds_v[vi] = packed;
+            st_u2<USE_CS>(&ds_v[vi], packed);
         } else if (vi < n_vec_kv) {
-            ds_v[vi] = 0ULL;
+            st_u2<USE_CS>(&ds_v[vi], z2);
         }
     }
 }
@@ -2444,6 +2453,13 @@ int max_coop_grid_for(const void* fn, int block_size, size_t dyn_smem) {
     return num_sms * bpsm;
 }
 
+inline const __nv_bfloat16* bf16_cptr(const torch::Tensor& t) {
+    return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr());
+}
+inline __nv_bfloat16* bf16_ptr(torch::Tensor& t) {
+    return reinterpret_cast<__nv_bfloat16*>(t.data_ptr());
+}
+
 template<bool USE_CS>
 void launch_causal_softmax_fwd(
     const float* sp, __nv_bfloat16* pp, float* pf,
@@ -2468,6 +2484,33 @@ void launch_causal_softmax_fwd(
     } else {
         causal_softmax_fwd_kernel<256, 4096, USE_CS><<<n_rows, 256, 0, stream>>>(
             sp, pp, pf, q_chunk, q_offset, kv_len, group, fs, apply_scale, save_fp32);
+    }
+}
+
+template<bool USE_CS>
+void launch_causal_softmax_bwd_fp32(
+    const __nv_bfloat16* dpp, const float* pf, __nv_bfloat16* dsp,
+    int n_rows, int q_chunk, int q_offset, int kv_len, int group,
+    float fs, bool apply_scale, cudaStream_t stream
+) {
+    TORCH_CHECK(kv_len > 0 && kv_len <= 4096 && (kv_len & 7) == 0,
+                "causal_softmax_bwd_fp32 requires 0 < kv_len <= 4096 and kv_len % 8 == 0");
+    if (n_rows <= 0) return;
+    if (kv_len <= 512) {
+        causal_softmax_bwd_fp32_kernel<128, 512, USE_CS><<<n_rows, 128, 0, stream>>>(
+            dpp, pf, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 1024) {
+        causal_softmax_bwd_fp32_kernel<256, 1024, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pf, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 2048) {
+        causal_softmax_bwd_fp32_kernel<256, 2048, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pf, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else if (kv_len <= 3072) {
+        causal_softmax_bwd_fp32_kernel<256, 3072, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pf, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
+    } else {
+        causal_softmax_bwd_fp32_kernel<256, 4096, USE_CS><<<n_rows, 256, 0, stream>>>(
+            dpp, pf, dsp, q_chunk, q_offset, kv_len, group, fs, apply_scale);
     }
 }
 
@@ -2656,33 +2699,18 @@ void causal_softmax_fwd_exact(
     int n_rows = static_cast<int>(scores.numel() / kv_len);
     float* pf = save_fp32 ? probs_fp32.data_ptr<float>() : nullptr;
     launch_causal_softmax_fwd<false>(
-        scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
-        pf, n_rows, q_len, 0, kv_len, 1, static_cast<float>(scale), apply_scale, save_fp32, stream);
+        scores.data_ptr<float>(), bf16_ptr(probs_bf16), pf, n_rows, q_len, 0, kv_len, 1,
+        static_cast<float>(scale), apply_scale, save_fp32, stream);
 }
 
 void causal_softmax_bwd_exact(
     torch::Tensor dp, torch::Tensor probs_fp32, torch::Tensor ds,
     int q_len, int kv_len, double scale, bool apply_scale) {
-    TORCH_CHECK(kv_len > 0 && kv_len <= 4096 && (kv_len & 7) == 0,
-                "causal_softmax_bwd requires 0 < kv_len <= 4096 and kv_len % 8 == 0");
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
-    if (n_rows <= 0) return;
-    const __nv_bfloat16* dpp = reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr());
-    const float* pf = probs_fp32.data_ptr<float>();
-    __nv_bfloat16* dsp = reinterpret_cast<__nv_bfloat16*>(ds.data_ptr());
-    float fs = static_cast<float>(scale);
-    if (kv_len <= 512) {
-        causal_softmax_bwd_exact_kernel<128, 512><<<n_rows, 128, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
-    } else if (kv_len <= 1024) {
-        causal_softmax_bwd_exact_kernel<256, 1024><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
-    } else if (kv_len <= 2048) {
-        causal_softmax_bwd_exact_kernel<256, 2048><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
-    } else if (kv_len <= 3072) {
-        causal_softmax_bwd_exact_kernel<256, 3072><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
-    } else {
-        causal_softmax_bwd_exact_kernel<256, 4096><<<n_rows, 256, 0, stream>>>(dpp, pf, dsp, q_len, kv_len, fs, apply_scale);
-    }
+    launch_causal_softmax_bwd_fp32<false>(
+        bf16_cptr(dp), probs_fp32.data_ptr<float>(), bf16_ptr(ds), n_rows, q_len, 0, kv_len, 1,
+        static_cast<float>(scale), apply_scale, stream);
 }
 
 void causal_softmax_bwd_bf16_exact(
@@ -2691,10 +2719,8 @@ void causal_softmax_bwd_bf16_exact(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
     launch_causal_softmax_bwd_bf16<false>(
-        reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()),
-        n_rows, q_len, 0, kv_len, 1, static_cast<float>(scale), apply_scale, stream);
+        bf16_cptr(dp), bf16_cptr(probs_bf16), bf16_ptr(ds), n_rows, q_len, 0, kv_len, 1,
+        static_cast<float>(scale), apply_scale, stream);
 }
 
 void causal_softmax_chunk_fwd_exact(
@@ -2703,8 +2729,18 @@ void causal_softmax_chunk_fwd_exact(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(scores.numel() / kv_len);
     launch_causal_softmax_fwd<true>(
-        scores.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(probs_bf16.data_ptr()),
-        nullptr, n_rows, q_chunk, q_offset, kv_len, group, static_cast<float>(scale), apply_scale, false, stream);
+        scores.data_ptr<float>(), bf16_ptr(probs_bf16), nullptr, n_rows, q_chunk, q_offset, kv_len, group,
+        static_cast<float>(scale), apply_scale, false, stream);
+}
+
+void causal_softmax_chunk_fwd_fp32_exact(
+    torch::Tensor scores, torch::Tensor probs_bf16, torch::Tensor probs_fp32,
+    int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale) {
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    int n_rows = static_cast<int>(scores.numel() / kv_len);
+    launch_causal_softmax_fwd<true>(
+        scores.data_ptr<float>(), bf16_ptr(probs_bf16), probs_fp32.data_ptr<float>(),
+        n_rows, q_chunk, q_offset, kv_len, group, static_cast<float>(scale), apply_scale, true, stream);
 }
 
 void causal_softmax_chunk_bwd_bf16_exact(
@@ -2713,10 +2749,18 @@ void causal_softmax_chunk_bwd_bf16_exact(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     int n_rows = static_cast<int>(dp.numel() / kv_len);
     launch_causal_softmax_bwd_bf16<true>(
-        reinterpret_cast<const __nv_bfloat16*>(dp.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(probs_bf16.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(ds.data_ptr()),
-        n_rows, q_chunk, q_offset, kv_len, group, static_cast<float>(scale), apply_scale, stream);
+        bf16_cptr(dp), bf16_cptr(probs_bf16), bf16_ptr(ds), n_rows, q_chunk, q_offset, kv_len, group,
+        static_cast<float>(scale), apply_scale, stream);
+}
+
+void causal_softmax_chunk_bwd_fp32_exact(
+    torch::Tensor dp, torch::Tensor probs_fp32, torch::Tensor ds,
+    int q_chunk, int q_offset, int kv_len, int group, double scale, bool apply_scale) {
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    int n_rows = static_cast<int>(dp.numel() / kv_len);
+    launch_causal_softmax_bwd_fp32<true>(
+        bf16_cptr(dp), probs_fp32.data_ptr<float>(), bf16_ptr(ds), n_rows, q_chunk, q_offset, kv_len, group,
+        static_cast<float>(scale), apply_scale, stream);
 }
 
 void expand_kv_gqa2_cuda(torch::Tensor k, torch::Tensor v, torch::Tensor ke, torch::Tensor ve) {
@@ -3076,7 +3120,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v5",
+                name="halo_gemma4_cuda_ops_v6",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
@@ -3091,7 +3135,9 @@ def get_gemma4_cuda_ext() -> Any | None:
                     "causal_softmax_bwd_exact",
                     "causal_softmax_bwd_bf16_exact",
                     "causal_softmax_chunk_fwd_exact",
+                    "causal_softmax_chunk_fwd_fp32_exact",
                     "causal_softmax_chunk_bwd_bf16_exact",
+                    "causal_softmax_chunk_bwd_fp32_exact",
                     "expand_kv_gqa2_cuda",
                     "reduce_dkv_gqa2_cuda",
                     "post_attn_pre_ffn_bwd_exact",
