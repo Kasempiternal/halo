@@ -23,7 +23,7 @@ from halo.kernels.fused_glu import (
 )
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.moe_permute import gather_reduce_rows
-from halo.kernels.moe_quack_grouped import quack_grouped_mm
+from halo.kernels.moe_quack_grouped import compute_expert_desc_permute, quack_grouped_mm
 
 
 @triton.jit(do_not_specialize=["n_rows", "inv_grad_divisor", "weight_grad"])
@@ -211,13 +211,6 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         )
         del d_act_raw
 
-        grad_down_w = (
-            quack_grouped_mm(act_weighted, grad_out_sorted, offs, transpose_a=True, cu_seqlens=cu_seqlens)
-            if need_down_w
-            else None
-        )
-        del act_weighted, grad_out_sorted
-
         if need_tokens:
             grad_sorted_tokens = quack_grouped_mm(
                 d_gate_up, gate_up_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
@@ -227,11 +220,32 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         else:
             grad_tokens = None
 
+        wgrad_perm = compute_expert_desc_permute(cu_seqlens) if (need_down_w or need_gu_w) else None
+        grad_down_w = (
+            quack_grouped_mm(
+                act_weighted,
+                grad_out_sorted,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                batch_idx_permute=wgrad_perm,
+            )
+            if need_down_w
+            else None
+        )
+        del act_weighted, grad_out_sorted
+
         if need_gu_w:
-            if ctx.inv_grad_divisor != 1.0:
-                d_gate_up.mul_(ctx.inv_grad_divisor)
             sorted_tokens = tokens.index_select(0, sorted_token_idx)
-            grad_gu_w = quack_grouped_mm(sorted_tokens, d_gate_up, offs, transpose_a=True, cu_seqlens=cu_seqlens)
+            grad_gu_w = quack_grouped_mm(
+                sorted_tokens,
+                d_gate_up,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                alpha=ctx.inv_grad_divisor,
+                batch_idx_permute=wgrad_perm,
+            )
             del sorted_tokens
         else:
             grad_gu_w = None
@@ -310,8 +324,8 @@ def glu_fwd_bounded_kernel(
         row = row0 + r
         mask = col_mask & (row < n_valid) & (row < n_cap)
         base = gate_up_ptr + row * stride_gu
-        gate = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(base + width + cols, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.load(base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        up = tl.load(base + width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
@@ -320,7 +334,7 @@ def glu_fwd_bounded_kernel(
         else:
             activated, up_g, _, _, _ = clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + row * width + cols, out, mask=mask, cache_modifier=".cs")
 
 
 _GLU_BWD_PERSISTENT_CTAS = 1056
@@ -765,7 +779,10 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
                 if compact
                 else gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
             )
-            gate_up = quack_grouped_mm(sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens)
+            expected_valid = n_rows_buf if compact else (n_rows_buf // 2)
+            gate_up = quack_grouped_mm(
+                sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens, expected_tokens=expected_valid
+            )
             del sorted_tokens
             act_out = torch.empty((n_rows_buf, width), device=gate_up.device, dtype=gate_up.dtype)
             if gate_up.is_cuda:
@@ -786,7 +803,9 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
                 n_v = int(n_valid_ptr.item())
                 if n_v > 0:
                     act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
-            expert_out = quack_grouped_mm(act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens)
+            expert_out = quack_grouped_mm(
+                act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens, expected_tokens=expected_valid
+            )
             del act_out
             out = gather_reduce_rows(expert_out, inv_map, sorted_weights_buf)
             del expert_out
@@ -834,7 +853,14 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             if ctx.compact
             else gather_rows_bounded(grad_out, sorted_token_idx, n_valid_ptr)
         )
-        d_act_raw = quack_grouped_mm(grad_out_sorted, down_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens)
+        expected_valid = n_cap if ctx.compact else (n_cap // 2)
+        d_act_raw = quack_grouped_mm(
+            grad_out_sorted,
+            down_proj.transpose(-2, -1),
+            offs,
+            cu_seqlens=cu_seqlens,
+            expected_tokens=expected_valid,
+        )
 
         d_gate_up = torch.empty_like(gate_up)
         act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
@@ -865,7 +891,11 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
 
         if need_tokens:
             grad_sorted_tokens = quack_grouped_mm(
-                d_gate_up, gate_up_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens
+                d_gate_up,
+                gate_up_proj.transpose(-2, -1),
+                offs,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
             )
             grad_tokens = gather_reduce_rows(grad_sorted_tokens, inv_map)
             del grad_sorted_tokens
@@ -883,22 +913,38 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         if ctx.after_dx_cb is not None and grad_tokens is not None:
             ctx.after_dx_cb(grad_tokens, grad_w)
 
+        wgrad_perm = compute_expert_desc_permute(cu_seqlens) if (need_down_w or need_gu_w) else None
         grad_down_w = (
-            quack_grouped_mm(act_weighted, grad_out_sorted, offs, transpose_a=True, cu_seqlens=cu_seqlens)
+            quack_grouped_mm(
+                act_weighted,
+                grad_out_sorted,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
+                batch_idx_permute=wgrad_perm,
+            )
             if need_down_w
             else None
         )
         del act_weighted, grad_out_sorted
 
         if need_gu_w:
-            if ctx.inv_grad_divisor != 1.0:
-                d_gate_up.mul_(ctx.inv_grad_divisor)
             sorted_tokens = (
                 tokens.index_select(0, sorted_token_idx)
                 if ctx.compact
                 else gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
             )
-            grad_gu_w = quack_grouped_mm(sorted_tokens, d_gate_up, offs, transpose_a=True, cu_seqlens=cu_seqlens)
+            grad_gu_w = quack_grouped_mm(
+                sorted_tokens,
+                d_gate_up,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                alpha=ctx.inv_grad_divisor,
+                expected_tokens=expected_valid,
+                batch_idx_permute=wgrad_perm,
+            )
             del sorted_tokens
         else:
             grad_gu_w = None

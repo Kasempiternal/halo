@@ -33,6 +33,7 @@ from halo.kernels.moe_fused_grouped import (
 )
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_quack_grouped import (
+    compute_expert_desc_permute,
     quack_dense_linear_zero_memset,
     quack_dense_matmul_nn,
     quack_dense_wgrad_tn,
@@ -253,6 +254,7 @@ def _grouped_mm_cpu_or_cuda(
     cu_seqlens: torch.Tensor | None = None,
     alpha: float = 1.0,
     expected_tokens: int | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Hopper SM90 CuTe DSL / ``F.grouped_mm`` on CUDA; exact per-group matmul reference on CPU for unit testing."""
     if a.is_cuda:
@@ -264,6 +266,7 @@ def _grouped_mm_cpu_or_cuda(
             cu_seqlens=cu_seqlens,
             alpha=alpha,
             expected_tokens=expected_tokens,
+            batch_idx_permute=batch_idx_permute,
         )
     n_groups = offs.shape[0]
     offs_list = [0, *offs.tolist()]
@@ -692,6 +695,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             grad_recv_w = None
 
         dbwd = backend.dispatch_backward_async(grad_recv_x, grad_recv_w, ep_handle) if (need_moe_in or need_w) else None
+        wgrad_perm = compute_expert_desc_permute(cu_seqlens) if (need_edn or need_egu) else None
 
         if need_edn:
             if act_weighted.is_cuda:
@@ -701,6 +705,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     offs,
                     cu_seqlens=cu_seqlens,
                     expected_tokens=expected_valid,
+                    batch_idx_permute=wgrad_perm,
                 )
                 if sq_dn is not None:
                     register_precomputed_l2_norm_sq(d_exp_down_w, sq_dn)
@@ -712,6 +717,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     transpose_a=True,
                     cu_seqlens=cu_seqlens,
                     expected_tokens=expected_valid,
+                    batch_idx_permute=wgrad_perm,
                 )
         else:
             d_exp_down_w = None
@@ -737,6 +743,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     cu_seqlens=cu_seqlens,
                     alpha=ctx.inv_grad_divisor,
                     expected_tokens=expected_valid,
+                    batch_idx_permute=wgrad_perm,
                 )
                 if sq_gu is not None:
                     register_precomputed_l2_norm_sq(d_exp_gu_w, sq_gu)
@@ -749,6 +756,7 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
                     cu_seqlens=cu_seqlens,
                     alpha=ctx.inv_grad_divisor,
                     expected_tokens=expected_valid,
+                    batch_idx_permute=wgrad_perm,
                 )
             del sorted_tokens
         else:

@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from halo.env import env_flag
 from halo.hardware import is_hopper_gpu
@@ -18,6 +20,61 @@ from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 
 logger = logging.getLogger(__name__)
 _l2sq_varlenk_cache: dict[tuple, tuple[Any, torch.Tensor, int, int, Any, bool, bool]] = {}
+_varlenk_sem_cache: dict[int, torch.Tensor] = {}
+
+
+@triton.jit
+def _argsort_desc_experts_kernel(cu_ptr, perm_ptr, n_experts, BLOCK_E: tl.constexpr):
+    """Single-CTA on-device descending argsort of per-expert token counts into int32 ``batch_idx_permute``."""
+    idx = tl.arange(0, BLOCK_E)
+    in_bounds = idx < n_experts
+    c0 = tl.load(cu_ptr + idx, mask=in_bounds, other=0).to(tl.int64)
+    c1 = tl.load(cu_ptr + idx + 1, mask=in_bounds, other=0).to(tl.int64)
+    cnt = tl.where(in_bounds, c1 - c0, -1)
+    # Pack (count, BLOCK_E - 1 - idx) so descending sort breaks equal-count ties in ascending expert order.
+    key = (cnt << 16) | (BLOCK_E - 1 - idx).to(tl.int64)
+    sorted_key = tl.sort(key, descending=True)
+    out_idx = (BLOCK_E - 1) - (sorted_key & 0xFFFF).to(tl.int32)
+    tl.store(perm_ptr + idx, out_idx, mask=in_bounds)
+
+
+def compute_expert_desc_permute(cu_seqlens: torch.Tensor) -> torch.Tensor | None:
+    """Return on-device descending-count int32 expert permutation for varlen-K scheduling, or ``None`` if ineligible.
+
+    Zero host sync and CUDA-graph safe. Requires ``E >= 4`` and ``E % 4 == 0`` (TVM-FFI ``divisibility=4``).
+    """
+    if not (cu_seqlens.is_cuda and env_flag("HALO_QUACK_VARLENK_PERMUTE", True)):
+        return None
+    n_experts = int(cu_seqlens.shape[0]) - 1
+    if n_experts < 4 or n_experts % 4 != 0:
+        return None
+    if n_experts <= 256:
+        out = torch.empty((n_experts,), device=cu_seqlens.device, dtype=torch.int32)
+        block_e = triton.next_power_of_2(n_experts)
+        _argsort_desc_experts_kernel[(1,)](cu_seqlens, out, n_experts, BLOCK_E=block_e, num_warps=2)
+        return out
+    counts = cu_seqlens[1:] - cu_seqlens[:-1]
+    return torch.argsort(counts, descending=True).to(torch.int32)
+
+
+def _normalize_batch_idx_permute(
+    batch_idx_permute: torch.Tensor | None,
+    cu: torch.Tensor,
+    n_groups: int,
+) -> torch.Tensor | None:
+    """Validate caller-supplied ``batch_idx_permute`` or compute descending-K order when eligible."""
+    if n_groups < 4 or n_groups % 4 != 0 or not env_flag("HALO_QUACK_VARLENK_PERMUTE", True):
+        return None
+    if batch_idx_permute is not None:
+        if (
+            batch_idx_permute.is_cuda
+            and batch_idx_permute.ndim == 1
+            and int(batch_idx_permute.shape[0]) == n_groups
+        ):
+            perm = batch_idx_permute if batch_idx_permute.dtype == torch.int32 else batch_idx_permute.to(torch.int32)
+            return perm if perm.is_contiguous() else perm.contiguous()
+        return None
+    return compute_expert_desc_permute(cu)
 
 # Direct SM90 dense GEMM tuple: (tile_m, tile_n, cluster_m, cluster_n, pingpong, swap_ab, max_swizzle_size)
 _DenseSpec = tuple[int, int, int, int, bool, bool, int]
@@ -44,12 +101,13 @@ def _probe_fixed_config_invoker(gemm_tuned: Any, gemm_out: Any, gemm_config_cls:
         grouped_candidates.append(
             (
                 "gemm_out",
-                lambda a, b, out, cu_t, tr_a, c, alpha=1.0: gemm_out(
+                lambda a, b, out, cu_t, tr_a, c, alpha=1.0, perm=None: gemm_out(
                     a,
                     b,
                     out,
                     cu_seqlens_k=cu_t if tr_a else None,
                     cu_seqlens_m=None if tr_a else cu_t,
+                    batch_idx_permute=perm if tr_a else None,
                     alpha=float(alpha),
                     dynamic_scheduler=tr_a,
                     config=c,
@@ -61,12 +119,13 @@ def _probe_fixed_config_invoker(gemm_tuned: Any, gemm_out: Any, gemm_config_cls:
         grouped_candidates.append(
             (
                 "gemm_tuned.fn",
-                lambda a, b, out, cu_t, tr_a, c, alpha=1.0: raw_tuned(
+                lambda a, b, out, cu_t, tr_a, c, alpha=1.0, perm=None: raw_tuned(
                     a,
                     b,
                     out,
                     cu_seqlens_k=cu_t if tr_a else None,
                     cu_seqlens_m=None if tr_a else cu_t,
+                    batch_idx_permute=perm if tr_a else None,
                     alpha=float(alpha),
                     dynamic_scheduler=tr_a,
                     config=c,
@@ -78,12 +137,13 @@ def _probe_fixed_config_invoker(gemm_tuned: Any, gemm_out: Any, gemm_config_cls:
         grouped_candidates.append(
             (
                 "gemm_tuned",
-                lambda a, b, out, cu_t, tr_a, c, alpha=1.0: gemm_tuned(
+                lambda a, b, out, cu_t, tr_a, c, alpha=1.0, perm=None: gemm_tuned(
                     a,
                     b,
                     out,
                     cu_seqlens_k=cu_t if tr_a else None,
                     cu_seqlens_m=None if tr_a else cu_t,
+                    batch_idx_permute=perm if tr_a else None,
                     alpha=float(alpha),
                     dynamic_scheduler=tr_a,
                     config=c,
@@ -183,40 +243,36 @@ def _select_sm90_grouped_config(
     if not env_flag("HALO_QUACK_FIXED_SMALL_M", True):
         return None
     if transpose_a:
-        eff_k = expected_tokens if expected_tokens is not None else k_dim
-        if eff_k >= 16384 and m_dim <= 1024 and n_dim >= 2048:
-            return _sm90_cfg(gemm_config_cls, 128, 192, pingpong=True, cluster_m=1, cluster_n=2, swap_ab=True)
-        if eff_k > 32768 and m_dim >= 2048 and n_dim >= 1024:
-            return _sm90_cfg(gemm_config_cls, 128, 160, pingpong=True, cluster_m=2, cluster_n=1, swap_ab=False)
+        if (m_dim <= 1024 and n_dim >= 2048) or (m_dim >= 2048 and n_dim >= 1024):
+            # 128B-swizzled varlen-K pingpong 1x1 swap_ab=True beats 1x2/2x1 across all token buckets on H200.
+            return _sm90_cfg(
+                gemm_config_cls, 128, 192, pingpong=True, cluster_m=1, cluster_n=1, swap_ab=True, max_swizzle_size=2
+            )
         return None
 
     eff_m = expected_tokens if expected_tokens is not None else m_dim
     # General SM90 varlen-M tile regimes (continuous token & projection-aspect thresholds).
     if n_dim % 176 == 0 and n_dim <= 1024 and k_dim >= 2048:
-        # Narrow-N activation-grad regime (176-aligned zero-waste N-tiling).
-        return _sm90_cfg(gemm_config_cls, 128, 176, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=1)
+        # Narrow-N activation-grad regime (K-major B: 128B K-swizzle + 0% N-padding on TILE_N=176).
+        if eff_m <= 24576:
+            return _sm90_cfg(gemm_config_cls, 128, 176, pingpong=False, cluster_m=1, cluster_n=2, max_swizzle_size=8)
+        return _sm90_cfg(gemm_config_cls, 128, 176, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=1)
     if 1024 < n_dim <= 2048 and k_dim >= 2048:
-        # Medium-N gate-up forward regime.
+        # Medium-N gate-up forward regime (N-major B: 128B-swizzled tiles; 1x1 avoids 2x1 cluster M-padding at M>=16k).
         if eff_m <= 12288:
             return _sm90_cfg(gemm_config_cls, 128, 192, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=1)
-        if eff_m <= 24576:
-            return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=2, cluster_n=1, max_swizzle_size=8)
-        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=8)
+        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=1)
     if n_dim >= 2048 and k_dim <= 1024:
-        # Narrow-K down forward regime.
-        if eff_m <= 12288:
-            return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=8)
-        return None
+        # Narrow-K down forward regime (N-major B: 128B-swizzled 128x192 pp 1x1 beats default across all buckets).
+        return _sm90_cfg(gemm_config_cls, 128, 192, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=8)
     if n_dim >= 2048 and 1024 < k_dim <= 2048:
-        # Medium-K token-grad backward regime.
-        if eff_m <= 12288:
-            return _sm90_cfg(gemm_config_cls, 128, 160, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=1)
-        if eff_m <= 24576:
-            return _sm90_cfg(gemm_config_cls, 128, 160, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=8)
-        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=1)
+        # Medium-K token-grad backward regime (K-major B: 176 exact-divisor shares compiled binary with dgrad_dn).
+        if n_dim % 176 == 0:
+            return _sm90_cfg(gemm_config_cls, 128, 176, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=1)
+        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=1)
 
     if eff_m <= 12288:
-        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=2, max_swizzle_size=8)
+        return _sm90_cfg(gemm_config_cls, 128, 128, pingpong=True, cluster_m=1, cluster_n=1, max_swizzle_size=1)
     return None
 
 
@@ -593,6 +649,7 @@ def quack_grouped_mm(
     cu_seqlens: torch.Tensor | None = None,
     alpha: float = 1.0,
     expected_tokens: int | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Bit-exact Hopper SM90 WGMMA+TMA grouped GEMM matching ``F.grouped_mm`` with automatic fallback."""
     if not can_use_quack_grouped_mm(a, b, transpose_a=transpose_a):
@@ -603,16 +660,17 @@ def quack_grouped_mm(
 
     loaded = _load_quack()
     assert loaded is not None
-    gemm_fn, gemm_config_cls, fixed_invoker, _, supports_alpha, _ = loaded
+    gemm_fn, gemm_config_cls, fixed_invoker, _, supports_alpha, qgemm_mod = loaded
     cu = cu_seqlens if cu_seqlens is not None else F.pad(offs, (1, 0))
     a_op = a.transpose(-2, -1) if transpose_a else a
 
     if transpose_a:
-        n_groups = offs.shape[0]
-        m_dim = a_op.shape[0]
-        k_dim = a_op.shape[1]
-        n_dim = b.shape[1]
+        n_groups = int(offs.shape[0])
+        m_dim = int(a_op.shape[0])
+        k_dim = int(a_op.shape[1])
+        n_dim = int(b.shape[1])
         out = torch.empty((n_groups, m_dim, n_dim), device=a.device, dtype=a.dtype)
+        perm = _normalize_batch_idx_permute(batch_idx_permute, cu, n_groups)
         cfg = _select_sm90_grouped_config(
             gemm_config_cls,
             transpose_a=True,
@@ -621,19 +679,64 @@ def quack_grouped_mm(
             k_dim=k_dim,
             expected_tokens=expected_tokens,
         )
+        if cfg is not None and qgemm_mod is not None and (alpha == 1.0 or supports_alpha):
+            dev_idx = a.device.index or 0
+            sem = _varlenk_sem_cache.get(dev_idx)
+            if sem is None:
+                sem = torch.zeros((1,), device=a.device, dtype=torch.int32)
+                _varlenk_sem_cache[dev_idx] = sem
+            a_c = a if a.is_contiguous() else a.contiguous()
+            b_c = b if b.is_contiguous() else b.contiguous()
+            a_mk = a_c.transpose(-2, -1)
+            b_nk = b_c.t()
+            if cfg.swap_ab:
+                a_arg, b_arg, d_arg = b_nk, a_mk, out.transpose(-2, -1)
+            else:
+                a_arg, b_arg, d_arg = a_mk, b_nk, out
+            qgemm_mod.gemm(
+                a_arg,
+                b_arg,
+                d_arg,
+                None,
+                sem,
+                tile_M=cfg.tile_m,
+                tile_N=cfg.tile_n,
+                cluster_M=cfg.cluster_m,
+                cluster_N=cfg.cluster_n,
+                pingpong=cfg.pingpong,
+                persistent=True,
+                is_dynamic_persistent=True,
+                max_swizzle_size=cfg.max_swizzle_size,
+                alpha=float(alpha),
+                beta=0.0,
+                cu_seqlens_k=cu,
+                batch_idx_permute=perm,
+            )
+            return out
         if cfg is not None and fixed_invoker is not None and (alpha == 1.0 or supports_alpha):
-            fixed_invoker(a_op, b, out, cu, True, cfg, float(alpha))
+            fixed_invoker(a_op, b, out, cu, True, cfg, float(alpha), perm)
             return out
         if alpha != 1.0 and supports_alpha:
-            return gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, alpha=float(alpha), tuned=False)
-        res = gemm_fn(a_op, b, out=out, cu_seqlens_k=cu, dynamic_scheduler=True, tuned=False)
+            return gemm_fn(
+                a_op,
+                b,
+                out=out,
+                cu_seqlens_k=cu,
+                batch_idx_permute=perm,
+                dynamic_scheduler=True,
+                alpha=float(alpha),
+                tuned=False,
+            )
+        res = gemm_fn(
+            a_op, b, out=out, cu_seqlens_k=cu, batch_idx_permute=perm, dynamic_scheduler=True, tuned=False
+        )
         if alpha != 1.0:
             res.mul_(alpha)
         return res
 
-    m_dim = a_op.shape[0]
-    k_dim = a_op.shape[1]
-    n_dim = b.shape[2]
+    m_dim = int(a_op.shape[0])
+    k_dim = int(a_op.shape[1])
+    n_dim = int(b.shape[2])
     out = torch.empty((m_dim, n_dim), device=a.device, dtype=a.dtype)
     cfg = _select_sm90_grouped_config(
         gemm_config_cls,
@@ -677,19 +780,9 @@ def _select_sm90_l2sq_varlenk_tile(
     m_dim: int, n_dim: int, k_dim: int, expected_tokens: int | None = None
 ) -> tuple[int, int, int, int, bool, bool, int]:
     """Return ``(tile_m, tile_n, cluster_m, cluster_n, pingpong, swap_ab, max_swizzle_size)`` for varlen-K L2-sq."""
-    eff_k = expected_tokens if expected_tokens is not None else k_dim
-    if m_dim <= 1024 and n_dim >= 2048:
-        # Down-proj weight-gradient: manual zero-copy swap_ab=True beats non-swapped on 8k, 32k, 49k.
-        if eff_k > 40960:
-            return 128, 192, 1, 2, True, True, 1
-        if 12288 < eff_k <= 24576:
-            return 128, 192, 2, 1, True, False, 8
+    if (m_dim <= 1024 and n_dim >= 2048) or (m_dim >= 2048 and n_dim >= 1024):
+        # H200 interleaved L2-cold winner for both wgrad_dn and wgrad_gu across all token buckets & skew regimes.
         return 128, 192, 1, 1, True, True, 2
-    if m_dim >= 2048 and n_dim >= 1024:
-        # Gate-up weight-gradient projection: 128x192_pp_2x1 matches 256x192 at 8k while saving 2 compiles.
-        if eff_k <= 40960:
-            return 128, 192, 2, 1, True, False, 8
-        return 128, 192, 1, 1, True, True, 1
     return 128, 128, 1, 2, True, False, 8
 
 
@@ -701,6 +794,7 @@ def quack_grouped_mm_with_l2_sq(
     cu_seqlens: torch.Tensor | None = None,
     alpha: float = 1.0,
     expected_tokens: int | None = None,
+    batch_idx_permute: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Hopper SM90 varlen-K grouped GEMM ``a.T @ b`` computing exact fp32 squared L2 norm in registers (0 extra reads)."""
     if not (
@@ -711,7 +805,14 @@ def quack_grouped_mm_with_l2_sq(
     ):
         return (
             quack_grouped_mm(
-                a, b, offs, transpose_a=True, cu_seqlens=cu_seqlens, alpha=alpha, expected_tokens=expected_tokens
+                a,
+                b,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                alpha=alpha,
+                expected_tokens=expected_tokens,
+                batch_idx_permute=batch_idx_permute,
             ),
             None,
         )
@@ -720,7 +821,14 @@ def quack_grouped_mm_with_l2_sq(
     if mods is None:
         return (
             quack_grouped_mm(
-                a, b, offs, transpose_a=True, cu_seqlens=cu_seqlens, alpha=alpha, expected_tokens=expected_tokens
+                a,
+                b,
+                offs,
+                transpose_a=True,
+                cu_seqlens=cu_seqlens,
+                alpha=alpha,
+                expected_tokens=expected_tokens,
+                batch_idx_permute=batch_idx_permute,
             ),
             None,
         )
@@ -735,6 +843,8 @@ def quack_grouped_mm_with_l2_sq(
     k_dim = int(a_mk.shape[1])
     n_dim = int(b_nk.shape[0])
     cu = cu_seqlens if cu_seqlens is not None else F.pad(offs, (1, 0))
+    perm = _normalize_batch_idx_permute(batch_idx_permute, cu, n_groups)
+    has_perm = perm is not None
     use_alpha = alpha != 1.0
     tile_m, tile_n, cluster_m, cluster_n, pingpong, swap_ab, swizzle = _select_sm90_l2sq_varlenk_tile(
         m_dim, n_dim, k_dim, expected_tokens=expected_tokens
@@ -742,7 +852,7 @@ def quack_grouped_mm_with_l2_sq(
     part_rows = n_dim if swap_ab else m_dim
     part_tiles = math.ceil((m_dim if swap_ab else n_dim) / tile_n)
     dev_idx = a_c.device.index or 0
-    key = (m_dim, n_dim, tile_m, tile_n, cluster_m, cluster_n, pingpong, swap_ab, use_alpha, dev_idx)
+    key = (m_dim, n_dim, tile_m, tile_n, cluster_m, cluster_n, pingpong, swap_ab, use_alpha, has_perm, dev_idx)
 
     entry = _l2sq_varlenk_cache.get(key)
     out = torch.empty((n_groups, m_dim, n_dim), device=a_c.device, dtype=a_c.dtype)
@@ -799,7 +909,7 @@ def quack_grouped_mm_with_l2_sq(
                     split_k_workspace=None,
                 )
             fake_sched = qgemm.make_fake_scheduler_args(
-                has_semaphore=True, has_batch_idx_permute=False, l_sym=l_sym, has_ag=False
+                has_semaphore=True, has_batch_idx_permute=has_perm, l_sym=l_sym, has_ag=False
             )
             fake_varlen = qgemm.make_fake_varlen_args(
                 varlen_m=False, varlen_k=True, gather_A=False, aidx_len=None, has_cu_tiles_m=False
@@ -829,7 +939,14 @@ def quack_grouped_mm_with_l2_sq(
             logger.warning("quack SM90 varlen-K L2-sq compile failed (%s); falling back to plain quack_grouped_mm", exc)
             return (
                 quack_grouped_mm(
-                    a, b, offs, transpose_a=True, cu_seqlens=cu_seqlens, alpha=alpha, expected_tokens=expected_tokens
+                    a,
+                    b,
+                    offs,
+                    transpose_a=True,
+                    cu_seqlens=cu_seqlens,
+                    alpha=alpha,
+                    expected_tokens=expected_tokens,
+                    batch_idx_permute=perm,
                 ),
                 None,
             )
@@ -848,7 +965,7 @@ def quack_grouped_mm_with_l2_sq(
             split_k_semaphore=None,
             split_k_workspace=None,
         )
-    sched = qgemm.make_scheduler_args(max_active_clusters, swizzle, sem)
+    sched = qgemm.make_scheduler_args(max_active_clusters, swizzle, sem, batch_idx_permute=perm)
     vlen = qgemm.make_varlen_args(None, cu, None)
     if is_swap:
         compiled(b_nk, a_mk, out.transpose(-2, -1), None, epi, sched, vlen, None, None)
@@ -933,17 +1050,30 @@ def warm_quack_grouped_mm_kernels(
     out_gu = torch.empty((n_rows, 2 * width), device=device, dtype=dtype)
     out_dn = torch.empty((n_rows, hidden), device=device, dtype=dtype)
     out_act = torch.empty((n_rows, width), device=device, dtype=dtype)
-    out_dw_dn = torch.empty((num_experts, width, hidden), device=device, dtype=dtype)
-    out_dw_gu = torch.empty((num_experts, hidden, 2 * width), device=device, dtype=dtype)
+    perm = compute_expert_desc_permute(cu)
 
-    # Warm default tuned=False kernels (used for fwd_dn >40960 and any fallback path).
+    # Warm default tuned=False kernels (used for fallback paths).
     gemm_fn(act, w_dn, out=out_dn, cu_seqlens_m=cu, dynamic_scheduler=False, tuned=False)
     use_l2sq = env_flag("HALO_TRITON_GRAD_NORM", True)
     if not use_l2sq:
-        quack_grouped_mm(act, x, offs, transpose_a=True, cu_seqlens=cu)
-        quack_grouped_mm(x, dgu, offs, transpose_a=True, cu_seqlens=cu)
-        if supports_alpha:
-            quack_grouped_mm(x, dgu, offs, transpose_a=True, cu_seqlens=cu, alpha=0.5)
+        for tok_bucket in (8192, 16384, 32768, 49152):
+            quack_grouped_mm(
+                act, x, offs, transpose_a=True, cu_seqlens=cu, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
+            quack_grouped_mm(
+                x, dgu, offs, transpose_a=True, cu_seqlens=cu, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
+            if supports_alpha:
+                quack_grouped_mm(
+                    x,
+                    dgu,
+                    offs,
+                    transpose_a=True,
+                    cu_seqlens=cu,
+                    alpha=0.5,
+                    expected_tokens=tok_bucket,
+                    batch_idx_permute=perm,
+                )
 
     # Warm EVERY pinned varlen-M GemmConfig across all 4 valid-token buckets.
     if fixed_inv is not None:
@@ -971,30 +1101,6 @@ def warm_quack_grouped_mm_kernels(
                 if key not in warmed_vm:
                     warmed_vm.add(key)
                     fixed_inv(a_t, b_t, o_t, cu, False, cfg, 1.0)
-        if not use_l2sq:
-            for tok_bucket in (8192, 16384, 32768, 49152):
-                cfg_dw_dn = _select_sm90_grouped_config(
-                    gemm_config_cls,
-                    transpose_a=True,
-                    m_dim=width,
-                    n_dim=hidden,
-                    k_dim=tok_bucket,
-                    expected_tokens=tok_bucket,
-                )
-                if cfg_dw_dn is not None:
-                    fixed_inv(act.transpose(-2, -1), x, out_dw_dn, cu, True, cfg_dw_dn, 1.0)
-                cfg_dw_gu = _select_sm90_grouped_config(
-                    gemm_config_cls,
-                    transpose_a=True,
-                    m_dim=hidden,
-                    n_dim=2 * width,
-                    k_dim=tok_bucket,
-                    expected_tokens=tok_bucket,
-                )
-                if cfg_dw_gu is not None:
-                    fixed_inv(x.transpose(-2, -1), dgu, out_dw_gu, cu, True, cfg_dw_gu, 1.0)
-                    if supports_alpha:
-                        fixed_inv(x.transpose(-2, -1), dgu, out_dw_gu, cu, True, cfg_dw_gu, 0.5)
 
     # Warm all unique direct SM90 Dense MLP specs (NT fwd, NN bwd dX + inplace add, TN bwd dW).
     if qgemm_mod is not None:
@@ -1031,9 +1137,15 @@ def warm_quack_grouped_mm_kernels(
         for spec in sorted(tn_s.values()):
             _run_direct_dense_gemm(qgemm_mod, b_cm, b_cm, o_sq, spec, add_in_place=False)
 
-    # Warm EVERY pinned varlen-K sq_reduce_epi tile (including swap_ab=True and alpha=0.5) across all 4 buckets.
+    # Warm EVERY pinned varlen-K sq_reduce_epi tile (including swap_ab=True, descending permute, and alpha=0.5).
     if env_flag("HALO_TRITON_GRAD_NORM", True):
         for tok_bucket in (8192, 16384, 32768, 49152):
-            quack_grouped_mm_with_l2_sq(act, x, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket)
-            quack_grouped_mm_with_l2_sq(x, dgu, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket)
-            quack_grouped_mm_with_l2_sq(x, dgu, offs, cu_seqlens=cu, alpha=0.5, expected_tokens=tok_bucket)
+            quack_grouped_mm_with_l2_sq(
+                act, x, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
+            quack_grouped_mm_with_l2_sq(
+                x, dgu, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
+            quack_grouped_mm_with_l2_sq(
+                x, dgu, offs, cu_seqlens=cu, alpha=0.5, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
