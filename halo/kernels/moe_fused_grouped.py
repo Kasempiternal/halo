@@ -23,7 +23,13 @@ from halo.kernels.fused_glu import (
 )
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.moe_permute import gather_reduce_rows
-from halo.kernels.moe_quack_grouped import compute_expert_desc_permute, quack_grouped_mm
+from halo.kernels.moe_quack_grouped import (
+    can_use_quack_sonic_gated,
+    compute_expert_desc_permute,
+    quack_grouped_mm,
+    quack_grouped_mm_dgated,
+    quack_grouped_mm_gated,
+)
 
 
 @triton.jit(do_not_specialize=["n_rows", "inv_grad_divisor", "weight_grad"])
@@ -138,15 +144,40 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         sorted_token_idx = sorted_token_idx.contiguous()
         n_sorted = sorted_token_idx.shape[0]
         width = down_proj.shape[1]
+        interleaved = bool(getattr(gate_up_proj, "_halo_gate_up_interleaved", False))
+        use_sonic = False
 
         if n_sorted == 0:
             gate_up = tokens.new_empty((0, 2 * width))
             out = torch.zeros((tokens.shape[0], tokens.shape[1]), device=tokens.device, dtype=tokens.dtype)
         else:
             sorted_tokens = tokens.index_select(0, sorted_token_idx)
-            gate_up = quack_grouped_mm(sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens)
-            del sorted_tokens
-            act_out = glu_forward(gate_up[:, :width], gate_up[:, width:], combine)
+            use_sonic = (
+                interleaved
+                and combine.activation == 1
+                and can_use_quack_sonic_gated(sorted_tokens, gate_up_proj)
+                and down_proj.is_cuda
+                and down_proj.dtype == torch.bfloat16
+                and width % 16 == 0
+                and down_proj.shape[2] % 16 == 0
+            )
+            if use_sonic:
+                gate_up_out, act_out = quack_grouped_mm_gated(
+                    sorted_tokens,
+                    gate_up_proj,
+                    offs_i32,
+                    cu_seqlens=cu_seqlens,
+                    store_preact=any(ctx.needs_input_grad[:4]),
+                )
+                gate_up = gate_up_out if gate_up_out is not None else tokens.new_empty(0)
+                del sorted_tokens
+            else:
+                gate_up = quack_grouped_mm(sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens)
+                del sorted_tokens
+                if interleaved:
+                    act_out = glu_forward(gate_up[..., ::2].contiguous(), gate_up[..., 1::2].contiguous(), combine)
+                else:
+                    act_out = glu_forward(gate_up[:, :width], gate_up[:, width:], combine)
             expert_out = quack_grouped_mm(act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens)
             del act_out
             out = gather_reduce_rows(expert_out, inv_map, sorted_weights)
@@ -158,6 +189,8 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
         ctx.combine = combine
         ctx.inv_grad_divisor = float(inv_grad_divisor)
         ctx.out_dtype = tokens.dtype
+        ctx.interleaved = interleaved
+        ctx.use_sonic = use_sonic
         return out
 
     @staticmethod
@@ -182,34 +215,59 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
             grad_out = grad_out.to(ctx.out_dtype)
 
         grad_out_sorted = grad_out.index_select(0, sorted_token_idx)
-        d_act_raw = quack_grouped_mm(grad_out_sorted, down_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens)
-
-        d_gate_up = torch.empty_like(gate_up)
-        act_weighted = torch.empty((n_sorted, width), device=gate_up.device, dtype=gate_up.dtype)
-        grad_weights_fp32 = torch.empty(
-            n_sorted if need_w else 0, device=gate_up.device, dtype=torch.float32
-        )
-        block_m, num_warps = _block_m_for_width(width)
-        _fused_glu_weighted_bwd_kernel[(n_sorted,)](
-            gate_up,
-            d_act_raw,
-            sorted_weights,
-            d_gate_up,
-            act_weighted,
-            grad_weights_fp32,
-            n_sorted,
-            width,
-            gate_up.stride(0),
-            d_act_raw.stride(0),
-            d_gate_up.stride(0),
-            act_weighted.stride(0),
-            ctx.inv_grad_divisor,
-            int(need_w),
-            **glu_kernel_args(ctx.combine),
-            BLOCK_M=block_m,
-            num_warps=num_warps,
-        )
-        del d_act_raw
+        if ctx.use_sonic and down_proj.is_cuda and not torch.are_deterministic_algorithms_enabled():
+            d_gate_up, act_weighted, grad_weights_fp32 = quack_grouped_mm_dgated(
+                grad_out_sorted,
+                down_proj,
+                gate_up,
+                sorted_weights,
+                offs,
+                cu_seqlens=cu_seqlens,
+                need_weight_grad=need_w,
+                n_valid_ptr=offs[-1:],
+            )
+            wgrad_dn_alpha = ctx.inv_grad_divisor
+        else:
+            d_act_raw = quack_grouped_mm(grad_out_sorted, down_proj.transpose(-2, -1), offs, cu_seqlens=cu_seqlens)
+            gate_up_cat = (
+                torch.cat((gate_up[..., ::2], gate_up[..., 1::2]), dim=-1).contiguous()
+                if ctx.interleaved
+                else gate_up
+            )
+            d_gate_up_cat = torch.empty_like(gate_up_cat)
+            act_weighted = torch.empty((n_sorted, width), device=gate_up.device, dtype=gate_up.dtype)
+            grad_weights_fp32 = torch.empty(
+                n_sorted if need_w else 0, device=gate_up.device, dtype=torch.float32
+            )
+            block_m, num_warps = _block_m_for_width(width)
+            _fused_glu_weighted_bwd_kernel[(n_sorted,)](
+                gate_up_cat,
+                d_act_raw,
+                sorted_weights,
+                d_gate_up_cat,
+                act_weighted,
+                grad_weights_fp32,
+                n_sorted,
+                width,
+                gate_up_cat.stride(0),
+                d_act_raw.stride(0),
+                d_gate_up_cat.stride(0),
+                act_weighted.stride(0),
+                ctx.inv_grad_divisor,
+                int(need_w),
+                **glu_kernel_args(ctx.combine),
+                BLOCK_M=block_m,
+                num_warps=num_warps,
+            )
+            del d_act_raw
+            if ctx.interleaved:
+                d_gate_up = torch.empty_like(gate_up)
+                d_gate_up[..., ::2] = d_gate_up_cat[:, :width]
+                d_gate_up[..., 1::2] = d_gate_up_cat[:, width:]
+                del gate_up_cat, d_gate_up_cat
+            else:
+                d_gate_up = d_gate_up_cat
+            wgrad_dn_alpha = 1.0
 
         if need_tokens:
             grad_sorted_tokens = quack_grouped_mm(
@@ -228,6 +286,7 @@ class FusedGroupedMoEFunction(torch.autograd.Function):
                 offs,
                 transpose_a=True,
                 cu_seqlens=cu_seqlens,
+                alpha=wgrad_dn_alpha,
                 batch_idx_permute=wgrad_perm,
             )
             if need_down_w
@@ -770,6 +829,9 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             n_rows_buf = n_orig_cap
             sorted_weights_buf = sorted_weights
 
+        interleaved = bool(getattr(gate_up_proj, "_halo_gate_up_interleaved", False))
+        use_sonic = False
+
         if n_rows_buf == 0:
             gate_up = tokens.new_empty((0, 2 * width))
             out = torch.zeros((tokens.shape[0], tokens.shape[1]), device=tokens.device, dtype=tokens.dtype)
@@ -780,29 +842,60 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
                 else gather_rows_bounded(tokens, sorted_token_idx, n_valid_ptr)
             )
             expected_valid = n_rows_buf if compact else (n_rows_buf // 2)
-            gate_up = quack_grouped_mm(
-                sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens, expected_tokens=expected_valid
+            use_sonic = (
+                interleaved
+                and combine.activation == 1
+                and can_use_quack_sonic_gated(sorted_tokens, gate_up_proj)
+                and down_proj.is_cuda
+                and down_proj.dtype == torch.bfloat16
+                and width % 16 == 0
+                and down_proj.shape[2] % 16 == 0
             )
-            del sorted_tokens
-            act_out = torch.empty((n_rows_buf, width), device=gate_up.device, dtype=gate_up.dtype)
-            if gate_up.is_cuda:
-                block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-                grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
-                glu_fwd_bounded_kernel[grid](
-                    gate_up,
-                    n_valid_ptr,
-                    act_out,
-                    n_rows_buf,
-                    width,
-                    gate_up.stride(0),
-                    **glu_kernel_args(combine),
-                    BLOCK_M=block_m,
-                    ROWS=rows,
+            if use_sonic:
+                gate_up_out, act_out = quack_grouped_mm_gated(
+                    sorted_tokens,
+                    gate_up_proj,
+                    offs_i32,
+                    cu_seqlens=cu_seqlens,
+                    store_preact=any(ctx.needs_input_grad[:4]),
+                    expected_tokens=expected_valid,
                 )
+                gate_up = gate_up_out if gate_up_out is not None else tokens.new_empty(0)
+                del sorted_tokens
             else:
-                n_v = int(n_valid_ptr.item())
-                if n_v > 0:
-                    act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
+                gate_up = quack_grouped_mm(
+                    sorted_tokens, gate_up_proj, offs_i32, cu_seqlens=cu_seqlens, expected_tokens=expected_valid
+                )
+                del sorted_tokens
+                act_out = torch.empty((n_rows_buf, width), device=gate_up.device, dtype=gate_up.dtype)
+                if gate_up.is_cuda:
+                    gu_in = (
+                        torch.cat((gate_up[..., ::2], gate_up[..., 1::2]), dim=-1).contiguous()
+                        if interleaved
+                        else gate_up
+                    )
+                    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+                    grid = (triton.cdiv(n_rows_buf, rows), triton.cdiv(width, block_m))
+                    glu_fwd_bounded_kernel[grid](
+                        gu_in,
+                        n_valid_ptr,
+                        act_out,
+                        n_rows_buf,
+                        width,
+                        gu_in.stride(0),
+                        **glu_kernel_args(combine),
+                        BLOCK_M=block_m,
+                        ROWS=rows,
+                    )
+                else:
+                    n_v = int(n_valid_ptr.item())
+                    if n_v > 0:
+                        if interleaved:
+                            act_out[:n_v].copy_(
+                                combine(gate_up[:n_v, ::2].contiguous(), gate_up[:n_v, 1::2].contiguous())
+                            )
+                        else:
+                            act_out[:n_v].copy_(combine(gate_up[:n_v, :width], gate_up[:n_v, width:]))
             expert_out = quack_grouped_mm(
                 act_out, down_proj, offs_i32, cu_seqlens=cu_seqlens, expected_tokens=expected_valid
             )
@@ -819,6 +912,8 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
         ctx.after_dx_cb = after_dx_cb
         ctx.n_orig_cap = n_orig_cap
         ctx.compact = compact
+        ctx.interleaved = interleaved
+        ctx.use_sonic = use_sonic
         return out
 
     @staticmethod
@@ -854,40 +949,66 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             else gather_rows_bounded(grad_out, sorted_token_idx, n_valid_ptr)
         )
         expected_valid = n_cap if ctx.compact else (n_cap // 2)
-        d_act_raw = quack_grouped_mm(
-            grad_out_sorted,
-            down_proj.transpose(-2, -1),
-            offs,
-            cu_seqlens=cu_seqlens,
-            expected_tokens=expected_valid,
-        )
-
-        d_gate_up = torch.empty_like(gate_up)
-        act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
-        grad_weights_fp32 = torch.empty(n_cap if need_w else 0, device=gate_up.device, dtype=torch.float32)
-        glu_grid, block_m, num_warps, use_mufu = glu_bwd_bounded_launch_config(n_cap, width, gate_up.device)
-        fused_glu_weighted_bwd_bounded_kernel[(glu_grid,)](
-            gate_up,
-            d_act_raw,
-            sorted_weights,
-            n_valid_ptr,
-            d_gate_up,
-            act_weighted,
-            grad_weights_fp32,
-            n_cap,
-            width,
-            gate_up.stride(0),
-            d_act_raw.stride(0),
-            d_gate_up.stride(0),
-            act_weighted.stride(0),
-            ctx.inv_grad_divisor,
-            int(need_w),
-            **glu_kernel_args(ctx.combine),
-            BLOCK_M=block_m,
-            USE_MUFU_TANH=use_mufu,
-            num_warps=num_warps,
-        )
-        del d_act_raw
+        if ctx.use_sonic and down_proj.is_cuda and not torch.are_deterministic_algorithms_enabled():
+            d_gate_up, act_weighted, grad_weights_fp32 = quack_grouped_mm_dgated(
+                grad_out_sorted,
+                down_proj,
+                gate_up,
+                sorted_weights,
+                offs,
+                cu_seqlens=cu_seqlens,
+                need_weight_grad=need_w,
+                expected_tokens=expected_valid,
+                n_valid_ptr=n_valid_ptr,
+            )
+            wgrad_dn_alpha = ctx.inv_grad_divisor
+        else:
+            d_act_raw = quack_grouped_mm(
+                grad_out_sorted,
+                down_proj.transpose(-2, -1),
+                offs,
+                cu_seqlens=cu_seqlens,
+                expected_tokens=expected_valid,
+            )
+            gate_up_cat = (
+                torch.cat((gate_up[..., ::2], gate_up[..., 1::2]), dim=-1).contiguous()
+                if ctx.interleaved
+                else gate_up
+            )
+            d_gate_up_cat = torch.empty_like(gate_up_cat)
+            act_weighted = torch.empty((n_cap, width), device=gate_up.device, dtype=gate_up.dtype)
+            grad_weights_fp32 = torch.empty(n_cap if need_w else 0, device=gate_up.device, dtype=torch.float32)
+            glu_grid, block_m, num_warps, use_mufu = glu_bwd_bounded_launch_config(n_cap, width, gate_up.device)
+            fused_glu_weighted_bwd_bounded_kernel[(glu_grid,)](
+                gate_up_cat,
+                d_act_raw,
+                sorted_weights,
+                n_valid_ptr,
+                d_gate_up_cat,
+                act_weighted,
+                grad_weights_fp32,
+                n_cap,
+                width,
+                gate_up_cat.stride(0),
+                d_act_raw.stride(0),
+                d_gate_up_cat.stride(0),
+                act_weighted.stride(0),
+                ctx.inv_grad_divisor,
+                int(need_w),
+                **glu_kernel_args(ctx.combine),
+                BLOCK_M=block_m,
+                USE_MUFU_TANH=use_mufu,
+                num_warps=num_warps,
+            )
+            del d_act_raw
+            if ctx.interleaved:
+                d_gate_up = torch.empty_like(gate_up)
+                d_gate_up[..., ::2] = d_gate_up_cat[:, :width]
+                d_gate_up[..., 1::2] = d_gate_up_cat[:, width:]
+                del gate_up_cat, d_gate_up_cat
+            else:
+                d_gate_up = d_gate_up_cat
+            wgrad_dn_alpha = 1.0
 
         if need_tokens:
             grad_sorted_tokens = quack_grouped_mm(
@@ -903,6 +1024,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
             grad_tokens = None
 
         if need_w:
+            assert grad_weights_fp32 is not None
             if n_cap == n_orig_cap:
                 grad_w = grad_weights_fp32.to(sorted_weights.dtype)
             else:
@@ -921,6 +1043,7 @@ class FusedGroupedMoEStaticCapFunction(torch.autograd.Function):
                 offs,
                 transpose_a=True,
                 cu_seqlens=cu_seqlens,
+                alpha=wgrad_dn_alpha,
                 expected_tokens=expected_valid,
                 batch_idx_permute=wgrad_perm,
             )

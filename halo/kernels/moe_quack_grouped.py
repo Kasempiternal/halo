@@ -21,6 +21,23 @@ from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 logger = logging.getLogger(__name__)
 _l2sq_varlenk_cache: dict[tuple, tuple[Any, torch.Tensor, int, int, Any, bool, bool]] = {}
 _varlenk_sem_cache: dict[int, torch.Tensor] = {}
+_varlenm_sem_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _get_zeroed_varlenm_semaphore(device: torch.device) -> torch.Tensor:
+    """Return a zeroed 1-int32 semaphore for SM90 dynamic varlen-M scheduling (stream- and CUDA-graph-safe)."""
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros((1,), device=device, dtype=torch.int32)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev_idx, stream_id)
+    sem = _varlenm_sem_cache.get(key)
+    if sem is None:
+        sem = torch.zeros((1,), device=device, dtype=torch.int32)
+        _varlenm_sem_cache[key] = sem
+    else:
+        sem.zero_()
+    return sem
 
 
 @triton.jit
@@ -757,6 +774,288 @@ def quack_grouped_mm(
     return res
 
 
+@triton.jit(do_not_specialize=["n_out"])
+def _reduce_partials_gather_dest_kernel(
+    partials_ptr,
+    dest_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_out,
+    stride_p,
+    N_TILES: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Fused ``partials[dest[i], :].sum(-1)`` with exact 0.0 when ``dest[i] < 0`` or ``dest[i] >= n_valid``."""
+    pid = tl.program_id(0).to(tl.int64)
+    idx = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_bounds = idx < n_out
+    n_valid = tl.load(n_valid_ptr).to(tl.int64)
+    d = tl.load(dest_ptr + idx, mask=in_bounds, other=n_valid).to(tl.int64)
+    valid = in_bounds & (d >= 0) & (d < n_valid)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for t in tl.static_range(N_TILES):
+        acc += tl.load(partials_ptr + d * stride_p + t, mask=valid, other=0.0)
+    tl.store(out_ptr + idx, tl.where(valid, acc, 0.0), mask=in_bounds)
+
+
+@triton.jit(do_not_specialize=["n_cap"])
+def _reduce_partials_bounded_kernel(
+    partials_ptr,
+    n_valid_ptr,
+    out_ptr,
+    n_cap,
+    stride_p,
+    N_TILES: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Bounded ``partials[row, :].sum(-1)`` with exact 0.0 for padding tail rows ``row >= n_valid``."""
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_bounds = row < n_cap
+    n_valid = tl.load(n_valid_ptr).to(tl.int64)
+    valid = in_bounds & (row < n_valid)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for t in tl.static_range(N_TILES):
+        acc += tl.load(partials_ptr + row * stride_p + t, mask=valid, other=0.0)
+    tl.store(out_ptr + row, tl.where(valid, acc, 0.0), mask=in_bounds)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_quack_sonic_modules() -> tuple[Any, Any, Any] | None:
+    """Lazily load SM90 SonicMoE ``linear_act_mod`` (geglu) and ``dgated_mod`` (geglu) epilogue modules."""
+    if not (torch.cuda.is_available() and is_hopper_gpu()):
+        return None
+    try:
+        qlib = importlib.import_module("quack.epilogue.library")
+        gated_mod = qlib.linear_act_mod(
+            "geglu",
+            gated=True,
+            has_c=False,
+            has_rowvec=False,
+            has_colvec=False,
+            sr=False,
+            has_alpha=False,
+        )
+        dgated_full = qlib.dgated_mod("geglu", has_scale=True, has_reduce=True)
+        dgated_nored = qlib.dgated_mod("geglu", has_scale=True, has_reduce=False)
+        return gated_mod, dgated_full, dgated_nored
+    except Exception as exc:
+        logger.debug("quack SM90 SonicMoE gated/dgated modules unavailable: %s", exc)
+        return None
+
+
+def quack_sonic_gated_available() -> bool:
+    """Whether SM90 SonicMoE fused ``gemm_gated``/``gemm_dgated`` is enabled and available on this GPU."""
+    return (
+        env_flag("HALO_QUACK_SONIC_GATED", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and not torch.are_deterministic_algorithms_enabled()
+        and _load_quack_sonic_modules() is not None
+    )
+
+
+def can_use_quack_sonic_gated(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``(a, b)`` satisfies SM90 SonicMoE ``gemm_gated`` alignment and availability constraints."""
+    return (
+        a.is_cuda
+        and b.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.ndim == 2
+        and b.ndim == 3
+        and a.shape[0] > 0
+        and a.shape[1] % 16 == 0
+        and b.shape[1] % 16 == 0
+        and b.shape[2] >= 64
+        and b.shape[2] % 32 == 0
+        and quack_sonic_gated_available()
+    )
+
+
+def _select_sm90_gated_spec(
+    n_dim: int, k_dim: int, expected_tokens: int | None = None
+) -> tuple[int, int, int, int, bool, int]:
+    """Return ``(tile_m, tile_n, cluster_m, cluster_n, pingpong, max_swizzle_size)`` for ``gemm_gated``."""
+    # SM90 acc_pair epilogue requires tile_N % 32 == 0; 128x128 pp 1x1 s1 wins across all token buckets on H200.
+    return 128, 128, 1, 1, True, 1
+
+
+def _select_sm90_dgated_spec(
+    n_dim: int, k_dim: int, expected_tokens: int | None = None
+) -> tuple[int, int, int, int, bool, int]:
+    """Return ``(tile_m, tile_n, cluster_m, cluster_n, pingpong, max_swizzle_size)`` for ``gemm_dgated``."""
+    if n_dim % 176 == 0 and n_dim <= 1024 and k_dim >= 2048:
+        # H200 L2-cold interleaved winner across all token buckets & skew regimes with dynamic persistent scheduling.
+        return 128, 176, 1, 1, True, 1
+    return 128, 128, 1, 1, True, 1
+
+
+def quack_grouped_mm_gated(
+    a: torch.Tensor,
+    b_interleaved: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    store_preact: bool = True,
+    expected_tokens: int | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Hopper SM90 dynamic-persistent fused ``gate_up = a @ b_interleaved`` + GeGLU epilogue returning ``(preact, postact)``."""
+    mods = _load_quack_sonic_modules()
+    assert mods is not None
+    gated_mod = mods[0]
+    m_dim = int(a.shape[0])
+    k_dim = int(a.shape[1])
+    two_width = int(b_interleaved.shape[2])
+    width = two_width // 2
+    if m_dim == 0:
+        preact = a.new_empty((0, two_width)) if store_preact else None
+        return preact, a.new_empty((0, width))
+
+    cu = cu_seqlens if cu_seqlens is not None else F.pad(offs, (1, 0))
+    a_c = a if a.is_contiguous() else a.contiguous()
+    b_c = b_interleaved if b_interleaved.is_contiguous() else b_interleaved.contiguous()
+    preact = torch.empty((m_dim, two_width), device=a_c.device, dtype=a_c.dtype) if store_preact else None
+    postact = torch.empty((m_dim, width), device=a_c.device, dtype=a_c.dtype)
+    tm, tn, cm, cn, pp, swz = _select_sm90_gated_spec(two_width, k_dim, expected_tokens=expected_tokens)
+    sem = _get_zeroed_varlenm_semaphore(a_c.device)
+    gated_mod.gemm(
+        a_c,
+        b_c,
+        preact,
+        None,
+        epi_args={"mAuxOut": postact},
+        tile_M=tm,
+        tile_N=tn,
+        cluster_M=cm,
+        cluster_N=cn,
+        pingpong=pp,
+        persistent=True,
+        is_dynamic_persistent=True,
+        tile_count_semaphore=sem,
+        max_swizzle_size=swz,
+        cu_seqlens_m=cu,
+        b_kn=True,
+    )
+    return preact, postact
+
+
+def quack_grouped_mm_dgated(
+    grad_out: torch.Tensor,
+    down_proj: torch.Tensor,
+    preact: torch.Tensor,
+    colvec_scale: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None = None,
+    need_weight_grad: bool = True,
+    expected_tokens: int | None = None,
+    n_valid_ptr: torch.Tensor | None = None,
+    dest_idx: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Hopper SM90 dynamic-persistent fused ``dgrad_dn`` + GeGLU backward + weighted recompute + optional router-weight grad.
+
+    Returns ``(d_gate_up_interleaved, act_weighted_unscaled_by_dp, grad_weights_fp32_or_none)``.
+    When ``dest_idx`` is provided, fuses the per-tile partial sum with ``dest`` gather and zero-guarding on non-local
+    sentinel slots (``dest >= n_valid``).
+    """
+    mods = _load_quack_sonic_modules()
+    assert mods is not None
+    _, dgated_full, dgated_nored = mods
+    m_dim = int(grad_out.shape[0])
+    k_dim = int(grad_out.shape[1])
+    width = int(down_proj.shape[1])
+    if m_dim == 0:
+        d_gu = grad_out.new_empty((0, 2 * width))
+        act_w = grad_out.new_empty((0, width))
+        if not need_weight_grad:
+            return d_gu, act_w, None
+        out_len = int(dest_idx.numel()) if dest_idx is not None else 0
+        return d_gu, act_w, torch.zeros((out_len,), device=grad_out.device, dtype=torch.float32)
+
+    cu = cu_seqlens if cu_seqlens is not None else F.pad(offs, (1, 0))
+    go_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+    dn_c = down_proj if down_proj.is_contiguous() else down_proj.contiguous()
+    dn_kn = dn_c.transpose(-2, -1)
+    pre_c = preact if preact.is_contiguous() else preact.contiguous()
+    # SM90 varlen_m ColVecLoad uses 32-bit cp.async atoms; fp32 guarantees 4-byte alignment at odd cu_seqlens_m offsets.
+    sw_c = colvec_scale if (colvec_scale.dtype == torch.float32 and colvec_scale.is_contiguous()) else colvec_scale.float().contiguous()
+    d_gate_up = torch.empty((m_dim, 2 * width), device=go_c.device, dtype=go_c.dtype)
+    act_weighted = torch.empty((m_dim, width), device=go_c.device, dtype=go_c.dtype)
+    tm, tn, cm, cn, pp, swz = _select_sm90_dgated_spec(width, k_dim, expected_tokens=expected_tokens)
+    sem = _get_zeroed_varlenm_semaphore(go_c.device)
+
+    if need_weight_grad:
+        n_tiles = math.ceil(width / tn)
+        partials = torch.empty((m_dim, n_tiles), device=go_c.device, dtype=torch.float32)
+        dgated_full.gemm(
+            go_c,
+            dn_kn,
+            d_gate_up,
+            pre_c,
+            epi_args={"mAuxOut": act_weighted, "mColVecBroadcast": sw_c, "mColVecReduce": partials},
+            tile_M=tm,
+            tile_N=tn,
+            cluster_M=cm,
+            cluster_N=cn,
+            pingpong=pp,
+            persistent=True,
+            is_dynamic_persistent=True,
+            tile_count_semaphore=sem,
+            max_swizzle_size=swz,
+            cu_seqlens_m=cu,
+            b_kn=True,
+        )
+        nv_ptr = n_valid_ptr if n_valid_ptr is not None else offs[-1:]
+        if dest_idx is not None:
+            dest_c = dest_idx if dest_idx.is_contiguous() else dest_idx.contiguous()
+            n_out = int(dest_c.numel())
+            grad_w = torch.empty((n_out,), device=go_c.device, dtype=torch.float32)
+            _reduce_partials_gather_dest_kernel[(triton.cdiv(n_out, 256),)](
+                partials,
+                dest_c,
+                nv_ptr,
+                grad_w,
+                n_out,
+                partials.stride(0),
+                N_TILES=n_tiles,
+                BLOCK_N=256,
+                num_warps=4,
+            )
+        else:
+            grad_w = torch.empty((m_dim,), device=go_c.device, dtype=torch.float32)
+            _reduce_partials_bounded_kernel[(triton.cdiv(m_dim, 256),)](
+                partials,
+                nv_ptr,
+                grad_w,
+                m_dim,
+                partials.stride(0),
+                N_TILES=n_tiles,
+                BLOCK_N=256,
+                num_warps=4,
+            )
+        return d_gate_up, act_weighted, grad_w
+
+    dgated_nored.gemm(
+        go_c,
+        dn_kn,
+        d_gate_up,
+        pre_c,
+        epi_args={"mAuxOut": act_weighted, "mColVecBroadcast": sw_c},
+        tile_M=tm,
+        tile_N=tn,
+        cluster_M=cm,
+        cluster_N=cn,
+        pingpong=pp,
+        persistent=True,
+        is_dynamic_persistent=True,
+        tile_count_semaphore=sem,
+        max_swizzle_size=swz,
+        cu_seqlens_m=cu,
+        b_kn=True,
+    )
+    return d_gate_up, act_weighted, None
+
+
 @functools.lru_cache(maxsize=1)
 def _load_quack_l2sq_modules() -> tuple[Any, Any, Any, Any, Any, Any] | None:
     """Lazily mint SM90 ``sq_reduce_mod`` classes (without and with scalar ``alpha``) for varlen-K L2-sq epilogues."""
@@ -1028,6 +1327,75 @@ def warm_quack_attention_dense_kernels(device: torch.device, dtype: torch.dtype)
         _run_direct_dense_gemm(qgemm_mod, b_cm, b_cm, out_sq, spec, add_in_place=False)
 
 
+def warm_quack_sonic_gated_kernels(
+    num_experts: int, hidden: int, width: int, device: torch.device, dtype: torch.dtype
+) -> None:
+    """Pre-compile SM90 SonicMoE fused ``gemm_gated`` and ``gemm_dgated`` kernels (and partials reducers)."""
+    if (
+        device.type != "cuda"
+        or dtype != torch.bfloat16
+        or not quack_sonic_gated_available()
+        or hidden % 16 != 0
+        or width < 32
+        or (2 * width) % 32 != 0
+    ):
+        return
+    n_rows = 4 * num_experts
+    offs = torch.arange(1, num_experts + 1, device=device, dtype=torch.int32) * 4
+    cu = F.pad(offs, (1, 0))
+    x = torch.zeros((n_rows, hidden), device=device, dtype=dtype)
+    dgu = torch.zeros((n_rows, 2 * width), device=device, dtype=dtype)
+    w_gu = torch.zeros((num_experts, hidden, 2 * width), device=device, dtype=dtype)
+    w_dn = torch.zeros((num_experts, width, hidden), device=device, dtype=dtype)
+    sw_w = torch.zeros((n_rows,), device=device, dtype=torch.float32)
+    dest_w = torch.arange(n_rows, device=device, dtype=torch.int32)
+    nv_ptr = offs[-1:]
+    warmed_g: set[tuple] = set()
+    warmed_dg: set[tuple] = set()
+    for tok_bucket in (8192, 16384, 32768, 49152):
+        g_spec = _select_sm90_gated_spec(2 * width, hidden, expected_tokens=tok_bucket)
+        if g_spec not in warmed_g:
+            warmed_g.add(g_spec)
+            quack_grouped_mm_gated(x, w_gu, offs, cu_seqlens=cu, store_preact=True, expected_tokens=tok_bucket)
+            quack_grouped_mm_gated(x, w_gu, offs, cu_seqlens=cu, store_preact=False, expected_tokens=tok_bucket)
+        dg_spec = _select_sm90_dgated_spec(width, hidden, expected_tokens=tok_bucket)
+        if dg_spec not in warmed_dg:
+            warmed_dg.add(dg_spec)
+            quack_grouped_mm_dgated(
+                x,
+                w_dn,
+                dgu,
+                sw_w,
+                offs,
+                cu_seqlens=cu,
+                need_weight_grad=True,
+                expected_tokens=tok_bucket,
+                n_valid_ptr=nv_ptr,
+                dest_idx=dest_w,
+            )
+            quack_grouped_mm_dgated(
+                x,
+                w_dn,
+                dgu,
+                sw_w,
+                offs,
+                cu_seqlens=cu,
+                need_weight_grad=True,
+                expected_tokens=tok_bucket,
+                n_valid_ptr=nv_ptr,
+            )
+            quack_grouped_mm_dgated(
+                x,
+                w_dn,
+                dgu,
+                sw_w,
+                offs,
+                cu_seqlens=cu,
+                need_weight_grad=False,
+                expected_tokens=tok_bucket,
+            )
+
+
 def warm_quack_grouped_mm_kernels(
     num_experts: int, hidden: int, width: int, device: torch.device, dtype: torch.dtype
 ) -> None:
@@ -1064,6 +1432,16 @@ def warm_quack_grouped_mm_kernels(
                 x, dgu, offs, transpose_a=True, cu_seqlens=cu, expected_tokens=tok_bucket, batch_idx_permute=perm
             )
             if supports_alpha:
+                quack_grouped_mm(
+                    act,
+                    x,
+                    offs,
+                    transpose_a=True,
+                    cu_seqlens=cu,
+                    alpha=0.5,
+                    expected_tokens=tok_bucket,
+                    batch_idx_permute=perm,
+                )
                 quack_grouped_mm(
                     x,
                     dgu,
@@ -1144,8 +1522,13 @@ def warm_quack_grouped_mm_kernels(
                 act, x, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket, batch_idx_permute=perm
             )
             quack_grouped_mm_with_l2_sq(
+                act, x, offs, cu_seqlens=cu, alpha=0.5, expected_tokens=tok_bucket, batch_idx_permute=perm
+            )
+            quack_grouped_mm_with_l2_sq(
                 x, dgu, offs, cu_seqlens=cu, alpha=1.0, expected_tokens=tok_bucket, batch_idx_permute=perm
             )
             quack_grouped_mm_with_l2_sq(
                 x, dgu, offs, cu_seqlens=cu, alpha=0.5, expected_tokens=tok_bucket, batch_idx_permute=perm
             )
+
+    warm_quack_sonic_gated_kernels(num_experts, hidden, width, device, dtype)
