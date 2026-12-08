@@ -14,13 +14,22 @@ import triton.language as tl
 _TABLE_SIZE = 1024
 _HALVINGS = _TABLE_SIZE.bit_length() - 1
 _BLOCK_SIZE = 4096
-# 4 persistent CTAs per SM across 132 Hopper SMs to saturate HBM3e bandwidth (~4.53 TB/s).
-_MAX_CTAS = 528
 _MAX_STAGING_SLOTS = 16
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float32})
 _staging_pool: dict[int, list[list[Any]]] = {}
+_max_ctas_cache: dict[int, int] = {}
 # Per CUDA device index: list of (frozenset_of_keys, sq_tensor) computed on the active compute stream.
 _precomputed_buckets: dict[int, list[tuple[frozenset[tuple[int, int, torch.dtype, int]], torch.Tensor]]] = {}
+
+
+def _max_ctas_for(device: torch.device) -> int:
+    """4 persistent CTAs per SM to saturate HBM bandwidth across Hopper/Blackwell GPUs."""
+    dev_idx = 0 if device.index is None else device.index
+    cached = _max_ctas_cache.get(dev_idx)
+    if cached is None:
+        cached = max(64, 4 * torch.cuda.get_device_properties(device).multi_processor_count)
+        _max_ctas_cache[dev_idx] = cached
+    return cached
 
 
 def _tensor_key(t: torch.Tensor) -> tuple[int, int, torch.dtype, int]:
@@ -99,7 +108,7 @@ def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.devic
     dtype0 = valid[0].dtype
     if any(t.dtype != dtype0 or t.device != device for t in valid):
         return
-    sq = _launch_chunk_l2_sq(valid, max_ctas=_MAX_CTAS)
+    sq = _launch_chunk_l2_sq(valid, max_ctas=_max_ctas_for(device))
     if sq is None:
         return
     dev_idx = 0 if device.index is None else device.index
@@ -209,7 +218,7 @@ def _acquire_staging_slot(device: torch.device) -> list[Any]:
     return oldest
 
 
-def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor], *, max_ctas: int = _MAX_CTAS) -> torch.Tensor | None:
+def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor], *, max_ctas: int | None = None) -> torch.Tensor | None:
     non_empty = [t for t in chunk if t.numel() > 0]
     if not non_empty:
         return torch.zeros((), device=chunk[0].device, dtype=torch.float32)
@@ -242,7 +251,7 @@ def _launch_chunk_l2_sq(chunk: Sequence[torch.Tensor], *, max_ctas: int = _MAX_C
     table_np[1] = numels
     table_np[2] = offsets
     table_dev = table_host.to(device, non_blocking=True)
-    grid = min(max_ctas, total_blocks)
+    grid = min(max_ctas if max_ctas is not None else _max_ctas_for(device), total_blocks)
     partials = torch.empty((grid,), device=device, dtype=torch.float32)
     _multi_tensor_l2_sq_kernel[(grid,)](
         base,
