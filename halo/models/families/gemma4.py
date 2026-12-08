@@ -11,6 +11,12 @@ from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import env_flag
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
+from halo.kernels.gemma4_d512_attn import (
+    D512_HEAD_DIM,
+    can_use_gemma4_d512_sm90,
+    gemma4_d512_causal_attention,
+    warm_gemma4_d512_sm90_kernels,
+)
 from halo.kernels.gemma4_ptx_ops import (
     gemma4_dual_post_ffn_norms_add,
     gemma4_parallel_pre_ffn_norms,
@@ -45,7 +51,7 @@ from halo.kernels.tied_embed_grad import (
     warm_tied_embed_grad,
 )
 from halo.models.attention.layout import attention_calls
-from halo.models.attention.sdpa_flex_sliding import warm_exact_fwd_fa3_bwd_kernels
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, warm_exact_fwd_fa3_bwd_kernels
 from halo.models.families.gemma4_cudagraph import get_gemma4_cudagraph_runner, get_static_causal_masks
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -524,20 +530,37 @@ def _patch_gemma4_attention() -> bool:
                         value_states = value_out.transpose(1, 2)
                     else:
                         query_states, key_states, value_states = query_out, key_out, value_out
-                    attention_interface = all_attn_fns.get_interface(
-                        self.config._attn_implementation, eager_attn_fn
-                    )
-                    attn_output, attn_weights = attention_interface(
-                        self,
-                        query_states,
-                        key_states,
-                        value_states,
-                        attention_mask,
-                        dropout=self.attention_dropout if self.training else 0.0,
-                        scaling=self.scaling,
-                        sliding_window=self.sliding_window,
-                        **kwargs,
-                    )
+                    if (
+                        not use_bshd
+                        and self.sliding_window is None
+                        and attention_mask is None
+                        and getattr(self, "is_causal", False)
+                        and kwargs.get("is_causal") in (None, True)
+                        and not (self.attention_dropout if self.training else 0.0)
+                        and not kwargs.get("output_attentions", False)
+                        and all(kwargs.get(name) is None for name in ("s_aux", "softcap", "position_bias"))
+                        and self.config._attn_implementation == SDPA_FLEX_SLIDING
+                        and can_use_gemma4_d512_sm90(query_states, key_states, value_states, is_causal=True)
+                    ):
+                        attn_output = gemma4_d512_causal_attention(
+                            query_states, key_states, value_states, self.scaling
+                        )
+                        attn_weights = None
+                    else:
+                        attention_interface = all_attn_fns.get_interface(
+                            self.config._attn_implementation, eager_attn_fn
+                        )
+                        attn_output, attn_weights = attention_interface(
+                            self,
+                            query_states,
+                            key_states,
+                            value_states,
+                            attention_mask,
+                            dropout=self.attention_dropout if self.training else 0.0,
+                            scaling=self.scaling,
+                            sliding_window=self.sliding_window,
+                            **kwargs,
+                        )
                     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
                     if _is_plain_bf16_linear(self.o_proj) and attn_output.dtype == torch.bfloat16:
                         attn_output = quack_dense_linear_autograd(attn_output, self.o_proj.weight)
@@ -624,6 +647,17 @@ def warm_gemma4_kernels(model: nn.Module) -> None:
         if env_flag("HALO_QUACK_GROUPED_MM", True):
             warm_quack_attention_dense_kernels(device, dtype)
         warm_exact_fwd_fa3_bwd_kernels(model, dtype=dtype, device=device)
+        d512_geoms = tuple(
+            sorted(
+                {
+                    (call.heads, call.kv_heads)
+                    for call in attn_calls
+                    if call.head_dim == D512_HEAD_DIM and call.v_head_dim == D512_HEAD_DIM and call.softcap is None
+                }
+            )
+        )
+        if d512_geoms:
+            warm_gemma4_d512_sm90_kernels(device=device, dtype=dtype, head_configs=d512_geoms)
 
 
 def _patch_gemma4_text_model() -> bool:

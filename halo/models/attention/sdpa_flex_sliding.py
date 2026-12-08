@@ -24,6 +24,11 @@ from halo.kernels.fused_causal_softmax import (
     transpose_bhsd_to_bshd,
     warm_attention_layout_kernels,
 )
+from halo.kernels.gemma4_d512_attn import (
+    can_use_gemma4_d512_sm90,
+    gemma4_d512_causal_attention,
+    warm_gemma4_d512_sm90_kernels,
+)
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -970,6 +975,17 @@ def flex_sliding_attention(
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     if (
         mem_efficient_only
+        and (is_causal is None or is_causal)
+        and can_use_gemma4_d512_sm90(query, key, value, is_causal=True)
+    ):
+        if attention_mask is None:
+            return gemma4_d512_causal_attention(query, key, value, scale), None
+        if _varlen_serves(query, key, attention_mask):
+            documents = causal_documents(attention_mask)
+            if documents is not None:
+                return gemma4_d512_causal_attention(query, key, value, scale, documents=documents), None
+    if (
+        mem_efficient_only
         and env_flag("HALO_WIDE_FLASH_ATTN", True)
         and query.shape[-1] == WIDE_FLASH_HEAD_DIM
         and query.shape[-2] == key.shape[-2]
@@ -1231,6 +1247,8 @@ def warm_exact_fwd_fa3_bwd_kernels(
             vw = torch.zeros((1, call.kv_heads, 1024, WIDE_FLASH_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)
             ow = fused_causal_matmul_global_attention(qw, kw, vw, w_scale, save_fp32=True, exact_fwd=True)
             torch.autograd.grad(ow.sum(), (qw, kw, vw))
+        if seen_wide:
+            warm_gemma4_d512_sm90_kernels(device=device, dtype=dtype, head_configs=tuple(sorted(seen_wide)))
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:
