@@ -168,6 +168,9 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TORCH_NUM_THREADS` | `1` | CPU threads per rank, applied with `torch.set_num_threads` at package import (one process per GPU, so 1 avoids contention); it overrides `OMP_NUM_THREADS`, PyTorch's own knob. Must be `>= 1`; a non-positive value warns and keeps the default. |
 | `HALO_ASYNC_MASKED_CE_IDX` | `1` | `0` disables side-stream async D2H extraction of masked-token `valid_idx` ahead of `self.model(...)` in `lce_forward` for `fused_masked_softcap_ce`. |
 | `HALO_COALESCE_STEP_LOG_SYNC` | `1` | `0` disables coalescing the per-step logging collectives (token counts, data wait, `tr_loss`, and sum-only `WorldMetrics`) into one all-reduce. |
+| `HALO_CUDA_MOE_GATHER` | `1` | `0` disables the SM90+ 128-bit streaming CUDA C++ MoE token gather kernel (`gather_rows_bounded_2816_u2_kernel`) and uses the Triton fallback. |
+| `HALO_CUDA_SOFTCAP_CE` | `1` | `0` disables the SM90+ 128-bit streaming CUDA C++ fused softcap cross-entropy kernel (`softcap_ce_inplace_vec8_kernel`) and uses the Triton fallback. |
+| `HALO_EARLY_TIED_LM_HEAD_RS` | `1` | `0` disables launching zero-copy `lm_head` `ReduceScatter` early and sparsely accumulating sharded tied `embed_tokens` gradients onto its output shard. |
 | `HALO_EFF_ATTN_CAUSAL` | `1` | `0` switches `_ExactEffFwdFA3BwdAttention` from native `is_causal=True` mem-efficient forward back to an explicit causal bias tensor. |
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
@@ -197,6 +200,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_QUACK_FIXED_SMALL_M` | `1` | `0` disables the fixed `128x128` pingpong SM90 config for small-M (`M <= 16384`) quack grouped GEMMs and falls back to `tuned=False`. |
 | `HALO_QUACK_GROUPED_MM` | `1` | `0` disables the Hopper SM90 CuTe DSL (quack-kernels) WGMMA+TMA grouped GEMM dispatcher and uses `F.grouped_mm` everywhere. |
 | `HALO_SAVE_SORTED_TOKENS` | `1` | `0` disables saving permuted MoE `sorted_tokens` across DualPipe forward/backward on `n_cap <= 98304` shapes (trades VRAM headroom for skipping 30 backward `gather_rows_bounded` passes). |
+| `HALO_SHARDED_TIED_EMBED_FWD` | `1` | `0` disables symmetric-memory sharded tied embedding forward lookup and deferred root FSDP2 `AllGather` behind the final transformer unit. |
 | `HALO_SPARSE_TIED_EMBED_GRAD` | `1` | `0` disables sync-free sparse in-place accumulation of tied `embed_tokens` gradients directly into `lm_head`'s `dW` buffer. |
 | `HALO_SYNC_FREE_FLCE_BWD` | `1` | `0` disables the sync-free Liger FLCE backward wrapper. |
 | `HALO_TRITON_GRAD_NORM` | `1` | `0` disables the persistent single-launch Triton multi-tensor squared L2 gradient norm kernel. |
