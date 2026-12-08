@@ -217,8 +217,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+agents:
+  - {name: "Antigravity CLI", model: "Gemini"}
+notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). Agent trajectories are omitted because local session logs span multiple tracks and tooling outside this branch and are optional for opt-* tracks."
 limitations: >-
   Fused Triton kernels, paired backbone CUDAGraph capture, and calibrated selective checkpointing target
   single-GPU CUDA BF16 training of Inkling-2-Mini with plain tensors (non-DTensor/FSDP2/TP/CP). Under

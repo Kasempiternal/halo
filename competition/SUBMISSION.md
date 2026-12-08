@@ -8,6 +8,7 @@
 - Reference row: `inkling2-mini-sft-lora-1gpu`
 - Best-use tracks: `modal`
 - Team lead: @Kasempiternal
+- Team / Author: @jusKnows, @Kasempiternal
 - Branch of the public fork that holds the final code: `opt-inkling`
 
 ## What changed and why
