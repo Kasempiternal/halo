@@ -16,7 +16,6 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from halo.distributed.expert_parallel.deepep.ep2_allgather import EP2SymmP2PBackend
-from halo.distributed.fsdp import prepare_fsdp2_copy_in
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.grad_norm import (
     clear_precomputed_l2_norm_sq,
@@ -540,15 +539,17 @@ class _Gemma4UnitGraphRunner:
             ):
                 raise RuntimeError("FSDP2 unsharded parameter storage pointer drifted during CUDA graph replay")
             # Under CUDA_DEVICE_MAX_CONNECTIONS=1, queue next unit's AllGather (deferred split-out,
-            # 0 HoL blocker) and idx+2's single-kernel copy-in BEFORE unit's CUDA graph so AG + copy-in
-            # co-issue concurrently with unit.fwd_graph.replay().
+            # 0 HoL blocker) before unit's CUDA graph so AG co-issues with unit.fwd_graph.replay(),
+            # and queue idx+2's copy-in AFTER replay enqueue so it never collides on HBM with unit's split-out.
             if idx + 1 < n_units:
                 nxt = units[idx + 1]
                 nxt.group._training_state = TrainingState.FORWARD
                 nxt.group.unshard(async_op=False)
-            if idx + 2 < n_units:
-                prepare_fsdp2_copy_in(units[idx + 2].group)
             h = _UnitGraphAutogradFn.apply(h, unit, bwd_state)
+            if idx + 2 < n_units:
+                prep_fn = getattr(units[idx + 2].group, "_halo_prepare_copy_in", None)
+                if prep_fn is not None:
+                    prep_fn()
             unit.group._training_state = TrainingState.IDLE
         self._in_flight_out = weakref.ref(h)
         return h

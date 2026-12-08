@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.families.gemma4_cudagraph import register_
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import (
     Gemma4DualPipeFFNFunction,
     can_use_gemma4_dualpipe,
+    dualpipe_split_combine_context,
     warm_gemma4_dualpipe_kernels,
 )
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
@@ -117,7 +118,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
         h_moe_flat: torch.Tensor,
         top_k_weights: torch.Tensor,
         top_k_index: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        *,
+        split_combine: bool = False,
+    ) -> tuple[torch.Tensor, ...] | None:
         """Run 4-collective DualPipe overlap for Dense MLP + EP=2 MoE when eligible; else return ``None``."""
         if not can_use_gemma4_dualpipe(layer, h_mlp_flat, h_moe_flat):
             return None
@@ -137,21 +140,22 @@ class EPGemma4MoELayer(EPMoELayerBase):
             inv_grad_divisor = 1.0 / divisor
         else:
             inv_grad_divisor = 1.0
-        return Gemma4DualPipeFFNFunction.apply(
-            h_mlp_flat,
-            h_moe_flat,
-            top_k_weights,
-            layer.mlp.gate_proj.weight,
-            layer.mlp.up_proj.weight,
-            layer.mlp.down_proj.weight,
-            self.gate_up_proj,
-            self.down_proj,
-            top_k_index,
-            self.dispatcher.backend,
-            self.experts_per_rank,
-            self._fused_glu_mul,
-            inv_grad_divisor,
-        )
+        with dualpipe_split_combine_context(split_combine):
+            return Gemma4DualPipeFFNFunction.apply(
+                h_mlp_flat,
+                h_moe_flat,
+                top_k_weights,
+                layer.mlp.gate_proj.weight,
+                layer.mlp.up_proj.weight,
+                layer.mlp.down_proj.weight,
+                self.gate_up_proj,
+                self.down_proj,
+                top_k_index,
+                self.dispatcher.backend,
+                self.experts_per_rank,
+                self._fused_glu_mul,
+                inv_grad_divisor,
+            )
 
     def forward(  # type: ignore[override]
         self,

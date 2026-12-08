@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.distributed.expert_parallel.families.gemma4_dualpipe import dualpipe_split_combine_context
 from halo.env import env_flag
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.gemma4_ptx_ops import (
@@ -345,8 +344,9 @@ def _patch_gemma4_decoder_layer() -> bool:
                         top_k_weights = top_k_weights * atomic_free_index_1d(self.router.per_expert_scale, top_k_index)
                     else:
                         top_k_weights = top_k_weights * self.router.per_expert_scale[top_k_index]
-                with dualpipe_split_combine_context(use_split_post):
-                    dualpipe_out = run_dualpipe(self, h_mlp_flat, h_moe_flat, top_k_weights, top_k_index)
+                dualpipe_out = run_dualpipe(
+                    self, h_mlp_flat, h_moe_flat, top_k_weights, top_k_index, split_combine=use_split_post
+                )
                 if dualpipe_out is not None:
                     mlp_out = dualpipe_out[0].reshape(bs_shape)
                     moe_out = dualpipe_out[1].reshape(bs_shape)
@@ -358,10 +358,14 @@ def _patch_gemma4_decoder_layer() -> bool:
                 h_mlp = self.pre_feedforward_layernorm(residual_mid)
                 _, top_k_weights, top_k_index = self.router(residual_flat)
                 h_moe_flat = self.pre_feedforward_layernorm_2(residual_flat)
-                with dualpipe_split_combine_context(use_split_post):
-                    dualpipe_out = run_dualpipe(
-                        self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
-                    )
+                dualpipe_out = run_dualpipe(
+                    self,
+                    h_mlp.reshape(-1, hidden_dim),
+                    h_moe_flat,
+                    top_k_weights,
+                    top_k_index,
+                    split_combine=use_split_post,
+                )
                 if dualpipe_out is not None:
                     mlp_out = dualpipe_out[0].reshape(bs_shape)
                     moe_out = dualpipe_out[1].reshape(bs_shape)

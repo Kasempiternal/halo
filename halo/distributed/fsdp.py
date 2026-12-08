@@ -1379,6 +1379,7 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
     group.unshard = fast_unshard
     group.wait_for_unshard = fast_wait_for_unshard
     group.post_backward = fast_post_backward
+    group._halo_prepare_copy_in = lambda g=group: prepare_fsdp2_copy_in(g)
     group._halo_fast_collectives_installed = True
 
 
@@ -1450,6 +1451,7 @@ def prefetch_fsdp2_root(model: nn.Module) -> bool:
     # 4. Overlap Unit 1's 1-launch copy-in (copy_in_stream) behind Unit 0 AG, then unpack Unit 0 on ag_stream
     #    while CPU runs logging/dataloader/BatchRecorder.
     for ahead_state, ahead_group in multi_ahead:
+        next_unit_group = None
         for next_state in getattr(ahead_state, "_states_to_forward_prefetch", ()):
             next_group = getattr(next_state, "_fsdp_param_group", None)
             if (
@@ -1461,8 +1463,11 @@ def prefetch_fsdp2_root(model: nn.Module) -> bool:
                 and len(next_group.fsdp_params) > 1
             ):
                 prepare_fsdp2_copy_in(next_group)
+                next_unit_group = next_group
                 break
         _queue_async_split_out(ahead_group)
+        if next_unit_group is not None:
+            FSDPParamGroup._prefetch_unshard(next_unit_group, "forward")
     return True
 
 
@@ -1475,9 +1480,7 @@ def cancel_fsdp2_root_prefetch(model: nn.Module) -> None:
     for ahead_state in getattr(state, "_states_to_forward_prefetch", ()):
         groups.append(getattr(ahead_state, "_fsdp_param_group", None))
         for next_state in getattr(ahead_state, "_states_to_forward_prefetch", ()):
-            next_group = getattr(next_state, "_fsdp_param_group", None)
-            if next_group is not None:
-                next_group._halo_copy_in_state = None
+            groups.append(getattr(next_state, "_fsdp_param_group", None))
     for group in groups:
         if group is None:
             continue
