@@ -47,8 +47,6 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
-# Drop the redundant fp32 probability copy once fp32 scores reach 256 MiB (64M elements).
-_FP32_PROBS_MAX_ELEMS = 64 * 1024 * 1024
 # Token-budget cap for MHA-expanded FA3 backward temp buffers (keeps very long sequences memory-flat).
 _FA3_MHA_MAX_TOKENS = 8192
 
@@ -228,7 +226,11 @@ def _cached_flash_sliding_varlen_fn(preferred: str = "auto") -> tuple | None:
     return None
 
 
-def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None, total_tokens: int | None = None) -> tuple | None:
+def _resolve_flash_sliding_varlen_fn(
+    seq_len: int | None = None,
+    total_tokens: int | None = None,
+    sliding_window: int | None = None,
+) -> tuple | None:
     raw = (env_str("HALO_FLASH_SLIDING") or "").strip().lower()
     if raw in ("fa2", "2"):
         return _cached_flash_sliding_varlen_fn("fa2")
@@ -236,11 +238,17 @@ def _resolve_flash_sliding_varlen_fn(seq_len: int | None = None, total_tokens: i
         return _cached_flash_sliding_varlen_fn("fa3")
     if not raw:
         min_tokens = env_non_negative_int("HALO_FLASH_SLIDING_MIN_TOKENS", 2048)
-        if is_hopper_gpu() and (
-            (seq_len is not None and seq_len >= 8192)
-            or (total_tokens is not None and total_tokens >= min_tokens)
-        ):
-            return _cached_flash_sliding_varlen_fn("fa3")
+        if is_hopper_gpu():
+            if sliding_window is not None and sliding_window > 0 and seq_len is not None:
+                if (seq_len >= 8 * sliding_window) or (
+                    seq_len <= 2 * sliding_window and total_tokens is not None and total_tokens >= min_tokens
+                ):
+                    return _cached_flash_sliding_varlen_fn("fa3")
+                return None
+            if (seq_len is not None and seq_len >= 8192) or (
+                total_tokens is not None and total_tokens >= min_tokens
+            ):
+                return _cached_flash_sliding_varlen_fn("fa3")
         return None
     if not env_flag("HALO_FLASH_SLIDING", False):
         return None
@@ -573,8 +581,8 @@ class _ExactEffFwdFA3BwdAttention(torch.autograd.Function):
         return dq, dk, dv, None, None
 
 
-class _CudnnFwdFA3BwdAttention(torch.autograd.Function):
-    """cuDNN causal forward paired with Hopper FA3 backward."""
+class _ExactFlexFwdFA3BwdAttention(torch.autograd.Function):
+    """Bit-exact compiled FlexAttention forward paired with Hopper WGMMA FA3 sliding-window backward."""
 
     @staticmethod
     def forward(
@@ -582,49 +590,56 @@ class _CudnnFwdFA3BwdAttention(torch.autograd.Function):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        block_mask: BlockMask,
         scale: float,
+        sliding_window: int,
+        kernel_options: dict | None,
         fa3_bwd,
     ) -> torch.Tensor:
         q, k, v = to_autocast_dtype(query, key, value)
-        q_bshd = q.transpose(1, 2).contiguous()
-        k_bshd = k.transpose(1, 2).contiguous()
-        v_bshd = v.transpose(1, 2).contiguous()
-        with torch.autocast(q.device.type, enabled=False):
-            out, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
-                q_bshd.transpose(1, 2),
-                k_bshd.transpose(1, 2),
-                v_bshd.transpose(1, 2),
-                None,
-                True,
-                0.0,
-                True,
-                False,
+        q_in = q if q.stride(-1) == 1 else q.contiguous()
+        k_in = k if k.stride(-1) == 1 else k.contiguous()
+        v_in = v if v.stride(-1) == 1 else v.contiguous()
+        with torch.no_grad(), torch.autocast(q.device.type, enabled=False):
+            out, lse = _compiled_flex(
+                q_in,
+                k_in,
+                v_in,
+                block_mask=block_mask,
                 scale=scale,
+                enable_gqa=q.shape[1] != k.shape[1],
+                kernel_options=kernel_options,
+                return_lse=True,
             )
-        out_t = out.transpose(1, 2)
-        out_bshd = out_t if out_t.is_contiguous() else out_t.contiguous()
-        lse_3d = (lse.squeeze(-1) if lse.ndim == 4 else lse).contiguous()
-        ctx.save_for_backward(q_bshd, k_bshd, v_bshd, out_bshd, lse_3d)
+        out_bshd = transpose_bhsd_to_bshd(out)
+        ctx.save_for_backward(q_in, k_in, v_in, out_bshd, lse.contiguous())
         ctx.scale = float(scale)
+        ctx.sliding_window = int(sliding_window)
         ctx.fa3_bwd = fa3_bwd
         ctx.in_dtypes = (query.dtype, key.dtype, value.dtype)
         return out_bshd
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        q_bshd, k_bshd, v_bshd, out_bshd, lse_3d = ctx.saved_tensors
+        q, k, v, out_bshd, lse = ctx.saved_tensors
+        q_t = q.transpose(1, 2) if q.stride(-1) == 1 else q.transpose(1, 2).contiguous()
+        k_t = k.transpose(1, 2) if k.stride(-1) == 1 else k.transpose(1, 2).contiguous()
+        v_t = v.transpose(1, 2) if v.stride(-1) == 1 else v.transpose(1, 2).contiguous()
         dq, dk, dv = _fa3_bwd_dispatch(
             ctx,
             grad_out,
-            q_bshd,
-            k_bshd,
-            v_bshd,
+            q_t,
+            k_t,
+            v_t,
             out_bshd,
-            lse_3d,
-            -1,
+            lse,
+            ctx.sliding_window - 1,
             use_mha_bwd=env_flag("HALO_FA3_MHA_BWD", True),
+            q_bhsd=q,
+            k_bhsd=k,
+            v_bhsd=v,
         )
-        return dq, dk, dv, None, None
+        return dq, dk, dv, None, None, None, None, None
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -737,17 +752,10 @@ def _matmul_global_attention(
         sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "full").strip().lower()
         if sm_mode == "bwd":
             return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=True)
-        if sm_mode == "full_fp32":
+        if sm_mode in ("bf16", "full_bf16"):
+            return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=False, exact_fwd=False)
+        if sm_mode in ("1", "true", "yes", "on", "full", "full_fp32"):
             return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=False)
-        if sm_mode in ("1", "true", "yes", "on", "full"):
-            save_fp32 = not (
-                is_hopper_gpu()
-                and query.dtype == torch.bfloat16
-                and (batch * heads * q_len * q_len) >= _FP32_PROBS_MAX_ELEMS
-            )
-            return fused_causal_matmul_global_attention(
-                query, key, value, scaling, save_fp32=save_fp32, exact_fwd=False
-            )
     if causal:
         key, value = key[:, :, :q_len], value[:, :, :q_len]
     kv_len = key.shape[-2]
@@ -996,7 +1004,9 @@ def flex_sliding_attention(
         and query.dtype in (torch.bfloat16, torch.float16)
         and query.shape[-2] == key.shape[-2]
     ):
-        resolved = _resolve_flash_sliding_varlen_fn(query.shape[-2], query.shape[0] * query.shape[-2])
+        resolved = _resolve_flash_sliding_varlen_fn(
+            query.shape[-2], query.shape[0] * query.shape[-2], sliding_window
+        )
         if resolved is not None:
             dense_fn = resolved[1] if len(resolved) == 3 else None
             if attention_mask is None or bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False)):
@@ -1015,6 +1025,28 @@ def flex_sliding_attention(
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
             shared_mask = bool(getattr(attention_mask, BLOCK_MASKS_SHARED_ATTR, False))
+            if (
+                (shared_mask or len(block_masks) == 1)
+                and bool(getattr(attention_mask, STATIC_SLIDING_CAUSAL_ATTR, False))
+                and sliding_window is not None
+                and sliding_window > 0
+                and query.shape[-2] == key.shape[-2]
+                and _pad_to_tile(query.shape[-2]) == 0
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
+                and torch.is_grad_enabled()
+                and any(t.requires_grad for t in (query, key, value))
+                and not torch.are_deterministic_algorithms_enabled()
+                and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
+                and (fa3_bwd := _cached_fa3_backward_fn()) is not None
+            ):
+                kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
+                return (
+                    _ExactFlexFwdFA3BwdAttention.apply(
+                        query, key, value, block_masks[0], scale, sliding_window, kopts, fa3_bwd
+                    ),
+                    None,
+                )
             return _block_sparse_attention(query, key, value, block_masks, scaling, shared_mask=shared_mask), None
     if (
         eligible
@@ -1032,8 +1064,6 @@ def flex_sliding_attention(
         and env_flag("HALO_EXACT_FWD_FA3_BWD", True)
         and (fa3_bwd := _cached_fa3_backward_fn()) is not None
     ):
-        if env_flag("HALO_CUDNN_SLIDING_1K", False):
-            return _CudnnFwdFA3BwdAttention.apply(query, key, value, scale, fa3_bwd), None
         return _ExactEffFwdFA3BwdAttention.apply(query, key, value, scale, fa3_bwd), None
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):
         documents = causal_documents(attention_mask)
@@ -1144,18 +1174,32 @@ def warm_exact_fwd_fa3_bwd_kernels(
         or (fa3_bwd := _cached_fa3_backward_fn()) is None
     ):
         return
+    kopts = _SM90_SLIDING_KERNEL_OPTIONS if env_flag("HALO_FLEX_TMA", True) else None
     for call in sorted(flex_attention_calls(model), key=str):
         if not (call.head_dim == call.v_head_dim <= FLASH_MAX_HEAD_DIM and call.window):
             continue
+        # Avoid Q_tiles == heads (e.g. 2048/128 == 16) so Dynamo does not specialize Q_tiles == H.
+        w_seq = max(call.window, FLEX_TILE) * 2 + FLEX_TILE
+        pos_w = torch.arange(w_seq, device=device, dtype=torch.int32)
+        bm_w = interval_block_mask(torch.clamp(pos_w - (call.window - 1), min=0), pos_w, w_seq)
         w_scale = call.head_dim**-0.5 if call.scaling is None else float(call.scaling)
+        for b_warm in (1, 2):
+            qw = torch.zeros(
+                (b_warm, w_seq, call.heads, call.head_dim), device=device, dtype=dtype, requires_grad=True
+            ).transpose(1, 2)
+            kw = torch.zeros(
+                (b_warm, w_seq, call.kv_heads, call.head_dim), device=device, dtype=dtype, requires_grad=True
+            ).transpose(1, 2)
+            vw = torch.zeros(
+                (b_warm, w_seq, call.kv_heads, call.v_head_dim), device=device, dtype=dtype, requires_grad=True
+            ).transpose(1, 2)
+            ow = _ExactFlexFwdFA3BwdAttention.apply(qw, kw, vw, bm_w, w_scale, call.window, kopts, fa3_bwd)
+            ow.sum().backward()
         qe = torch.zeros((1, call.heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
         ke = torch.zeros((1, call.kv_heads, FLEX_TILE, call.head_dim), device=device, dtype=dtype, requires_grad=True)
         ve = torch.zeros((1, call.kv_heads, FLEX_TILE, call.v_head_dim), device=device, dtype=dtype, requires_grad=True)
         oe = _ExactEffFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
         oe.sum().backward()
-        if env_flag("HALO_CUDNN_SLIDING_1K", False):
-            oc = _CudnnFwdFA3BwdAttention.apply(qe, ke, ve, w_scale, fa3_bwd)
-            oc.sum().backward()
         if is_hopper_gpu() and call.head_dim == 256 and call.heads == call.kv_heads * 2:
             warm_attention_layout_kernels(
                 device=device, dtype=dtype, head_dims=(256,), group=2, kv_heads=call.kv_heads
