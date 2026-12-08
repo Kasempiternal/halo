@@ -9,12 +9,15 @@ import torch
 import torch.nn as nn
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.distributed.expert_parallel.families.gemma4_dualpipe import dualpipe_split_combine_context
 from halo.env import env_flag
+from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.gemma4_ptx_ops import (
     gemma4_dual_post_ffn_norms_add,
     gemma4_parallel_pre_ffn_norms,
     gemma4_post_attn_parallel_pre_ffn,
     gemma4_post_ffn_residual_scale,
+    gemma4_post_ffn_residual_scale_add,
     warm_gemma4_ptx_ops,
 )
 from halo.kernels.gemma4_qkv_norm_rope import (
@@ -237,6 +240,19 @@ def _can_use_post_ffn_residual_scale(
     return True, eps_dual
 
 
+def _can_use_post_ffn_residual_scale_add(layer: nn.Module, residual_mid: torch.Tensor) -> tuple[bool, float]:
+    """Whether layer can consume split ``(moe_local, moe_peer)`` directly via ``gemma4_post_ffn_residual_scale_add``."""
+    if residual_mid.shape[-1] != 2816:
+        return False, 0.0
+    ok_post, eps_post = _can_use_post_ffn_residual_scale(layer, residual_mid, residual_mid, residual_mid)
+    if not ok_post:
+        return False, 0.0
+    cuda_ext = get_gemma4_cuda_ext()
+    if cuda_ext is None or not hasattr(cuda_ext, "post_ffn_res_scale_add_exact"):
+        return False, 0.0
+    return True, eps_post
+
+
 def _patch_gemma4_decoder_layer() -> bool:
     layer_cls = getattr(modeling_gemma4, "Gemma4TextDecoderLayer", None)
     if layer_cls is None:
@@ -307,6 +323,8 @@ def _patch_gemma4_decoder_layer() -> bool:
                         norm_eps,
                         self.router.scalar_root_size,
                     )
+            moe_peer = None
+            use_split_post, post_eps_split = _can_use_post_ffn_residual_scale_add(self, residual_mid)
             if use_parallel_norms:
                 expert_scores = self.router.proj(h_router_in)
                 if env_flag("HALO_GEMMA4_FUSED_ROUTER", True) and can_use_fused_gemma4_router(
@@ -327,10 +345,12 @@ def _patch_gemma4_decoder_layer() -> bool:
                         top_k_weights = top_k_weights * atomic_free_index_1d(self.router.per_expert_scale, top_k_index)
                     else:
                         top_k_weights = top_k_weights * self.router.per_expert_scale[top_k_index]
-                dualpipe_out = run_dualpipe(self, h_mlp_flat, h_moe_flat, top_k_weights, top_k_index)
+                with dualpipe_split_combine_context(use_split_post):
+                    dualpipe_out = run_dualpipe(self, h_mlp_flat, h_moe_flat, top_k_weights, top_k_index)
                 if dualpipe_out is not None:
                     mlp_out = dualpipe_out[0].reshape(bs_shape)
                     moe_out = dualpipe_out[1].reshape(bs_shape)
+                    moe_peer = dualpipe_out[2].reshape(bs_shape) if len(dualpipe_out) == 3 else None
                 else:
                     mlp_out = self.mlp(h_mlp_flat.reshape(bs_shape))
                     moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
@@ -338,16 +358,30 @@ def _patch_gemma4_decoder_layer() -> bool:
                 h_mlp = self.pre_feedforward_layernorm(residual_mid)
                 _, top_k_weights, top_k_index = self.router(residual_flat)
                 h_moe_flat = self.pre_feedforward_layernorm_2(residual_flat)
-                dualpipe_out = run_dualpipe(
-                    self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
-                )
+                with dualpipe_split_combine_context(use_split_post):
+                    dualpipe_out = run_dualpipe(
+                        self, h_mlp.reshape(-1, hidden_dim), h_moe_flat, top_k_weights, top_k_index
+                    )
                 if dualpipe_out is not None:
                     mlp_out = dualpipe_out[0].reshape(bs_shape)
                     moe_out = dualpipe_out[1].reshape(bs_shape)
+                    moe_peer = dualpipe_out[2].reshape(bs_shape) if len(dualpipe_out) == 3 else None
                 else:
                     mlp_out = self.mlp(h_mlp)
                     moe_out = self.experts(h_moe_flat, top_k_index, top_k_weights).reshape(bs_shape)
 
+            if moe_peer is not None:
+                return gemma4_post_ffn_residual_scale_add(
+                    mlp_out,
+                    moe_out,
+                    moe_peer,
+                    residual_mid,
+                    self.post_feedforward_layernorm_1.weight,
+                    self.post_feedforward_layernorm_2.weight,
+                    self.post_feedforward_layernorm.weight,
+                    self.layer_scalar,
+                    post_eps_split,
+                )
             use_full_post, post_eps = _can_use_post_ffn_residual_scale(self, mlp_out, moe_out, residual_mid)
             if use_full_post:
                 return gemma4_post_ffn_residual_scale(

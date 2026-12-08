@@ -226,30 +226,30 @@ _SM90_DENSE_TABLE: dict[tuple[str, int, int], tuple[tuple[int, _DenseSpec | None
     # Forward NT: [M, K] @ W.T ([N, K] row-major)
     ("nt", 2112, 2816): ((2560, None), (1 << 30, (128, 192, 2, 1, True, False, 8))),
     ("nt", 2816, 2112): ((2560, None), (5120, (128, 192, 2, 1, True, False, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    ("nt", 4096, 2816): ((2560, (128, 256, 2, 1, False, False, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    ("nt", 2048, 2816): ((2560, (128, 128, 2, 1, True, False, 8)), (5120, (128, 128, 1, 2, True, False, 8)), (1 << 30, (256, 192, 1, 2, False, True, 8))),
+    ("nt", 4096, 2816): ((2560, (128, 256, 2, 1, False, False, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 192, 2, 1, True, True, 8))),
+    ("nt", 2048, 2816): ((2560, (128, 128, 2, 1, True, False, 8)), (5120, (128, 128, 1, 2, True, False, 8)), (1 << 30, (192, 128, 1, 2, True, False, 8))),
     ("nt", 2816, 4096): ((2560, (128, 192, 2, 1, True, False, 8)), (5120, (256, 192, 1, 2, False, False, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    ("nt", 8192, 2816): ((1536, (128, 256, 1, 2, False, True, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 160, 1, 1, True, False, 8))),
+    ("nt", 8192, 2816): ((1536, (128, 256, 1, 2, False, True, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 176, 2, 1, True, True, 2))),
     ("nt", 1024, 2816): ((5120, (128, 128, 2, 1, True, False, 8)), (1 << 30, (128, 192, 1, 2, True, True, 8))),
-    ("nt", 2816, 8192): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (128, 176, 2, 1, True, False, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    # Backward dX NN: [M, K] @ W ([K, N] row-major)
+    ("nt", 2816, 8192): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (128, 176, 2, 1, True, False, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 256, 2, 1, False, True, 1))),
+    # Backward dX NN: [M, K] @ W ([K, N] row-major); add_in_place uses SM90 TMA add_to_output=True
     ("nn", 2112, 2816): ((2560, None), (1 << 30, (128, 192, 2, 1, True, False, 8))),
-    ("nn", 2816, 2112): ((2560, None), (5120, (192, 128, 1, 2, True, False, 8)), (1 << 30, (128, 128, 2, 1, True, False, 8))),
+    ("nn", 2816, 2112): ((2560, None), (5120, (128, 176, 1, 2, True, True, 1)), (1 << 30, (128, 208, 1, 2, True, True, 1))),
     ("nn", 4096, 2816): ((2560, (128, 256, 2, 1, False, False, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (256, 192, 1, 2, False, False, 4))),
-    ("nn", 2816, 4096): ((5120, (128, 192, 2, 1, True, False, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    ("nn", 2816, 2048): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (192, 128, 1, 2, True, False, 8)), (5120, (128, 128, 2, 1, True, True, 2)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
-    ("nn", 8192, 2816): ((1536, (128, 256, 1, 2, False, True, 8)), (1 << 30, (256, 128, 1, 2, False, False, 8))),
+    ("nn", 2816, 4096): ((5120, (128, 192, 2, 1, True, False, 8)), (1 << 30, (128, 256, 2, 1, False, True, 8))),
+    ("nn", 2816, 2048): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (192, 128, 1, 2, True, False, 8)), (5120, (128, 176, 1, 2, True, True, 1)), (1 << 30, (128, 208, 1, 2, True, True, 1))),
+    ("nn", 8192, 2816): ((1536, (128, 256, 1, 2, False, True, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 176, 2, 1, True, True, 8))),
     ("nn", 2816, 8192): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (128, 176, 1, 2, True, True, 8)), (5120, (256, 128, 1, 2, False, False, 8)), (1 << 30, (128, 256, 1, 1, False, True, 8))),
-    ("nn", 2816, 1024): ((1536, (128, 192, 1, 2, True, False, 8)), (2560, (192, 128, 2, 1, True, False, 8)), (5120, (128, 128, 2, 1, True, False, 8)), (1 << 30, (128, 128, 1, 2, True, False, 8))),
+    ("nn", 2816, 1024): ((1536, (128, 192, 1, 2, True, False, 8)), (2560, (192, 128, 2, 1, True, False, 8)), (5120, (128, 192, 2, 1, True, True, 1)), (1 << 30, (128, 128, 2, 1, True, True, 1))),
     # Backward dW TN: A.T @ B ([K, M].T @ [K, N] -> [M, N]) keyed by (m_dim, n_dim) with token axis k_dim
-    ("tn", 2816, 2112): ((5120, (192, 128, 1, 2, True, True, 8)), (1 << 30, (256, 192, 1, 2, False, False, 8))),
-    ("tn", 2112, 2816): ((5120, (192, 128, 1, 2, True, False, 8)), (1 << 30, (256, 192, 1, 2, False, True, 8))),
+    ("tn", 2816, 2112): ((5120, (192, 128, 1, 2, True, True, 8)), (1 << 30, (256, 176, 1, 2, False, False, 4))),
+    ("tn", 2112, 2816): ((5120, (192, 128, 1, 2, True, False, 8)), (1 << 30, (256, 176, 1, 2, False, True, 4))),
     ("tn", 4096, 2816): ((5120, (128, 192, 2, 1, True, False, 8)), (1 << 30, (256, 128, 1, 2, False, True, 8))),
     ("tn", 2048, 2816): ((1536, (192, 128, 1, 2, True, False, 8)), (2560, (192, 128, 1, 2, True, True, 8)), (5120, (128, 128, 1, 2, True, True, 8)), (1 << 30, (256, 192, 2, 1, False, False, 8))),
     ("tn", 2816, 4096): ((1536, (128, 192, 2, 1, True, True, 8)), (2560, (128, 192, 1, 2, True, False, 8)), (5120, (256, 176, 1, 2, False, True, 8)), (1 << 30, (256, 128, 1, 2, False, True, 8))),
-    ("tn", 8192, 2816): ((1536, (128, 128, 2, 1, True, True, 8)), (2560, (128, 128, 1, 2, True, False, 8)), (5120, (128, 128, 1, 2, True, False, 2)), (1 << 30, (128, 128, 1, 2, True, False, 4))),
+    ("tn", 8192, 2816): ((1536, (128, 128, 2, 1, True, True, 8)), (2560, (128, 128, 1, 2, True, False, 8)), (5120, (128, 128, 1, 2, True, False, 2)), (1 << 30, (256, 176, 1, 2, False, False, 2))),
     ("tn", 1024, 2816): ((1536, (128, 192, 2, 1, True, False, 8)), (2560, (128, 192, 1, 2, True, False, 8)), (5120, (128, 192, 1, 2, True, True, 2)), (1 << 30, (128, 192, 2, 1, True, False, 8))),
-    ("tn", 2816, 8192): ((5120, (128, 128, 1, 2, True, True, 8)), (1 << 30, (256, 128, 1, 2, False, True, 8))),
+    ("tn", 2816, 8192): ((5120, (128, 128, 1, 2, True, True, 8)), (1 << 30, (256, 176, 1, 2, False, True, 2))),
 }
 
 
@@ -286,14 +286,12 @@ def _run_direct_dense_gemm(
 ) -> None:
     """Launch ``qgemm.gemm`` directly with ``tile_count_semaphore=None`` (0 memsets, 0 helper kernels)."""
     tm, tn, cm, cn, pp, sab, swz = spec
-    c_mn = d_mn if add_in_place else None
-    beta = 1.0 if add_in_place else 0.0
     if sab:
         qgemm_mod.gemm(
             b_nk,
             a_mk,
             d_mn.t(),
-            c_mn.t() if c_mn is not None else None,
+            None,
             None,
             tile_M=tm,
             tile_N=tn,
@@ -304,15 +302,15 @@ def _run_direct_dense_gemm(
             is_dynamic_persistent=False,
             max_swizzle_size=swz,
             alpha=1.0,
-            beta=beta,
-            add_to_output=False,
+            beta=0.0,
+            add_to_output=add_in_place,
         )
     else:
         qgemm_mod.gemm(
             a_mk,
             b_nk,
             d_mn,
-            c_mn,
+            None,
             None,
             tile_M=tm,
             tile_N=tn,
@@ -323,8 +321,8 @@ def _run_direct_dense_gemm(
             is_dynamic_persistent=False,
             max_swizzle_size=swz,
             alpha=1.0,
-            beta=beta,
-            add_to_output=False,
+            beta=0.0,
+            add_to_output=add_in_place,
         )
 
 
@@ -397,12 +395,6 @@ def quack_dense_matmul_nn(
             assert out is not None
             return torch.addmm(out, a, b, out=out)
         return torch.mm(a, b, out=out) if out is not None else torch.mm(a, b)
-
-    # On M > 5120, keep direct zero-memset Quack for Dense MLP d_in (128x128_pp_2x1 beats cuBLAS addmm),
-    # and use cuBLAS addmm beta=1.0 for wider QKV projections where cooperative 256x128 epilogue is slower.
-    if add_in_place and m_dim > 5120 and not (n_dim == 2816 and k_dim == 2112):
-        assert out is not None
-        return torch.addmm(out, a, b, out=out)
 
     loaded = _load_quack()
     spec = _select_sm90_dense_spec("nn", m_dim, n_dim, k_dim) if loaded is not None else None
@@ -533,18 +525,10 @@ class _QuackFusedQKVLinearFn(torch.autograd.Function):
 
         dx = None
         if need_x:
-            m_dim = x2d.shape[0]
-            if m_dim > 5120:
-                dx2d = torch.empty_like(x2d)
-                torch.mm(gq2d, w_q, out=dx2d)
-                torch.addmm(dx2d, gk2d, w_k, out=dx2d)
-                if gv2d is not None and w_v is not None:
-                    torch.addmm(dx2d, gv2d, w_v, out=dx2d)
-            else:
-                dx2d = quack_dense_matmul_nn(gq2d, w_q)
-                quack_dense_matmul_nn(gk2d, w_k, out=dx2d, add_in_place=True)
-                if gv2d is not None and w_v is not None:
-                    quack_dense_matmul_nn(gv2d, w_v, out=dx2d, add_in_place=True)
+            dx2d = quack_dense_matmul_nn(gq2d, w_q)
+            quack_dense_matmul_nn(gk2d, w_k, out=dx2d, add_in_place=True)
+            if gv2d is not None and w_v is not None:
+                quack_dense_matmul_nn(gv2d, w_v, out=dx2d, add_in_place=True)
             dx = dx2d.view(ctx.x_shape)
 
         dw_q = quack_dense_wgrad_tn(gq2d, x2d) if need_wq else None
@@ -894,32 +878,36 @@ def warm_quack_attention_dense_kernels(device: torch.device, dtype: torch.dtype)
     out_2d = torch.empty((16, 64), device=device, dtype=dtype)
     out_sq = torch.empty((64, 64), device=device, dtype=dtype)
 
-    nt_specs: set[_DenseSpec] = set()
-    nn_specs: set[_DenseSpec] = set()
-    nn_add_specs: set[_DenseSpec] = set()
-    tn_specs: set[_DenseSpec] = set()
+    nt_specs: dict[tuple, _DenseSpec] = {}
+    nn_specs: dict[tuple, _DenseSpec] = {}
+    nn_add_specs: dict[tuple, _DenseSpec] = {}
+    tn_specs: dict[tuple, _DenseSpec] = {}
     attn_nt = ((4096, 2816), (2048, 2816), (2816, 4096), (8192, 2816), (1024, 2816), (2816, 8192))
+    attn_nn = ((4096, 2816), (2816, 4096), (8192, 2816), (2816, 8192))
     attn_nn_add = ((2816, 2048), (2816, 1024))
     for m_b in (1024, 2048, 4096, 6144):
         for n_d, k_d in attn_nt:
             s_nt = _select_sm90_dense_spec("nt", m_b, n_d, k_d)
             if s_nt is not None:
-                nt_specs.add(s_nt)
-            s_nn = _select_sm90_dense_spec("nn", m_b, n_d, k_d)
-            if s_nn is not None:
-                nn_specs.add(s_nn)
-                if m_b <= 4096 and (n_d, k_d) in attn_nn_add:
-                    nn_add_specs.add(s_nn)
+                nt_specs.setdefault(s_nt[:6], s_nt)
             s_tn = _select_sm90_dense_spec("tn", n_d, k_d, m_b)
             if s_tn is not None:
-                tn_specs.add(s_tn)
-    for spec in sorted(nt_specs):
+                tn_specs.setdefault(s_tn[:6], s_tn)
+        for n_d, k_d in attn_nn:
+            s_nn = _select_sm90_dense_spec("nn", m_b, n_d, k_d)
+            if s_nn is not None:
+                nn_specs.setdefault(s_nn[:6], s_nn)
+        for n_d, k_d in attn_nn_add:
+            s_nn = _select_sm90_dense_spec("nn", m_b, n_d, k_d)
+            if s_nn is not None:
+                nn_add_specs.setdefault(s_nn[:6], s_nn)
+    for spec in sorted(nt_specs.values()):
         _run_direct_dense_gemm(qgemm_mod, a_rm, b_rm, out_2d, spec, add_in_place=False)
-    for spec in sorted(nn_specs):
+    for spec in sorted(nn_specs.values()):
         _run_direct_dense_gemm(qgemm_mod, a_rm, b_cm, out_2d, spec, add_in_place=False)
-    for spec in sorted(nn_add_specs):
+    for spec in sorted(nn_add_specs.values()):
         _run_direct_dense_gemm(qgemm_mod, a_rm, b_cm, out_2d, spec, add_in_place=True)
-    for spec in sorted(tn_specs):
+    for spec in sorted(tn_specs.values()):
         _run_direct_dense_gemm(qgemm_mod, b_cm, b_cm, out_sq, spec, add_in_place=False)
 
 
@@ -1017,30 +1005,30 @@ def warm_quack_grouped_mm_kernels(
         b_cm = torch.zeros((64, 64), device=device, dtype=dtype).t()
         o_2d = torch.empty((16, 64), device=device, dtype=dtype)
         o_sq = torch.empty((64, 64), device=device, dtype=dtype)
-        nt_s: set[_DenseSpec] = {(128, 192, 2, 1, True, False, 8)}
-        nn_s: set[_DenseSpec] = set()
-        nn_add_s: set[_DenseSpec] = set()
-        tn_s: set[_DenseSpec] = set()
+        nt_s: dict[tuple, _DenseSpec] = {(128, 192, 2, 1, True, False): (128, 192, 2, 1, True, False, 8)}
+        nn_s: dict[tuple, _DenseSpec] = {}
+        nn_add_s: dict[tuple, _DenseSpec] = {}
+        tn_s: dict[tuple, _DenseSpec] = {}
         for m_b in (1024, 2048, 4096, 6144):
             for n_d, k_d in ((mlp_w, mlp_h), (mlp_h, mlp_w)):
                 s_nt = _select_sm90_dense_spec("nt", m_b, n_d, k_d)
                 if s_nt is not None:
-                    nt_s.add(s_nt)
+                    nt_s.setdefault(s_nt[:6], s_nt)
                 s_nn = _select_sm90_dense_spec("nn", m_b, n_d, k_d)
                 if s_nn is not None:
-                    nn_s.add(s_nn)
+                    nn_s.setdefault(s_nn[:6], s_nn)
                     if n_d == mlp_h and k_d == mlp_w:
-                        nn_add_s.add(s_nn)
+                        nn_add_s.setdefault(s_nn[:6], s_nn)
                 s_tn = _select_sm90_dense_spec("tn", n_d, k_d, m_b)
                 if s_tn is not None:
-                    tn_s.add(s_tn)
-        for spec in sorted(nt_s):
+                    tn_s.setdefault(s_tn[:6], s_tn)
+        for spec in sorted(nt_s.values()):
             _run_direct_dense_gemm(qgemm_mod, a_rm, b_rm, o_2d, spec, add_in_place=False)
-        for spec in sorted(nn_s):
+        for spec in sorted(nn_s.values()):
             _run_direct_dense_gemm(qgemm_mod, a_rm, b_cm, o_2d, spec, add_in_place=False)
-        for spec in sorted(nn_add_s):
+        for spec in sorted(nn_add_s.values()):
             _run_direct_dense_gemm(qgemm_mod, a_rm, b_cm, o_2d, spec, add_in_place=True)
-        for spec in sorted(tn_s):
+        for spec in sorted(tn_s.values()):
             _run_direct_dense_gemm(qgemm_mod, b_cm, b_cm, o_sq, spec, add_in_place=False)
 
     # Warm EVERY pinned varlen-K sq_reduce_epi tile (including swap_ab=True and alpha=0.5) across all 4 buckets.

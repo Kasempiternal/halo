@@ -832,13 +832,18 @@ class SymmP2PAsyncCombine:
     my_local_half: torch.Tensor
     done_event: torch.cuda.Event
 
-    def wait(self) -> torch.Tensor:
+    def wait_split(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(my_local_half, peer_contrib)`` without launching the standalone bf16 add."""
         cur = torch.cuda.current_stream(self.arena.device)
         cur.wait_event(self.done_event)
         cap = self.arena.capacity
         peer_off = self.arena.peer * cap
         peer_contrib = self.arena.act_bufs[self.slot][peer_off : peer_off + self.n_local]
-        return self.my_local_half + peer_contrib
+        return self.my_local_half, peer_contrib
+
+    def wait(self) -> torch.Tensor:
+        local_half, peer_contrib = self.wait_split()
+        return local_half + peer_contrib
 
 
 @dataclass
