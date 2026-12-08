@@ -667,9 +667,10 @@ __global__ void router_post_topk_exact_kernel(
     float p = topk_p[off];
     int64_t idx = topk_idx[off];
     float sum_p = p;
-    sum_p += __shfl_xor_sync(0xffffffff, sum_p, 4);
-    sum_p += __shfl_xor_sync(0xffffffff, sum_p, 2);
-    sum_p += __shfl_xor_sync(0xffffffff, sum_p, 1);
+    const unsigned sub_mask = 0xffu << (threadIdx.x & 24);
+    sum_p += __shfl_xor_sync(sub_mask, sum_p, 4);
+    sum_p += __shfl_xor_sync(sub_mask, sum_p, 2);
+    sum_p += __shfl_xor_sync(sub_mask, sum_p, 1);
     float sc = __bfloat162float(per_expert_scale[idx]);
     topk_weights[off] = (p / sum_p) * sc;
     if (k == 0) inv_sum_out[row] = 1.0f / sum_p;
@@ -1729,7 +1730,7 @@ __global__ void __launch_bounds__(352, 4) rmsnorm_bwd_352_kernel(
         p0[1] = make_float4(acc_w[2].x, acc_w[2].y, acc_w[3].x, acc_w[3].y);
         if constexpr (COOP_REDUCE) {
             cg::this_grid().sync();
-            __shared__ float sm_red[512];
+            alignas(16) __shared__ float sm_red[512];
             coop_reduce_dw_2816(partial_dw, dw, nullptr, nullptr, nullptr, sm_red, n_ctas, 1);
         }
     }
@@ -3120,7 +3121,7 @@ def get_gemma4_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_gemma4_cuda_ops_v6",
+                name="halo_gemma4_cuda_ops_v7",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[

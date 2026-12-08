@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from halo.models.families import gemma4_cudagraph as cg_mod
+from halo.trainers import distributed_trainer as dt_mod
 from halo.trainers.distributed_trainer import _ensure_fast_model_train
 from halo.trainers.parallelism import grad_clipping as gc_mod
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
@@ -86,6 +88,60 @@ def test_triton_grad_norm_kill_switch(monkeypatch):
     monkeypatch.setenv("HALO_TRITON_GRAD_NORM", "0")
     assert float(gc_mod.local_grad_norm_sq([fake_shard], device=dev)) == 4.0
     assert called == []
+
+
+def test_log_cancels_prior_prefetch_when_on_log_requests_eval(monkeypatch):
+    cancelled: list[object] = []
+    monkeypatch.setattr(dt_mod, "cancel_fsdp2_root_prefetch", lambda m: cancelled.append(m))
+
+    class _Base:
+        def log(self, logs, start_time=None):
+            self.control.should_evaluate = True
+
+    class _Dummy(dt_mod.DistributedTrainerMixin, _Base):
+        def __init__(self):
+            self._fsdp_wrapped = True
+            self._pp_runner = None
+            self.model = object()
+            self.state = SimpleNamespace(global_step=1, max_steps=10)
+            self.control = SimpleNamespace(
+                should_evaluate=False,
+                should_save=False,
+                should_training_stop=False,
+                should_epoch_stop=False,
+            )
+            self.parallelism_config = SimpleNamespace(
+                data_parallel_size=2,
+                has_ep_group=False,
+                is_tp_mode=False,
+                is_cp_mode=False,
+                is_expert_tp_mode=False,
+                use_grouped_gemm=False,
+                tp_size=1,
+                cp_size=1,
+                ep_size=1,
+            )
+            self._ep_config = None
+
+        def _ep_layers(self):
+            return []
+
+        def _drain_token_counts(self):
+            pass
+
+        def _maybe_prefetch_fsdp2_root(self):
+            return False
+
+        def _top_level_model(self):
+            return self.model
+
+    dummy = _Dummy()
+    dummy.log({"loss": 1.0})
+    assert cancelled == [dummy.model]
+
+    cg_mod._pending_mask_check[0] = (lambda: None, 123, 4, None, None)
+    cg_mod.clear_pending_attention_mask_check()
+    assert not cg_mod._pending_mask_check
 
 
 if __name__ == "__main__":

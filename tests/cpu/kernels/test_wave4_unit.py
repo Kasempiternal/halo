@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
 from transformers.models.gemma4 import modeling_gemma4
 
+from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import capacity as cap_mod
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
 from halo.distributed.expert_parallel.deepep import ep2_allgather as ep2_mod
@@ -22,6 +24,7 @@ from halo.distributed.expert_parallel.families.gemma4_cudagraph import (
     register_gemma4_cudagraph_runner,
 )
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
+from halo.kernels import grad_norm as gn_mod
 from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.gemma4_ptx_ops import (
@@ -596,6 +599,32 @@ def test_wave12_13_router_post_ffn_grad_norm_and_world_metrics_layout():
     layout2, cols2, hdr_len2 = prep2
     assert wm.finish_sum_only_layout(layout2, [float(c) for c in cols2], hdr_len2) is None
     assert wm.flush() == {"extra": 5.0, "loss": 4.0}
+
+
+def test_grad_norm_weakref_eviction_and_chunk_cat_zero_dim_guard():
+    gn_mod.clear_precomputed_l2_norm_sq()
+    try:
+        t = torch.ones((4,), dtype=torch.float32)
+        key = gn_mod._tensor_key(t)
+        refs = {key: weakref.ref(t)}
+        assert gn_mod._entry_is_alive(refs)
+        t.add_(1.0)
+        assert not gn_mod._entry_is_alive(refs)
+
+        t2 = torch.ones((4,), dtype=torch.float32)
+        key2 = gn_mod._tensor_key(t2)
+        refs2 = {key2: weakref.ref(t2)}
+        gn_mod._precomputed_buckets[0] = [(refs2, torch.tensor(4.0))]
+        gn_mod._evict_overlapping_ptrs(0, {key2[0]})
+        assert 0 not in gn_mod._precomputed_buckets
+
+        del t2
+        assert not gn_mod._entry_is_alive(refs2)
+    finally:
+        gn_mod.clear_precomputed_l2_norm_sq()
+
+    empty_grad = torch.empty((0, 4), dtype=torch.bfloat16)
+    assert fsdp_mod._get_or_build_chunk_cat_plan(SimpleNamespace(device=torch.device("cpu")), [empty_grad], 2) is None
 
 
 if __name__ == "__main__":

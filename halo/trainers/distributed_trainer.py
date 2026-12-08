@@ -48,7 +48,10 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
-from halo.models.families.gemma4_cudagraph import prefetch_attention_mask_all_ones
+from halo.models.families.gemma4_cudagraph import (
+    clear_pending_attention_mask_check,
+    prefetch_attention_mask_all_ones,
+)
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -717,7 +720,6 @@ class DistributedTrainerMixin(
             for mode_metrics in self._metrics.values():
                 if "num_tokens" in mode_metrics:
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
-        prefetched = False
         control = getattr(self, "control", None)
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
@@ -726,9 +728,14 @@ class DistributedTrainerMixin(
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
             if self._can_prefetch_next_step(control):
-                prefetched = self._maybe_prefetch_fsdp2_root()
+                self._maybe_prefetch_fsdp2_root()
         super().log(logs, start_time)
-        if prefetched and not self._can_prefetch_next_step(control):
+        if (
+            not self._can_prefetch_next_step(control)
+            and self._fsdp_wrapped
+            and self._pp_runner is None
+            and getattr(self, "model", None) is not None
+        ):
             cancel_fsdp2_root_prefetch(self._top_level_model())
 
     def training_step(self, model, inputs, num_items_in_batch=None):
@@ -776,6 +783,7 @@ class DistributedTrainerMixin(
             raise
         finally:
             self._next_microstep_starts_window = is_last
+            clear_pending_attention_mask_check()
             end_fsdp2_step_modality_check()
         if is_last:
             free_retired_ep_buffers()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -23,7 +24,17 @@ _RUNNER_ATTR = "_halo_gemma4_cudagraph_runner"
 _runner_factory: Callable[[nn.Module], Any] | None = None
 _static_sliding_mask_cache: dict[tuple[int, int, int, int], torch.Tensor] = {}
 _mask_check_buffers: dict[int, list[Any]] = {}
-_pending_mask_check: dict[int, tuple[int, int, int, torch.cuda.Event, torch.Tensor]] = {}
+_pending_mask_check: dict[
+    int, tuple[weakref.ReferenceType[torch.Tensor], int, int, torch.cuda.Event, torch.Tensor]
+] = {}
+
+
+def clear_pending_attention_mask_check(device: torch.device | None = None) -> None:
+    """Drop any unconsumed prefetched attention-mask check."""
+    if device is None:
+        _pending_mask_check.clear()
+        return
+    _pending_mask_check.pop(device.index or 0, None)
 
 
 def prefetch_attention_mask_all_ones(attention_mask: torch.Tensor | None) -> None:
@@ -56,7 +67,7 @@ def prefetch_attention_mask_all_ones(attention_mask: torch.Tensor | None) -> Non
         done_ev.record(d2h_stream)
     dev_flag.record_stream(d2h_stream)
     _pending_mask_check[dev_idx] = (
-        id(attention_mask),
+        weakref.ref(attention_mask),
         attention_mask.data_ptr(),
         attention_mask.numel(),
         done_ev,
@@ -69,7 +80,7 @@ def _attention_mask_is_all_ones(attention_mask: torch.Tensor) -> bool:
     pending = _pending_mask_check.pop(dev_idx, None)
     if (
         pending is not None
-        and pending[0] == id(attention_mask)
+        and pending[0]() is attention_mask
         and pending[1] == attention_mask.data_ptr()
         and pending[2] == attention_mask.numel()
     ):
@@ -93,6 +104,8 @@ def get_static_causal_masks(
         or torch.are_deterministic_algorithms_enabled()
         or getattr(model.config, "_attn_implementation", None) != SDPA_FLEX_SLIDING
     ):
+        if inputs_embeds.is_cuda:
+            clear_pending_attention_mask_check(inputs_embeds.device)
         return None
     batch, seq_len = inputs_embeds.shape[0], inputs_embeds.shape[1]
     if attention_mask is not None and not (
@@ -101,6 +114,7 @@ def get_static_causal_masks(
         and attention_mask.shape == (batch, seq_len)
         and _attention_mask_is_all_ones(attention_mask)
     ):
+        clear_pending_attention_mask_check(inputs_embeds.device)
         return None
     sliding_window = getattr(model.config, "sliding_window", None)
     if sliding_window is None:

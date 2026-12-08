@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,8 +20,17 @@ _MAX_STAGING_SLOTS = 16
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float32})
 _staging_pool: dict[int, list[list[Any]]] = {}
 _max_ctas_cache: dict[int, int] = {}
-# Per CUDA device index: list of (frozenset_of_keys, sq_tensor) computed on the active compute stream.
-_precomputed_buckets: dict[int, list[tuple[frozenset[tuple[int, int, torch.dtype, int]], torch.Tensor]]] = {}
+_TensorKey = tuple[int, int, torch.dtype, int]
+# Per CUDA device index: list of ({key: weakref(tensor)}, sq_tensor) computed on the active compute stream.
+_precomputed_buckets: dict[int, list[tuple[dict[_TensorKey, weakref.ReferenceType[torch.Tensor]], torch.Tensor]]] = {}
+
+
+def _entry_is_alive(refs: dict[_TensorKey, weakref.ReferenceType[torch.Tensor]]) -> bool:
+    for key, ref in refs.items():
+        tensor = ref()
+        if tensor is None or tensor._version != key[3]:
+            return False
+    return bool(refs)
 
 
 def _max_ctas_for(device: torch.device) -> int:
@@ -47,16 +57,30 @@ def clear_precomputed_l2_norm_sq(device: torch.device | None = None) -> None:
 
 
 def _evict_overlapping_ptrs(dev_idx: int, ptrs: set[int]) -> None:
-    """Drop cached entries whose tracked data_ptr overlaps ``ptrs`` so recycled allocator blocks never alias stale norms."""
+    """Drop cached entries whose tracked data_ptr overlaps ``ptrs`` or whose tensor died/mutated."""
     entries = _precomputed_buckets.get(dev_idx)
     if not entries:
         return
-    kept = [(keys, sq) for keys, sq in entries if not any(k[0] in ptrs for k in keys)]
+    kept = [(refs, sq) for refs, sq in entries if _entry_is_alive(refs) and not any(k[0] in ptrs for k in refs)]
     if len(kept) != len(entries):
         if kept:
             _precomputed_buckets[dev_idx] = kept
         else:
             _precomputed_buckets.pop(dev_idx, None)
+
+
+def invalidate_precomputed_l2_norm_sq(tensors: Sequence[torch.Tensor]) -> None:
+    """Evict precomputed squared-norm entries covering any CUDA tensor in ``tensors`` (e.g. after in-place NCCL)."""
+    if not _precomputed_buckets or not tensors:
+        return
+    ptrs_by_dev: dict[int, set[int]] = defaultdict(set)
+    for t in tensors:
+        if t.is_cuda and t.numel() > 0:
+            dev_idx = 0 if t.device.index is None else t.device.index
+            if dev_idx in _precomputed_buckets:
+                ptrs_by_dev[dev_idx].add(t.data_ptr())
+    for dev_idx, ptrs in ptrs_by_dev.items():
+        _evict_overlapping_ptrs(dev_idx, ptrs)
 
 
 def register_precomputed_l2_norm_sq(tensor: torch.Tensor, sq: torch.Tensor) -> None:
@@ -66,7 +90,7 @@ def register_precomputed_l2_norm_sq(tensor: torch.Tensor, sq: torch.Tensor) -> N
     dev_idx = 0 if tensor.device.index is None else tensor.device.index
     key = _tensor_key(tensor)
     _evict_overlapping_ptrs(dev_idx, {key[0]})
-    _precomputed_buckets.setdefault(dev_idx, []).append((frozenset({key}), sq))
+    _precomputed_buckets.setdefault(dev_idx, []).append(({key: weakref.ref(tensor)}, sq))
 
 
 def register_precomputed_l2_norm_sq_group(tensors: Sequence[torch.Tensor], sq: torch.Tensor) -> None:
@@ -78,11 +102,11 @@ def register_precomputed_l2_norm_sq_group(tensors: Sequence[torch.Tensor], sq: t
     dev_idx = 0 if tensors[0].device.index is None else tensors[0].device.index
     if any((0 if t.device.index is None else t.device.index) != dev_idx for t in tensors):
         return
-    keys = frozenset(_tensor_key(t) for t in tensors)
-    if len(keys) != len(tensors):
+    refs = {_tensor_key(t): weakref.ref(t) for t in tensors}
+    if len(refs) != len(tensors):
         return
-    _evict_overlapping_ptrs(dev_idx, {k[0] for k in keys})
-    _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
+    _evict_overlapping_ptrs(dev_idx, {k[0] for k in refs})
+    _precomputed_buckets.setdefault(dev_idx, []).append((refs, sq))
 
 
 def pop_precomputed_l2_norm_sq_map(device: torch.device) -> dict[int, torch.Tensor]:
@@ -92,9 +116,9 @@ def pop_precomputed_l2_norm_sq_map(device: torch.device) -> dict[int, torch.Tens
     if not entries:
         return {}
     out: dict[int, torch.Tensor] = {}
-    for keys, sq in entries:
-        if len(keys) == 1:
-            ptr = next(iter(keys))[0]
+    for refs, sq in entries:
+        if len(refs) == 1 and _entry_is_alive(refs):
+            ptr = next(iter(refs))[0]
             out[ptr] = sq
     return out
 
@@ -113,9 +137,9 @@ def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.devic
     if sq is None:
         return
     dev_idx = 0 if device.index is None else device.index
-    keys = frozenset(_tensor_key(t) for t in valid)
-    _evict_overlapping_ptrs(dev_idx, {k[0] for k in keys})
-    _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
+    refs = {_tensor_key(t): weakref.ref(t) for t in valid}
+    _evict_overlapping_ptrs(dev_idx, {k[0] for k in refs})
+    _precomputed_buckets.setdefault(dev_idx, []).append((refs, sq))
 
 
 def precompute_missing_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.device) -> None:
@@ -123,11 +147,12 @@ def precompute_missing_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: tor
     if not (device.type == "cuda" and torch.cuda.is_available() and shards):
         return
     dev_idx = 0 if device.index is None else device.index
-    cached_keys: set[tuple[int, int, torch.dtype, int]] = set()
-    for keys, _ in _precomputed_buckets.get(dev_idx, ()):
-        cached_keys.update(keys)
+    cached_keys: set[_TensorKey] = set()
+    for refs, _ in _precomputed_buckets.get(dev_idx, ()):
+        if _entry_is_alive(refs):
+            cached_keys.update(refs.keys())
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
-    seen_keys: set[tuple[int, int, torch.dtype, int]] = set()
+    seen_keys: set[_TensorKey] = set()
     for t in shards:
         if not (t.is_cuda and t.is_contiguous() and t.dtype in _SUPPORTED_DTYPES and t.numel() > 0 and t.device == device):
             continue
@@ -294,15 +319,17 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
             shard_keys = {_tensor_key(t): i for i, t in enumerate(remaining) if t.is_cuda and t.numel() > 0}
             matched_indices: set[int] = set()
             matched_sqs: list[torch.Tensor] = []
-            unmatched_cached: list[tuple[frozenset[tuple[int, int, torch.dtype, int]], torch.Tensor]] = []
-            for keys, sq in cached:
-                if keys and keys.issubset(shard_keys.keys()):
-                    idxs = [shard_keys[k] for k in keys]
+            unmatched_cached: list[tuple[dict[_TensorKey, weakref.ReferenceType[torch.Tensor]], torch.Tensor]] = []
+            for refs, sq in cached:
+                if not _entry_is_alive(refs):
+                    continue
+                if refs.keys() <= shard_keys.keys():
+                    idxs = [shard_keys[k] for k in refs]
                     if not (matched_indices & set(idxs)):
                         matched_sqs.append(sq.to(device))
                         matched_indices.update(idxs)
                         continue
-                unmatched_cached.append((keys, sq))
+                unmatched_cached.append((refs, sq))
             if unmatched_cached:
                 _precomputed_buckets[dev_idx] = unmatched_cached
             if matched_sqs:

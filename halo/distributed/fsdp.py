@@ -363,14 +363,17 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
         bufs = _modality_buffers.get(dev_idx)
         if bufs is None:
             dev = torch.device("cuda", dev_idx)
+            d2h_stream = torch.cuda.Stream(device=dev)
+            with torch.cuda.stream(d2h_stream):
+                dev_buf = torch.zeros(1, dtype=torch.uint8, device=dev)
             bufs = [
-                torch.zeros(1, dtype=torch.uint8, device=dev),
+                dev_buf,
                 torch.zeros(1, dtype=torch.uint8, pin_memory=True),
-                torch.cuda.Stream(device=dev),
+                d2h_stream,
                 torch.cuda.Event(),
                 torch.cuda.Event(),
                 False,
-                False,
+                True,
             ]
             _modality_buffers[dev_idx] = bufs
         dev_buf, host_pin, d2h_stream, _allreduce_ev, d2h_ev, pending_d2h, dev_dirty = bufs
@@ -982,6 +985,8 @@ def _get_or_build_chunk_cat_plan(
         if not g.is_contiguous() or g.ndim < 1:
             return None
         d0 = g.size(0)
+        if d0 <= 0 or g.numel() <= 0 or g.numel() % d0 != 0:
+            return None
         c0 = (d0 + world_size - 1) // world_size
         row_el = g.numel() // d0
         al_splits_list.append(_aligned_slot_elems(c0 * row_el, elem_size))
@@ -1471,6 +1476,13 @@ def prefetch_fsdp2_root(model: nn.Module) -> bool:
     return True
 
 
+def _discard_copy_in_state(group: FSDPParamGroup) -> None:
+    pre = getattr(group, "_halo_copy_in_state", None)
+    if pre is not None:
+        group._halo_copy_in_state = None
+        group.device_handle.current_stream().wait_event(pre[2])
+
+
 def cancel_fsdp2_root_prefetch(model: nn.Module) -> None:
     """Cleanly reshard speculatively prefetched root and forward-prefetch groups (e.g. empty batch or early stop)."""
     if not isinstance(model, FSDPModule):
@@ -1484,7 +1496,7 @@ def cancel_fsdp2_root_prefetch(model: nn.Module) -> None:
     for group in groups:
         if group is None:
             continue
-        group._halo_copy_in_state = None
+        _discard_copy_in_state(group)
         if group._all_gather_result is not None:
             group.wait_for_unshard()
         if group.is_unsharded:
@@ -1501,7 +1513,7 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     invalidate_gemma4_cudagraphs(model)
     clear_precomputed_l2_norm_sq()
     for group in fsdp2_param_groups(model):
-        group._halo_copy_in_state = None
+        _discard_copy_in_state(group)
         if group._all_gather_result is not None:
             group.wait_for_unshard()
         group._training_state = TrainingState.IDLE

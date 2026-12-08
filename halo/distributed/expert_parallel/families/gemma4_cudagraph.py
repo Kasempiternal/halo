@@ -161,7 +161,10 @@ class _Gemma4UnitGraphRunner:
         """Restore FSDP2 free hooks, release pinned graphs/mempool, and unpin EP2 equal-len state."""
         clear_precomputed_l2_norm_sq()
         for u in self._units:
-            u.group._halo_copy_in_state = None
+            pre = getattr(u.group, "_halo_copy_in_state", None)
+            if pre is not None:
+                u.group._halo_copy_in_state = None
+                u.group.device_handle.current_stream().wait_event(pre[2])
             if getattr(u.group, "_all_gather_result", None) is not None:
                 u.group.wait_for_unshard()
         for backend in self._ep_backends:
