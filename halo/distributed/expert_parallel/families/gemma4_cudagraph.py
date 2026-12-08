@@ -21,6 +21,7 @@ from halo.kernels.grad_norm import (
     clear_precomputed_l2_norm_sq,
     pop_precomputed_l2_norm_sq_map,
     register_precomputed_l2_norm_sq,
+    register_precomputed_l2_norm_sq_group,
 )
 from halo.models.attention.sdpa_flex_sliding import STATIC_SLIDING_CAUSAL_ATTR
 from halo.models.families.gemma4_cudagraph import register_gemma4_cudagraph_runner_factory
@@ -83,6 +84,7 @@ class _CapturedUnit:
     static_dense_grads: tuple[torch.Tensor, ...]
     static_expert_grads: tuple[torch.Tensor, ...]
     static_expert_l2_sq: tuple[torch.Tensor | None, ...]
+    static_expert_l2_sq_sum: torch.Tensor | None = None
 
 
 class _UnitGraphAutogradFn(torch.autograd.Function):
@@ -113,15 +115,25 @@ class _UnitGraphAutogradFn(torch.autograd.Function):
                 up.grad = gt
             elif up.grad.data_ptr() != gt.data_ptr():
                 up.grad.add_(gt)
-        static_l2 = getattr(unit, "static_expert_l2_sq", None)
-        for idx_p, (p, gt) in enumerate(zip(unit.expert_params, unit.static_expert_grads, strict=True)):
-            sq = static_l2[idx_p] if static_l2 is not None and idx_p < len(static_l2) else None
-            if p.grad is None:
+        static_l2_sum = getattr(unit, "static_expert_l2_sq_sum", None)
+        if (
+            static_l2_sum is not None
+            and unit.expert_params
+            and all(p.grad is None for p in unit.expert_params)
+        ):
+            for p, gt in zip(unit.expert_params, unit.static_expert_grads, strict=True):
                 p.grad = gt
-                if sq is not None:
-                    register_precomputed_l2_norm_sq(gt, sq)
-            elif p.grad.data_ptr() != gt.data_ptr():
-                p.grad.add_(gt)
+            register_precomputed_l2_norm_sq_group(unit.static_expert_grads, static_l2_sum)
+        else:
+            static_l2 = getattr(unit, "static_expert_l2_sq", None)
+            for idx_p, (p, gt) in enumerate(zip(unit.expert_params, unit.static_expert_grads, strict=True)):
+                sq = static_l2[idx_p] if static_l2 is not None and idx_p < len(static_l2) else None
+                if p.grad is None:
+                    p.grad = gt
+                    if sq is not None:
+                        register_precomputed_l2_norm_sq(gt, sq)
+                elif p.grad.data_ptr() != gt.data_ptr():
+                    p.grad.add_(gt)
         unit.group.post_backward()
         return unit.static_dx.detach(), None, None
 
@@ -357,13 +369,21 @@ class _Gemma4UnitGraphRunner:
                 all_params = dense_unsharded + expert_params
                 static_gout = torch.empty_like(h_out)
                 bwd_g = torch.cuda.CUDAGraph()
+                n_dense = len(dense_unsharded)
                 clear_precomputed_l2_norm_sq(dev)
                 with torch.cuda.graph(bwd_g, pool=pool, stream=cap_stream):
                     grads = torch.autograd.grad(h_out, (static_x, *all_params), static_gout, only_inputs=True)
-                l2_map = pop_precomputed_l2_norm_sq_map(dev)
-                n_dense = len(dense_unsharded)
-                static_exp_grads = tuple(g.detach() for g in grads[1 + n_dense :])
-                static_exp_l2 = tuple(l2_map.get(g.data_ptr()) for g in static_exp_grads)
+                    l2_map = pop_precomputed_l2_norm_sq_map(dev)
+                    cap_exp_grads = grads[1 + n_dense :]
+                    cap_exp_l2 = tuple(l2_map.get(g.data_ptr()) for g in cap_exp_grads)
+                    if len(cap_exp_l2) > 1 and all(sq is not None for sq in cap_exp_l2):
+                        static_exp_l2_sum: torch.Tensor | None = torch.stack(
+                            [sq for sq in cap_exp_l2 if sq is not None]
+                        ).sum()
+                    else:
+                        static_exp_l2_sum = None
+                static_exp_grads = tuple(g.detach() for g in cap_exp_grads)
+                static_exp_l2 = cap_exp_l2
                 prescaled_eps = tuple(
                     layer.experts
                     for layer in u_layers
@@ -386,6 +406,7 @@ class _Gemma4UnitGraphRunner:
                     static_dense_grads=tuple(g.detach() for g in grads[1 : 1 + n_dense]),
                     static_expert_grads=static_exp_grads,
                     static_expert_l2_sq=static_exp_l2,
+                    static_expert_l2_sq_sum=static_exp_l2_sum,
                 )
                 fwd_records[idx] = (fwd_g, static_x, h_out.detach())
                 del grads, h_out

@@ -19,8 +19,10 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
 )
 from halo.distributed.fsdp import (
     begin_fsdp2_step_modality_check,
+    cancel_fsdp2_root_prefetch,
     end_fsdp2_step_modality_check,
     install_root_rs_grad_norm_overlap,
+    prefetch_fsdp2_root,
     reshard_fsdp2_modules,
 )
 from halo.distributed.parallelism_rules import (
@@ -29,6 +31,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import env_flag
+from halo.kernels.grad_norm import clear_precomputed_l2_norm_sq
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -341,6 +344,7 @@ class DistributedTrainerMixin(
         self._param_id_caches = {}
         self._window_modules = []
         self._window_end_armed = True
+        self._next_microstep_starts_window = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
 
@@ -652,6 +656,30 @@ class DistributedTrainerMixin(
         )
         warn_unparallelized_reference(self.parallelism_config, self.REFERENCE_ALTERNATIVES)
 
+    def _maybe_prefetch_fsdp2_root(self) -> bool:
+        """Start root FSDP2 AllGather early on the active training model to hide start-of-step host work."""
+        if not self._fsdp_wrapped or self._pp_runner is not None:
+            return False
+        if getattr(self, "model", None) is None:
+            return False
+        model = self._top_level_model()
+        if not getattr(model, "training", False):
+            return False
+        return prefetch_fsdp2_root(model)
+
+    def get_batch_samples(self, epoch_iterator, *args, **kwargs):
+        """Prefetch FSDP2 root weights ahead of DataLoader H2D and batch-recording overhead."""
+        prefetched = self._maybe_prefetch_fsdp2_root()
+        try:
+            batch_samples, num_items_in_batch = super().get_batch_samples(epoch_iterator, *args, **kwargs)
+        except Exception:
+            if prefetched:
+                cancel_fsdp2_root_prefetch(self._top_level_model())
+            raise
+        if not batch_samples and self._fsdp_wrapped and self._pp_runner is None and getattr(self, "model", None) is not None:
+            cancel_fsdp2_root_prefetch(self._top_level_model())
+        return batch_samples, num_items_in_batch
+
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """COLLECTIVE. After the first step, add the parallelism fields and the world-summed token and FLOPs counts
         (:meth:`_drain_token_counts`). TRL's attended-token counter logs as ``num_attended_tokens_seen``, beside
@@ -660,13 +688,35 @@ class DistributedTrainerMixin(
             for mode_metrics in self._metrics.values():
                 if "num_tokens" in mode_metrics:
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
+        prefetched = False
+        control = getattr(self, "control", None)
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
             self._drain_token_counts()
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
+            if (
+                control is not None
+                and not control.should_evaluate
+                and not control.should_save
+                and not control.should_training_stop
+                and not control.should_epoch_stop
+                and (self.state.max_steps <= 0 or self.state.global_step < self.state.max_steps)
+            ):
+                prefetched = self._maybe_prefetch_fsdp2_root()
         super().log(logs, start_time)
+        if (
+            prefetched
+            and control is not None
+            and (
+                control.should_evaluate
+                or control.should_save
+                or control.should_training_stop
+                or control.should_epoch_stop
+            )
+        ):
+            cancel_fsdp2_root_prefetch(self._top_level_model())
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
@@ -682,7 +732,11 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         is_last = self.accelerator.sync_gradients
+        if getattr(self, "_next_microstep_starts_window", True):
+            clear_precomputed_l2_norm_sq()
         self._set_window_end(is_last)
+        if self._fsdp_wrapped:
+            prefetch_fsdp2_root(model)
         begin_fsdp2_step_modality_check(inputs, is_fsdp=self._fsdp_wrapped, is_last_in_window=is_last)
         orig_labels = inputs.get("labels") if isinstance(inputs, dict) else None
         if isinstance(inputs, dict):
@@ -708,6 +762,7 @@ class DistributedTrainerMixin(
             )
             raise
         finally:
+            self._next_microstep_starts_window = is_last
             end_fsdp2_step_modality_check()
         if is_last:
             free_retired_ep_buffers()

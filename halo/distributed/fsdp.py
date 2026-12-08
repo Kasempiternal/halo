@@ -10,14 +10,26 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
+    AllGatherResult,
+    _div_if_needed,
+    _get_gradient_divide_factors,
+    foreach_all_gather,
+    foreach_reduce,
+    foreach_reduce_scatter_copy_in,
+)
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     DDPMeshInfo,
     FSDPMeshInfo,
     TrainingState,
     _cast_fp_tensor,
+    _get_dim0_padded_size,
+    _to_dtype_if_needed,
+    compiled_autograd_enabled,
     is_bw,
 )
-from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.fsdp._fully_shard._fsdp_param import ShardedState
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import AllReduceState, FSDPParamGroup, ReduceScatterState
 from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
 from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
@@ -354,14 +366,19 @@ def begin_fsdp2_step_modality_check(inputs, *, is_fsdp: bool, is_last_in_window:
                 torch.cuda.Event(),
                 torch.cuda.Event(),
                 False,
+                False,
             ]
             _modality_buffers[dev_idx] = bufs
-        dev_buf, host_pin, d2h_stream, allreduce_ev, d2h_ev, pending_d2h = bufs
+        dev_buf, host_pin, d2h_stream, _allreduce_ev, d2h_ev, pending_d2h, dev_dirty = bufs
         if pending_d2h:
             d2h_ev.synchronize()
             bufs[5] = False
+            if int(host_pin[0].item()) != 0:
+                dev_dirty = True
         with torch.cuda.stream(d2h_stream):
-            dev_buf.fill_(local_has_mm)
+            if local_has_mm != 0 or dev_dirty:
+                dev_buf.fill_(local_has_mm)
+                bufs[6] = local_has_mm != 0
             dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX)
             host_pin.copy_(dev_buf, non_blocking=True)
             d2h_ev.record(d2h_stream)
@@ -404,6 +421,8 @@ def end_fsdp2_step_modality_check() -> None:
         state["resolved"] = int(state["host_pin"][0].item())
     if state["resolved"]:
         state["window_has_mm"] = True
+        if state.get("bufs") is not None:
+            state["bufs"][6] = True
 
 
 def _resolved_step_text_only() -> bool:
@@ -421,6 +440,8 @@ def _resolved_step_text_only() -> bool:
         state["resolved"] = int(state["host_pin"][0].item())
     if state["resolved"]:
         state["window_has_mm"] = True
+        if state.get("bufs") is not None:
+            state["bufs"][6] = True
         return False
     return True
 
@@ -638,6 +659,7 @@ def apply_fsdp2_per_layer(
             if root_ahead:
                 model.set_modules_to_forward_prefetch(root_ahead)
 
+    _install_fast_fsdp2_collectives(model)
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model, *media_sharded}:
             _agree_grad_presence_before_reducing(module)
@@ -815,6 +837,514 @@ def fsdp2_modules(model: nn.Module) -> list[FSDPModule]:
     return [module for module in model.modules() if isinstance(module, FSDPModule)]
 
 
+def _can_zero_copy_single_param_ag(group: FSDPParamGroup) -> bool:
+    if len(group.fsdp_params) != 1 or not isinstance(group.mesh_info, FSDPMeshInfo) or compiled_autograd_enabled():
+        return False
+    world_size = group._all_gather_process_group.size()
+    if world_size <= 1:
+        return False
+    fp = group.fsdp_params[0]
+    if (
+        fp.fsdp_placement.dim != 0
+        or fp.offload_to_cpu
+        or fp.is_dtensor
+        or fp.sharded_state != ShardedState.SHARDED
+        or hasattr(fp._sharded_local_tensor, "fsdp_pre_all_gather")
+        or hasattr(fp._sharded_local_tensor, "fsdp_post_all_gather")
+        or fp._orig_size[0] % world_size != 0
+    ):
+        return False
+    sharded_data = fp._sharded_param_data
+    target_dtype = fp.param_dtype or fp.orig_dtype
+    return (
+        sharded_data.dtype == target_dtype
+        and sharded_data.is_contiguous()
+        and sharded_data.numel() * world_size == fp._orig_size.numel()
+    )
+
+
+def _can_async_pinned_multi_param_ag(group: FSDPParamGroup, async_op: bool, *, grad_enabled: bool) -> bool:
+    if (
+        async_op
+        or not grad_enabled
+        or group._training_state != TrainingState.FORWARD
+        or group._reshard_after_forward
+        or len(group.fsdp_params) <= 1
+        or not isinstance(group.mesh_info, FSDPMeshInfo)
+        or compiled_autograd_enabled()
+    ):
+        return False
+    if group._all_gather_process_group.size() <= 1:
+        return False
+    for fp in group.fsdp_params:
+        if (
+            fp.fsdp_placement.dim != 0
+            or fp.offload_to_cpu
+            or fp.is_dtensor
+            or fp.sharded_state != ShardedState.SHARDED
+            or hasattr(fp._sharded_local_tensor, "fsdp_pre_all_gather")
+            or hasattr(fp._sharded_local_tensor, "fsdp_post_all_gather")
+            or len(fp.all_gather_outputs) != 1
+            or fp.all_gather_outputs[0].untyped_storage().size() == 0
+        ):
+            return False
+    return True
+
+
+@torch.no_grad()
+def _fast_foreach_all_gather_direct_copy_in(
+    group: FSDPParamGroup,
+    all_gather_copy_in_stream: torch.Stream,
+    all_gather_stream: torch.Stream,
+) -> AllGatherResult | None:
+    """Single-copy foreach_all_gather when every param already matches param_dtype, skipping redundant staging copy."""
+    fsdp_params = group.fsdp_params
+    target_dtype = fsdp_params[0].param_dtype or fsdp_params[0].orig_dtype
+    if not all(
+        fp.sharded_state == ShardedState.SHARDED
+        and not fp.offload_to_cpu
+        and not hasattr(fp._sharded_local_tensor, "fsdp_pre_all_gather")
+        and (fp.param_dtype or fp.orig_dtype) == target_dtype
+        and fp._sharded_param_data.dtype == target_dtype
+        and fp._sharded_param_data.is_contiguous()
+        and fp._sharded_param_data.numel() == fp.padded_sharded_param_size.numel()
+        for fp in fsdp_params
+    ):
+        return None
+    pg = group._all_gather_process_group
+    world_size, rank = pg.size(), pg.rank()
+    device_handle = group.device_handle
+    with device_handle.stream(all_gather_copy_in_stream):
+        all_gather_inputs = [fp._sharded_param_data.view(-1) for fp in fsdp_params]
+        param_dtypes = [[target_dtype] for _ in fsdp_params]
+        param_numels = [[t.numel()] for t in all_gather_inputs]
+        inp_split_sizes = [t.numel() for t in all_gather_inputs]
+        all_gather_input_numel = sum(inp_split_sizes)
+        all_gather_output = group._all_gather_comm.allocate(
+            (all_gather_input_numel * world_size,), dtype=target_dtype, device=group.device
+        )
+        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+            all_gather_inputs,
+            all_gather_output,
+            inp_split_sizes,
+            all_gather_input_numel,
+            rank,
+        )
+    all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    with device_handle.stream(all_gather_stream):
+        all_gather_work = group._all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=pg,
+            async_op=False,
+        )
+        all_gather_event = all_gather_stream.record_event()
+    return AllGatherResult(
+        all_gather_output,
+        all_gather_event,
+        all_gather_work,
+        param_dtypes,
+        param_numels,
+        inp_split_sizes,
+    )
+
+
+def _scatter_reduce_output_to_sharded_grads(
+    fsdp_params: list,
+    padded_unsharded_sizes: tuple[torch.Size, ...],
+    reduce_output: torch.Tensor,
+    world_size: int,
+) -> None:
+    flat_grad_offset = 0
+    for padded_unsharded_size, fsdp_param in zip(padded_unsharded_sizes, fsdp_params, strict=True):
+        new_sharded_grad = torch.as_strided(
+            reduce_output,
+            size=fsdp_param.sharded_size,
+            stride=fsdp_param.contiguous_sharded_stride,
+            storage_offset=flat_grad_offset,
+        )
+        if fsdp_param.sharded_param.grad is not None:
+            if not isinstance(fsdp_param.sharded_param.grad, DTensor):
+                raise AssertionError(
+                    f"Expected fsdp_param.sharded_param.grad to be DTensor, got {type(fsdp_param.sharded_param.grad)}"
+                )
+            fsdp_param.sharded_param.grad._local_tensor += new_sharded_grad
+        else:
+            fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(new_sharded_grad)
+        if not compiled_autograd_enabled():
+            for hook in (getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", {}) or {}).values():
+                hook(fsdp_param.sharded_param)
+        flat_grad_offset += padded_unsharded_size.numel() // world_size
+
+
+def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
+    """Attach zero-copy 1-param AG/RS, async side-stream copy-out/chunk_cat, and record_stream RS release on CUDA."""
+    if group.device.type != "cuda" or getattr(group, "_halo_fast_collectives_installed", False):
+        return
+    orig_unshard = group.unshard
+    orig_wait = group.wait_for_unshard
+
+    def fast_unshard(async_op: bool = False) -> None:
+        if group._all_gather_result is not None or group.is_unsharded:
+            return
+        if not group.unshard_in_backward and group._training_state == TrainingState.PRE_BACKWARD:
+            return
+        if group._reshard_after_forward_event is not None:
+            group._wait_all_gather_streams_on_event(group._reshard_after_forward_event)
+            group._reshard_after_forward_event = None
+        grad_enabled = torch.is_grad_enabled()
+
+        if _can_zero_copy_single_param_ag(group):
+            with torch.no_grad():
+                fp = group.fsdp_params[0]
+                pg = group._all_gather_process_group
+                world_size = pg.size()
+                sharded_data = fp._sharded_param_data
+                target_dtype = fp.param_dtype or fp.orig_dtype
+                cur_stream = group.device_handle.current_stream()
+                _, ag_stream = group.comm_ctx.get_all_gather_streams(async_op, group._training_state)
+                if (prev_ag := group.comm_ctx.all_gather_state) is not None:
+                    if prev_ag.event is not None:
+                        group._wait_all_gather_streams_on_event(prev_ag.event)
+                    group.comm_ctx.all_gather_state = None
+                had_storage = bool(fp.all_gather_outputs) and fp.all_gather_outputs[0].untyped_storage().size() > 0
+                fp.init_all_gather_outputs([sharded_data.numel()], [target_dtype], world_size, group.device, False)
+                fp.alloc_all_gather_outputs()
+                out_buf = fp.all_gather_outputs[0]
+                if ag_stream is not cur_stream:
+                    last_bwd_ev = getattr(group, "_halo_last_bwd_event", None)
+                    if had_storage and grad_enabled and last_bwd_ev is not None:
+                        ag_stream.wait_event(last_bwd_ev)
+                        group._halo_last_bwd_event = None
+                    else:
+                        ag_stream.wait_stream(cur_stream)
+                    out_buf.record_stream(ag_stream)
+                    sharded_data.record_stream(ag_stream)
+                with group.device_handle.stream(ag_stream):
+                    work = group._all_gather_comm(
+                        output_tensor=out_buf,
+                        input_tensor=sharded_data,
+                        group=pg,
+                        async_op=async_op,
+                    )
+                    ev = ag_stream.record_event()
+                group._halo_ag_mode = "zero_copy"
+                group._all_gather_result = AllGatherResult(
+                    out_buf,
+                    ev,
+                    work,
+                    [[target_dtype]],
+                    [[sharded_data.numel()]],
+                    [sharded_data.numel()],
+                )
+            return
+
+        if _can_async_pinned_multi_param_ag(group, async_op, grad_enabled=grad_enabled):
+            with torch.no_grad():
+                pg = group._all_gather_process_group
+                world_size = pg.size()
+                copy_in_stream, ag_stream = group.comm_ctx.get_all_gather_streams(False, group._training_state)
+                if (prev_ag := group.comm_ctx.all_gather_state) is not None:
+                    if prev_ag.event is not None:
+                        group._wait_all_gather_streams_on_event(prev_ag.event)
+                    group.comm_ctx.all_gather_state = None
+                ag_res = _fast_foreach_all_gather_direct_copy_in(group, copy_in_stream, ag_stream)
+                if ag_res is None:
+                    ag_res = foreach_all_gather(
+                        group.fsdp_params,
+                        pg,
+                        False,
+                        copy_in_stream,
+                        ag_stream,
+                        group.device,
+                        group._all_gather_comm,
+                    )
+                if ag_res is None:
+                    return
+                if len(ag_res.all_gather_input_split_sizes) != len(group.fsdp_params):
+                    group._halo_ag_mode = None
+                    group._all_gather_result = ag_res
+                    return
+                last_bwd_ev = getattr(group, "_halo_last_bwd_event", None)
+                if last_bwd_ev is not None:
+                    ag_stream.wait_event(last_bwd_ev)
+                    group._halo_last_bwd_event = None
+                ag_out_2d = ag_res.all_gather_output.view(world_size, -1)
+                if ag_res.all_gather_output.dtype == torch.uint8:
+                    outs = [fp.all_gather_outputs[0].view(world_size, -1).view(torch.uint8) for fp in group.fsdp_params]
+                else:
+                    outs = [fp.all_gather_outputs[0].view(world_size, -1) for fp in group.fsdp_params]
+                non_inf = [o for o in outs if not o.is_inference()]
+                with group.device_handle.stream(ag_stream):
+                    if non_inf:
+                        with torch.autograd._unsafe_preserve_version_counter(tuple(non_inf)):
+                            torch.ops.fsdp.split_with_sizes_copy(
+                                ag_out_2d, ag_res.all_gather_input_split_sizes, dim=1, out=outs
+                            )
+                    else:
+                        torch.ops.fsdp.split_with_sizes_copy(
+                            ag_out_2d, ag_res.all_gather_input_split_sizes, dim=1, out=outs
+                        )
+                    copy_out_ev = ag_stream.record_event()
+                ag_res.all_gather_output.record_stream(ag_stream)
+                group._halo_ag_mode = "async_copy_out"
+                group._all_gather_result = AllGatherResult(
+                    ag_res.all_gather_output,
+                    copy_out_ev,
+                    None,
+                    ag_res.param_all_gather_input_dtypes,
+                    ag_res.param_all_gather_input_numels,
+                    ag_res.all_gather_input_split_sizes,
+                )
+            return
+
+        group._halo_ag_mode = None
+        orig_unshard(async_op=async_op)
+
+    @torch.no_grad()
+    def fast_wait_for_unshard() -> None:
+        mode = getattr(group, "_halo_ag_mode", None)
+        if mode not in ("zero_copy", "async_copy_out"):
+            orig_wait()
+            return
+        group._halo_ag_mode = None
+        ag_res = group._all_gather_result
+        if not ag_res:
+            return
+        if group._training_state == TrainingState.FORWARD and (prev_ag := group.comm_ctx.all_gather_state) is not None:
+            group._wait_all_gather_streams_on_event(prev_ag.event)
+            group.comm_ctx.all_gather_state = None
+        if ag_res.all_gather_event is not None:
+            group.device_handle.current_stream().wait_event(ag_res.all_gather_event)
+        if isinstance(ag_res.all_gather_work, dist.distributed_c10d.Work):
+            ag_res.all_gather_work.wait()
+        for fp in group.fsdp_params:
+            fp.init_unsharded_param()
+        group._to_unsharded()
+        group._all_gather_result = None
+
+    @torch.no_grad()
+    def fast_post_backward(*_unused) -> None:
+        group._training_state = TrainingState.POST_BACKWARD
+        for fp in group.fsdp_params:
+            fp.accumulate_unsharded_grad_if_needed()
+        if not group.reduce_grads:
+            if group.reshard_after_backward:
+                group.reshard()
+            for fp in group.fsdp_params:
+                fp.to_accumulated_grad_if_needed()
+            return
+        fsdp_params_with_grad = []
+        unsharded_grads: list[torch.Tensor] = []
+        for fp in group.fsdp_params:
+            if not hasattr(fp, "_unsharded_param"):
+                continue
+            if fp.unsharded_accumulated_grad is not None:
+                fsdp_params_with_grad.append(fp)
+                unsharded_grads.append(fp.unsharded_accumulated_grad_data)
+                fp.unsharded_accumulated_grad = None
+            elif fp.unsharded_param.grad is not None:
+                fsdp_params_with_grad.append(fp)
+                unsharded_grads.append(fp.unsharded_grad_data)
+                fp.unsharded_param.grad = None
+        if group.reshard_after_backward:
+            group.reshard()
+        if not fsdp_params_with_grad:
+            return
+
+        # Release previous reduce_scatter_input via record_stream instead of stalling compute stream for ~1ms.
+        prev_rs = group.comm_ctx.reduce_scatter_state
+        if prev_rs is not None:
+            if prev_rs.reduce_scatter_input is not None:
+                prev_rs.reduce_scatter_input.record_stream(group.comm_ctx.reduce_scatter_stream)
+            group.comm_ctx.reduce_scatter_state = None
+
+        all_reduce_pg = group._all_reduce_process_group if isinstance(group.mesh_info, DDPMeshInfo) else None
+        group._wait_for_post_backward()
+
+        can_fast_rs = (
+            isinstance(group.mesh_info, FSDPMeshInfo)
+            and all_reduce_pg is None
+            and group._all_reduce_hook is None
+            and not compiled_autograd_enabled()
+            and group._reduce_scatter_process_group.size() > 1
+            and all(
+                fp.fsdp_placement.dim == 0 and not fp.offload_to_cpu and not fp.is_dtensor
+                for fp in fsdp_params_with_grad
+            )
+            and len({g.dtype for g in unsharded_grads}) == 1
+        )
+        if not can_fast_rs:
+            all_reduce_stream = (
+                group._all_reduce_hook_stream
+                if all_reduce_pg is None and group._all_reduce_hook_stream is not None
+                else group.comm_ctx.all_reduce_stream
+            )
+            (
+                rs_in,
+                rs_ev,
+                group._post_reduce_event,
+                ar_in,
+                ar_ev,
+                group._partial_reduce_output,
+            ) = foreach_reduce(
+                fsdp_params_with_grad,
+                unsharded_grads,
+                group._reduce_scatter_process_group if isinstance(group.mesh_info, FSDPMeshInfo) else None,
+                group.comm_ctx.reduce_scatter_stream,
+                group._reduce_scatter_comm,
+                group._orig_dtype,
+                group._reduce_dtype,
+                group.device,
+                group.gradient_divide_factor,
+                all_reduce_pg,
+                all_reduce_stream,
+                group.all_reduce_grads,
+                group._partial_reduce_output,
+                group._all_reduce_hook,
+                group.force_sum_reduction_for_comms,
+            )
+            group.comm_ctx.reduce_scatter_state = ReduceScatterState(rs_in, rs_ev)
+            group.comm_ctx._halo_post_reduce_event = group._post_reduce_event
+            if ar_in is not None:
+                group._all_reduce_state = AllReduceState(ar_in, ar_ev)
+            group._halo_last_bwd_event = group.device_handle.current_stream().record_event()
+            return
+
+        pg = group._reduce_scatter_process_group
+        world_size = pg.size()
+        rs_stream = group.comm_ctx.reduce_scatter_stream
+        cur_stream = group.device_handle.current_stream()
+        grad_dtype = unsharded_grads[0].dtype
+        reduce_dtype = group._reduce_dtype or grad_dtype
+        prediv, postdiv, rs_op, _ar_op = _get_gradient_divide_factors(
+            pg,
+            None,
+            reduce_dtype,
+            group.device.type,
+            group.gradient_divide_factor,
+            group.force_sum_reduction_for_comms,
+        )
+        padded_sizes = tuple(_get_dim0_padded_size(g.size(), world_size) for g in unsharded_grads)
+        rs_in_numel = sum(s.numel() for s in padded_sizes)
+        rs_out_numel = rs_in_numel // world_size
+
+        rs_stream.wait_stream(cur_stream)
+        for g in unsharded_grads:
+            g.record_stream(rs_stream)
+
+        single_zero_copy = (
+            len(fsdp_params_with_grad) == 1
+            and unsharded_grads[0].ndim >= 1
+            and not unsharded_grads[0].requires_grad
+            and unsharded_grads[0].is_contiguous()
+            and unsharded_grads[0].size(0) % world_size == 0
+            and grad_dtype == reduce_dtype
+        )
+        with group.device_handle.stream(rs_stream):
+            if single_zero_copy:
+                rs_in = unsharded_grads[0].view(-1)
+                unsharded_grads.clear()
+            else:
+                rs_in = group._reduce_scatter_comm.allocate((rs_in_numel,), dtype=reduce_dtype, device=group.device)
+                foreach_reduce_scatter_copy_in(unsharded_grads, rs_in, world_size)
+                unsharded_grads.clear()
+            reduce_output = group._reduce_scatter_comm.allocate(
+                (rs_out_numel,), dtype=reduce_dtype, device=group.device
+            )
+            _div_if_needed(rs_in, prediv)
+            group._reduce_scatter_comm(output_tensor=reduce_output, input_tensor=rs_in, group=pg, op=rs_op)
+            rs_ev = rs_stream.record_event()
+            _div_if_needed(reduce_output, postdiv)
+            reduce_output = _to_dtype_if_needed(reduce_output, group._orig_dtype)
+            _scatter_reduce_output_to_sharded_grads(fsdp_params_with_grad, padded_sizes, reduce_output, world_size)
+            post_ev = rs_stream.record_event()
+            group._post_reduce_event = post_ev
+        group.comm_ctx.reduce_scatter_state = ReduceScatterState(rs_in, rs_ev)
+        group.comm_ctx._halo_post_reduce_event = post_ev
+        group._halo_last_bwd_event = cur_stream.record_event()
+
+    group.unshard = fast_unshard
+    group.wait_for_unshard = fast_wait_for_unshard
+    group.post_backward = fast_post_backward
+    group._halo_fast_collectives_installed = True
+
+
+def _install_fast_fsdp2_collectives(model: nn.Module) -> None:
+    if not torch.cuda.is_available():
+        return
+    for group in fsdp2_param_groups(model):
+        _install_fast_collectives_on_group(group)
+
+
+def prefetch_fsdp2_root(model: nn.Module) -> bool:
+    """Queue root FSDP2 group (and its configured forward-prefetch targets) ahead of start-of-step host overhead."""
+    if not (torch.cuda.is_available() and isinstance(model, FSDPModule)):
+        return False
+    state = model._get_fsdp_state()
+    if not getattr(state, "_is_root", False):
+        return False
+    if getattr(state._state_ctx, "iter_forward_root", None) is not None:
+        return False
+    root_group = state._fsdp_param_group
+    if (
+        root_group is None
+        or root_group._training_state != TrainingState.IDLE
+        or root_group.is_unsharded
+        or root_group._all_gather_result is not None
+        or not root_group.fsdp_params
+        or root_group.device.type != "cuda"
+    ):
+        return False
+    comm_ctx = root_group.comm_ctx
+    cur = torch.cuda.current_stream(root_group.device)
+    if (post_ev := state._state_ctx.post_optim_event) is not None:
+        comm_ctx.all_gather_copy_in_stream.wait_event(post_ev)
+        comm_ctx.all_gather_stream.wait_event(post_ev)
+    else:
+        optim_ev = torch.cuda.Event()
+        optim_ev.record(cur)
+        comm_ctx.all_gather_copy_in_stream.wait_event(optim_ev)
+        comm_ctx.all_gather_stream.wait_event(optim_ev)
+        state._state_ctx.post_optim_event = optim_ev
+    with root_group.use_training_state(TrainingState.FORWARD):
+        root_group.unshard(async_op=False)
+    for ahead_state in getattr(state, "_states_to_forward_prefetch", ()):
+        ahead_group = getattr(ahead_state, "_fsdp_param_group", None)
+        if (
+            ahead_group is not None
+            and ahead_group.device.type == "cuda"
+            and ahead_group._training_state == TrainingState.IDLE
+            and not ahead_group.is_unsharded
+            and ahead_group._all_gather_result is None
+            and ahead_group.fsdp_params
+        ):
+            FSDPParamGroup._prefetch_unshard(ahead_group, "forward")
+    return True
+
+
+def cancel_fsdp2_root_prefetch(model: nn.Module) -> None:
+    """Cleanly reshard speculatively prefetched root and forward-prefetch groups (e.g. empty batch or early stop)."""
+    if not isinstance(model, FSDPModule):
+        return
+    state = model._get_fsdp_state()
+    groups = [state._fsdp_param_group]
+    groups.extend(
+        getattr(ahead_state, "_fsdp_param_group", None)
+        for ahead_state in getattr(state, "_states_to_forward_prefetch", ())
+    )
+    for group in groups:
+        if group is None:
+            continue
+        if group._all_gather_result is not None:
+            group.wait_for_unshard()
+        if group.is_unsharded:
+            with group.use_training_state(TrainingState.IDLE):
+                group.reshard()
+    if hasattr(state, "_state_ctx"):
+        state._state_ctx.post_optim_event = None
+
+
 def reshard_fsdp2_modules(model: nn.Module) -> None:
     """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
@@ -824,6 +1354,7 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     for group in fsdp2_param_groups(model):
         if group._all_gather_result is not None:
             group.wait_for_unshard()
+        group._training_state = TrainingState.IDLE
     for module in fsdp2_modules(model):
         module.reshard()
 
@@ -843,6 +1374,14 @@ def install_root_rs_grad_norm_overlap(
     root_group = model._get_fsdp_state()._fsdp_param_group
     if root_group is None:
         return False
+    embed_backbone = input_embedding_backbone(model)
+    backbone_group = (
+        embed_backbone._get_fsdp_state()._fsdp_param_group
+        if embed_backbone is not None and embed_backbone is not model and isinstance(embed_backbone, FSDPModule)
+        else None
+    )
+    if backbone_group is root_group:
+        backbone_group = None
     root_param_ids = {id(fp.sharded_param) for fp in root_group.fsdp_params}
     tracked_experts = tuple(p for p in expert_params if p is not None and p.requires_grad)
     expert_id_set = {id(p) for p in tracked_experts}
@@ -861,12 +1400,30 @@ def install_root_rs_grad_norm_overlap(
             and root_group.is_unsharded
             and not torch.are_deterministic_algorithms_enabled()
         )
+        # Flush small embed_backbone (e.g. final_norm 5.6KB) before Root's 4.6ms ReduceScatter
+        # so it never tacks an exposed ReduceScatter onto the tail after Root completes.
+        if (
+            should_overlap
+            and backbone_group is not None
+            and backbone_group.reduce_grads
+            and backbone_group.is_unsharded
+            and backbone_group._training_state != TrainingState.POST_BACKWARD
+        ):
+            backbone_group.post_backward()
+        prev_post_ev = getattr(root_group.comm_ctx, "_halo_post_reduce_event", None)
+        if prev_post_ev is None:
+            prev_rs = getattr(root_group.comm_ctx, "reduce_scatter_state", None)
+            prev_post_ev = prev_rs.event if prev_rs is not None else None
         orig_post_backward(*unused)
         if not should_overlap:
             return
         rs_state = getattr(root_group.comm_ctx, "reduce_scatter_state", None)
         if rs_state is None:
             return
+        if prev_post_ev is not None:
+            # Wait for Unit 0 and embed_backbone post-reduce writes on reduce_scatter_stream
+            # before reading their sharded grads on the compute stream behind Root RS.
+            root_group.device_handle.current_stream().wait_event(prev_post_ev)
         pending: list[torch.Tensor] = []
         if tracked_experts:
             exp_grads = [p.grad for p in tracked_experts if p.grad is not None and p.grad.is_cuda]

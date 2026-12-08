@@ -36,12 +36,43 @@ def clear_precomputed_l2_norm_sq(device: torch.device | None = None) -> None:
     _precomputed_buckets.pop(dev_idx, None)
 
 
+def _evict_overlapping_ptrs(dev_idx: int, ptrs: set[int]) -> None:
+    """Drop cached entries whose tracked data_ptr overlaps ``ptrs`` so recycled allocator blocks never alias stale norms."""
+    entries = _precomputed_buckets.get(dev_idx)
+    if not entries:
+        return
+    kept = [(keys, sq) for keys, sq in entries if not any(k[0] in ptrs for k in keys)]
+    if len(kept) != len(entries):
+        if kept:
+            _precomputed_buckets[dev_idx] = kept
+        else:
+            _precomputed_buckets.pop(dev_idx, None)
+
+
 def register_precomputed_l2_norm_sq(tensor: torch.Tensor, sq: torch.Tensor) -> None:
     """Register an externally computed fp32 squared L2 norm scalar for ``tensor`` (keyed by ptr/numel/dtype/version)."""
     if not (tensor.is_cuda and tensor.is_contiguous() and tensor.numel() > 0):
         return
     dev_idx = 0 if tensor.device.index is None else tensor.device.index
-    _precomputed_buckets.setdefault(dev_idx, []).append((frozenset({_tensor_key(tensor)}), sq))
+    key = _tensor_key(tensor)
+    _evict_overlapping_ptrs(dev_idx, {key[0]})
+    _precomputed_buckets.setdefault(dev_idx, []).append((frozenset({key}), sq))
+
+
+def register_precomputed_l2_norm_sq_group(tensors: Sequence[torch.Tensor], sq: torch.Tensor) -> None:
+    """Register a coalesced fp32 squared L2 norm scalar covering all ``tensors`` (reduces stack/sum dispatch overhead)."""
+    if not tensors:
+        return
+    if any(not (t.is_cuda and t.is_contiguous() and t.numel() > 0) for t in tensors):
+        return
+    dev_idx = 0 if tensors[0].device.index is None else tensors[0].device.index
+    if any((0 if t.device.index is None else t.device.index) != dev_idx for t in tensors):
+        return
+    keys = frozenset(_tensor_key(t) for t in tensors)
+    if len(keys) != len(tensors):
+        return
+    _evict_overlapping_ptrs(dev_idx, {k[0] for k in keys})
+    _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
 
 
 def pop_precomputed_l2_norm_sq_map(device: torch.device) -> dict[int, torch.Tensor]:
@@ -73,6 +104,7 @@ def precompute_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.devic
         return
     dev_idx = 0 if device.index is None else device.index
     keys = frozenset(_tensor_key(t) for t in valid)
+    _evict_overlapping_ptrs(dev_idx, {k[0] for k in keys})
     _precomputed_buckets.setdefault(dev_idx, []).append((keys, sq))
 
 
