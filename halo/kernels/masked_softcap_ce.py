@@ -36,7 +36,7 @@ LABEL_IGNORE_INDEX = -100
 _DEFAULT_CHUNK_ROWS = 4096
 _DEFAULT_CE_BLOCK_SIZE = 4096
 _DEFAULT_CE_NUM_WARPS = 8
-_TIGHT_VRAM_BYTES = 8 * 1024 * 1024 * 1024
+_TIGHT_VRAM_BYTES = 12 * 1024 * 1024 * 1024
 _SCALE_CAST_BLOCK_SIZE = 4096
 _LN2 = tl.constexpr(math.log(2.0))
 _LOG2E = tl.constexpr(1.4426950408889634)
@@ -497,8 +497,8 @@ def _load_quack_ce_runtime() -> dict[str, Any] | None:
 
 
 @functools.lru_cache(maxsize=8)
-def _load_quack_softcap_ce(cap_key: float | None) -> dict[str, Any] | None:
-    """Build & cache the SM90 CuTe-DSL scaled-exp epilogue with k hoisted into prepass stat_value."""
+def _load_quack_softcap_ce(cap_key: float) -> dict[str, Any] | None:
+    """Build & cache the SM90 CuTe-DSL softcapped scaled-exp epilogue with k hoisted into prepass stat_value."""
     rt = _load_quack_ce_runtime()
     if rt is None:
         return None
@@ -530,73 +530,54 @@ def _load_quack_softcap_ce(cap_key: float | None) -> dict[str, Any] | None:
         return {"max_log2": acc}
 
     target_op = epi_ops.ColVecLoad("target")
-    if cap_key is not None:
-        cap_f = float(cap_key)
-        inv_cap_f = 1.0 / cap_f
-        cap_log2e_f = cap_f * log2e_const
+    cap_f = float(cap_key)
+    inv_cap_f = 1.0 / cap_f
+    cap_log2e_f = cap_f * log2e_const
 
-        class _SoftcapMaxLog2(epi_ops.GroupedColStatsBase):
-            """Per-(row, tile_N) prepass max -> k = rne(tanh(max/cap)*cap*log2e) computed once per row."""
+    class _SoftcapMaxLog2(epi_ops.GroupedColStatsBase):
+        """Per-(row, tile_N) prepass max -> k = rne(tanh(max/cap)*cap*log2e) computed once per row."""
 
-            combine = "max"
+        combine = "max"
 
-            def __init__(self, name: str):
-                super().__init__(name)
-                self.cap = cap_f
-                self.inv_cap = inv_cap_f
-                self.cap_log2e = cap_log2e_f
+        def __init__(self, name: str):
+            super().__init__(name)
+            self.cap = cap_f
+            self.inv_cap = inv_cap_f
+            self.cap_log2e = cap_log2e_f
 
-            def config_key(self):
-                return (self.cap,)
+        def config_key(self):
+            return (self.cap,)
 
-            @cute.jit
-            def begin(self, gemm, param, smem_tensor, ctx):
-                group_cols = const_expr(self._group_cols(param))
-                assert ctx.tile_N == group_cols, "_SoftcapMaxLog2 groups the whole tile_N"
-                return (self.stats_begin(gemm, smem_tensor, ctx, group_cols),)
+        @cute.jit
+        def begin(self, gemm, param, smem_tensor, ctx):
+            group_cols = const_expr(self._group_cols(param))
+            assert ctx.tile_N == group_cols, "_SoftcapMaxLog2 groups the whole tile_N"
+            return (self.stats_begin(gemm, smem_tensor, ctx, group_cols),)
 
-            @cute.jit
-            def stat_value(self, total, group_cols):
-                z_max_log2 = cute.math.tanh(total * float32_t(self.inv_cap), fastmath=True) * float32_t(self.cap_log2e)
-                return cute.math.roundeven(z_max_log2)
+        @cute.jit
+        def stat_value(self, total, group_cols):
+            z_max_log2 = cute.math.tanh(total * float32_t(self.inv_cap), fastmath=True) * float32_t(self.cap_log2e)
+            return cute.math.roundeven(z_max_log2)
 
-        max_log2_op: Any = _SoftcapMaxLog2("max_log2")
+    max_log2_op: Any = _SoftcapMaxLog2("max_log2")
 
-        @epi_frontend.gemm_epilogue(
-            ops={"max_log2": max_log2_op},
-            prepass=_max_prepass,
-            prepass_outs=("max_log2",),
-            reduces={"sum_exp": epi_ops.ColVecReduce("sum_exp")},
-            outs={"target_logit": epi_ops.ColVecSelect("target_logit", idx_op=target_op)},
-            extra_ops=(
-                max_log2_op.out("max_log2_out"),
-                raw_stats_out_cls("raw_max_out", max_log2_op),
-                target_op,
-            ),
-        )
-        def _epi(acc, max_log2):
-            t = ptanh(acc * float32_t(inv_cap_f))
-            e = pexp2(pfma(t, float32_t(cap_log2e_f), -max_log2))
-            sech2 = pfma(t, -t, float32_t(1.0))
-            return {"D": e * sech2, "sum_exp": e, "target_logit": acc}
-    else:
-        max_log2_op = epi_scaled.MaxLog2("max_log2")
-
-        @epi_frontend.gemm_epilogue(
-            ops={"max_log2": max_log2_op},
-            prepass=_max_prepass,
-            prepass_outs=("max_log2",),
-            reduces={"sum_exp": epi_ops.ColVecReduce("sum_exp")},
-            outs={"target_logit": epi_ops.ColVecSelect("target_logit", idx_op=target_op)},
-            extra_ops=(
-                max_log2_op.out("max_log2_out"),
-                raw_stats_out_cls("raw_max_out", max_log2_op),
-                target_op,
-            ),
-        )
-        def _epi(acc, max_log2):
-            e = pexp2(pfma(acc, float32_t(log2e_const), -max_log2))
-            return {"D": e, "sum_exp": e, "target_logit": acc}
+    @epi_frontend.gemm_epilogue(
+        ops={"max_log2": max_log2_op},
+        prepass=_max_prepass,
+        prepass_outs=("max_log2",),
+        reduces={"sum_exp": epi_ops.ColVecReduce("sum_exp")},
+        outs={"target_logit": epi_ops.ColVecSelect("target_logit", idx_op=target_op)},
+        extra_ops=(
+            max_log2_op.out("max_log2_out"),
+            raw_stats_out_cls("raw_max_out", max_log2_op),
+            target_op,
+        ),
+    )
+    def _epi(acc, max_log2):
+        t = ptanh(acc * float32_t(inv_cap_f))
+        e = pexp2(pfma(t, float32_t(cap_log2e_f), -max_log2))
+        sech2 = pfma(t, -t, float32_t(1.0))
+        return {"D": e * sech2, "sum_exp": e, "target_logit": acc}
 
     return {
         "epi": _epi,
@@ -629,6 +610,8 @@ def _can_use_quack_scaled_exp_ce(
     cap_val: float,
     backend: str,
 ) -> dict[str, Any] | None:
+    # Require bounded softcap <= _QUACK_SOFTCAP_MAX_CAP so lse - ky*ln2 <= 83.4 < ln(FLT_MAX) and
+    # k_t - k_r >= -101 > -126 (provably overflow/underflow-free; uncapped logits stay on chunked CE).
     if (
         backend != "auto"
         or not env_flag("HALO_QUACK_SOFTCAP_CE", True)
@@ -637,7 +620,8 @@ def _can_use_quack_scaled_exp_ce(
         or h_valid.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or has_scale
-        or (has_softcap and not (0.0 < cap_val <= _QUACK_SOFTCAP_MAX_CAP))
+        or not has_softcap
+        or not (0.0 < cap_val <= _QUACK_SOFTCAP_MAX_CAP)
         or torch.are_deterministic_algorithms_enabled()
         or not is_hopper_gpu()
     ):
@@ -651,7 +635,7 @@ def _can_use_quack_scaled_exp_ce(
         or _pick_quack_ce_tile_n1(vocab_size) is None
     ):
         return None
-    return _load_quack_softcap_ce(float(cap_val) if has_softcap else None)
+    return _load_quack_softcap_ce(float(cap_val))
 
 
 def _run_quack_scaled_exp_ce(
@@ -1338,11 +1322,11 @@ def _chunk_rows(
         if avail < _TIGHT_VRAM_BYTES:
             # Tight VRAM (e.g. long-context 16k): cap single reused logits buffer to <= 512 MiB (1024 rows @ 262k bf16).
             budget_bytes = max(256 * 1024 * 1024, min(512 * 1024 * 1024, avail // 4))
-        elif avail >= 16 * 1024 * 1024 * 1024:
+        elif avail >= 20 * 1024 * 1024 * 1024:
             # Plenty of VRAM headroom: cap at 2.0 GiB (4096 rows @ 262k bf16; balances 6144 -> 2x3072 full SM waves).
             budget_bytes = 2 * 1024 * 1024 * 1024
         else:
-            # Moderate headroom (8..16 GiB): target 1.5 GiB (~3072 rows @ 262k bf16).
+            # Moderate headroom (12..20 GiB): target 1.5 GiB (~3072 rows @ 262k bf16).
             budget_bytes = 1536 * 1024 * 1024
     max_rows = max(128, budget_bytes // max(1, vocab_size * max(1, element_size)))
     if max_rows >= 256:
@@ -2196,7 +2180,8 @@ def warm_gemma4_masked_softcap_ce(
         and env_flag("HALO_QUACK_SOFTCAP_CE", True)
         and hidden_size % 8 == 0
         and (logit_scale is None or logit_scale == 1.0)
-        and (softcap is None or 0.0 < float(softcap) <= _QUACK_SOFTCAP_MAX_CAP)
+        and softcap is not None
+        and 0.0 < float(softcap) <= _QUACK_SOFTCAP_MAX_CAP
     ):
         # Pre-compile SM90 QuACK scaled-exp CuTe-DSL kernels (1-chunk and multi-chunk TMA add_to_output).
         hq = torch.zeros((1, 257, hidden_size), device=device, dtype=dtype, requires_grad=True)
