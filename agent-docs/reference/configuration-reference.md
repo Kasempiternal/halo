@@ -168,7 +168,6 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TORCH_NUM_THREADS` | `1` | CPU threads per rank, applied with `torch.set_num_threads` at package import (one process per GPU, so 1 avoids contention); it overrides `OMP_NUM_THREADS`, PyTorch's own knob. Must be `>= 1`; a non-positive value warns and keeps the default. |
 | `HALO_ASYNC_MASKED_CE_IDX` | `1` | `0` disables side-stream async D2H extraction of masked-token `valid_idx` ahead of `self.model(...)` in `lce_forward` for `fused_masked_softcap_ce`. |
 | `HALO_COALESCE_STEP_LOG_SYNC` | `1` | `0` disables coalescing the per-step logging collectives (token counts, data wait, `tr_loss`, and sum-only `WorldMetrics`) into one all-reduce. |
-| `HALO_CUDNN_SLIDING_1K` | `0` | `1` routes static-causal short-window sliding layers (`seq_len <= sliding_window`) through cuDNN SDPA forward paired with Hopper WGMMA FA3 backward instead of mem-efficient forward. |
 | `HALO_EFF_ATTN_CAUSAL` | `1` | `0` switches `_ExactEffFwdFA3BwdAttention` from native `is_causal=True` mem-efficient forward back to an explicit causal bias tensor. |
 | `HALO_EP2_ALLGATHER` | `1` | `0` disables the EP=2 intranode transport fast path (packed NCCL AllGather/ReduceScatter and SymmetricMemory P2P) and falls back to DeepEP. |
 | `HALO_EP2_SYMM_P2P` | `1` | `0` disables the EP=2 Copy-Engine SymmetricMemory P2P DMA backend and uses packed zero-sync NCCL AllGather/ReduceScatter instead. |
