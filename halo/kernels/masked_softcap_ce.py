@@ -5,20 +5,30 @@ and an exact softcap Cut Cross-Entropy fallback with zero ``[rows, V]`` HBM logi
 
 from __future__ import annotations
 
+import functools
+import importlib
+import logging
+import math
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from triton.language.extra.libdevice import expm1 as tl_expm1
 from triton.language.extra.libdevice import log1p as tl_log1p
 from triton.language.extra.libdevice import tanh as tl_tanh
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
+from halo.hardware import is_hopper_gpu
 from halo.kernels.gemma4_cuda_ops import get_gemma4_cuda_ext
 from halo.kernels.tied_embed_grad import (
     is_tied_embed_weight_registered,
     tied_embed_weight_key,
     try_stash_tied_lm_head_grad,
 )
+
+logger = logging.getLogger(__name__)
 
 LABEL_IGNORE_INDEX = -100
 
@@ -28,6 +38,23 @@ _DEFAULT_CE_BLOCK_SIZE = 4096
 _DEFAULT_CE_NUM_WARPS = 8
 _TIGHT_VRAM_BYTES = 8 * 1024 * 1024 * 1024
 _SCALE_CAST_BLOCK_SIZE = 4096
+_LN2 = tl.constexpr(math.log(2.0))
+_LOG2E = tl.constexpr(1.4426950408889634)
+_QUACK_SOFTCAP_MAX_CAP = 35.0
+_sm_count_cache: dict[int, int] = {}
+
+
+def _persistent_dw_grid(device: torch.device, numel: int, block_size: int = _SCALE_CAST_BLOCK_SIZE) -> int:
+    """Persistent CTA grid (~4x SMs) so grad_loss==1.0 exits in ~2us instead of launching ~180k CTAs."""
+    n_blocks = triton.cdiv(numel, block_size)
+    if device.type != "cuda":
+        return max(1, n_blocks)
+    dev_idx = 0 if device.index is None else device.index
+    n_sms = _sm_count_cache.get(dev_idx)
+    if n_sms is None:
+        n_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _sm_count_cache[dev_idx] = n_sms
+    return max(1, min(4 * n_sms, n_blocks))
 
 
 @triton.jit
@@ -280,10 +307,15 @@ def _scale_dw_inplace_kernel(
     if g == 1.0:
         return
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < numel
-    vals = tl.load(dw_ptr + offs, mask=mask, other=0.0).to(tl.float32) * g
-    tl.store(dw_ptr + offs, vals.to(dw_ptr.dtype.element_ty), mask=mask)
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
+    n = numel.to(tl.int64)
+    cur = pid * BLOCK_SIZE
+    while cur < n:
+        idx = cur + tl.arange(0, BLOCK_SIZE)
+        mask = idx < n
+        vals = tl.load(dw_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) * g
+        tl.store(dw_ptr + idx, vals.to(dw_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        cur += stride
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -295,13 +327,536 @@ def _scale_cast_dw_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < numel
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
     g = tl.load(grad_loss_ptr).to(tl.float32)
-    vals = tl.load(dw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    if g != 1.0:
-        vals = vals * g
-    tl.store(out_ptr + offs, vals.to(out_ptr.dtype.element_ty), mask=mask)
+    n = numel.to(tl.int64)
+    cur = pid * BLOCK_SIZE
+    while cur < n:
+        idx = cur + tl.arange(0, BLOCK_SIZE)
+        mask = idx < n
+        vals = tl.load(dw_ptr + idx, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if g != 1.0:
+            vals = vals * g
+        tl.store(out_ptr + idx, vals.to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        cur += stride
+
+
+# ---------------------------------------------------------------------------
+# Variant 1b: Hopper SM90 Softcapped QuACK Scaled-Exp Linear Cross-Entropy
+# Eliminates BF16 logit quantization + standalone CE pass via WGMMA epilogue.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["M", "T", "D", "V", "stride_xm", "ignore_index", "cap", "inv_cap", "inv_denom_scalar"])
+def _softcap_lce_glue_row_kernel(
+    kk_ptr,
+    raw_max_ptr,
+    sum_exp_ptr,
+    x_ptr,
+    target_ptr,
+    ay_ptr,
+    e_ptr,
+    loss_ptr,
+    correct_ptr,
+    kr_ptr,
+    v_ptr,
+    xs_ptr,
+    inv_denom_ptr,
+    M,
+    T,
+    D,
+    V,
+    stride_xm,
+    ignore_index,
+    cap,
+    inv_cap,
+    inv_denom_scalar,
+    TILE_N1: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    HAS_INV_DENOM_PTR: tl.constexpr,
+    WRITE_E_FIX: tl.constexpr,
+    WRITE_XS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64)
+    offs_t = tl.arange(0, BLOCK_T)
+    mt = offs_t < T
+    se = tl.load(sum_exp_ptr + i * T + offs_t, mask=mt, other=0.0)
+    k = tl.load(kk_ptr + i * T + offs_t, mask=mt, other=-float("inf"))
+    k_r = tl.max(tl.where(mt, k, -float("inf")), 0)
+    se_total = tl.sum(tl.where(mt, se * tl.exp2(k - k_r), 0.0), 0)
+    lse = k_r * _LN2 + tl.log(se_total)
+
+    y = tl.load(target_ptr + i).to(tl.int64)
+    valid = (y != ignore_index) & (y >= 0) & (y < V)
+    ay = tl.load(ay_ptr + i, mask=valid, other=0.0)
+    if HAS_SOFTCAP:
+        ty = _mufu_tanh_f32(ay * inv_cap)
+        zy = ty * cap
+        sech2_y = 1.0 - ty * ty
+    else:
+        zy = ay
+        sech2_y = 1.0
+
+    amax = tl.load(raw_max_ptr + i * T + offs_t, mask=mt, other=-float("inf"))
+    global_amax = tl.max(tl.where(mt, amax, -float("inf")), 0)
+    global_zmax = _mufu_tanh_f32(global_amax * inv_cap) * cap if HAS_SOFTCAP else global_amax
+    # Match lowest-index argmax tie-breaking for all-equal rows (e.g. zero-initialized weights).
+    all_eq = (global_zmax == zy) & (se_total >= (V.to(tl.float32) - 0.5) * tl.exp2(zy * _LOG2E - k_r))
+    is_best = tl.where(all_eq, y == 0, (zy >= global_zmax) & (ay >= global_amax))
+    tl.store(correct_ptr + i, tl.where(valid & is_best, 1, 0).to(tl.int32))
+    tl.store(loss_ptr + i, tl.where(valid, lse - zy, 0.0))
+    tl.store(kr_ptr + i, k_r)
+
+    if WRITE_E_FIX:
+        ky = tl.load(kk_ptr + i * T + (y // TILE_N1), mask=valid, other=0.0)
+        fix = tl_expm1(zy - lse) * sech2_y * tl.exp(lse - ky * _LN2)
+        tl.store(e_ptr + i * V + y, fix.to(tl.bfloat16), mask=valid)
+
+    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
+    v = tl.where(valid, tl.exp(k_r * _LN2 - lse) * inv_denom, 0.0)
+    tl.store(v_ptr + i, v)
+    if WRITE_XS:
+        offs_d = tl.arange(0, BLOCK_D)
+        for d0 in range(0, D, BLOCK_D):
+            md = d0 + offs_d < D
+            xv = tl.load(x_ptr + i * stride_xm + d0 + offs_d, mask=md, other=0.0).to(tl.float32)
+            tl.store(xs_ptr + i * D + d0 + offs_d, (xv * v).to(tl.bfloat16), mask=md)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_quack_ce_runtime() -> dict[str, Any] | None:
+    """Lazily import SM90 QuACK + CuTe-DSL building blocks once."""
+    if not is_hopper_gpu():
+        return None
+    try:
+        cutlass_mod = importlib.import_module("cutlass")
+        cute = importlib.import_module("cutlass.cute")
+        epi_frontend = importlib.import_module("quack.epilogue.frontend")
+        epi_library = importlib.import_module("quack.epilogue.library")
+        epi_math = importlib.import_module("quack.epilogue.math")
+        epi_ops = importlib.import_module("quack.epilogue.ops")
+        epi_scaled = importlib.import_module("quack.epilogue.scaled_exp")
+        quack_lce = importlib.import_module("quack.linear_cross_entropy")
+        op_host = importlib.import_module("quack.operand_transform.host")
+    except Exception as exc:
+        logger.debug("quack scaled-exp CE unavailable: %s", exc)
+        return None
+
+    class _RawGroupedColStatsOut(epi_ops.GroupedColStatsOut):
+        """Writes raw per-(row, group) prepass stat directly (before stat_value) for exact argmax."""
+
+        def config_key(self):
+            return ("raw", self.stats_op.cache_key())
+
+        @cute.jit
+        def end_loop_finish(self, gemm, param, staged, tile_coord_mnkl, varlen_manager):
+            state, tidx = staged
+            s_stats, num_epi_threads = state
+            rows, groups, warps_n = getattr(gemm, self.stats_op._stats_shape_attr())
+            combine = self.stats_op._combine_op()
+            batch_idx = tile_coord_mnkl[3]
+            limit_m = min(varlen_manager.len_m(batch_idx) - tile_coord_mnkl[0] * rows, rows)
+            if cutlass_mod.const_expr(cute.rank(param) == 3):
+                m_out = param[batch_idx, None, None]
+            elif cutlass_mod.const_expr(varlen_manager.varlen_m):
+                m_out = cute.domain_offset((varlen_manager.params.cu_seqlens_m[batch_idx],), param)
+            else:
+                m_out = param
+            limit_g = m_out.shape[1]
+            row0 = tile_coord_mnkl[0] * rows
+            g0 = tile_coord_mnkl[1] * groups
+            total_slots = cutlass_mod.const_expr(rows * groups)
+            for i0 in cutlass_mod.range(0, total_slots, num_epi_threads, unroll_full=True):
+                i = i0 + tidx
+                if i < total_slots:
+                    r = i // groups
+                    g = i % groups
+                    if r < limit_m and g0 + g < limit_g:
+                        stat = s_stats[r, g, 0]
+                        for w in cutlass_mod.range_constexpr(1, warps_n):
+                            stat = combine(stat, s_stats[r, g, w])
+                        m_out[row0 + r, g0 + g] = stat
+
+    return {
+        "cutlass": cutlass_mod,
+        "cute": cute,
+        "epi_frontend": epi_frontend,
+        "epi_math": epi_math,
+        "epi_ops": epi_ops,
+        "epi_scaled": epi_scaled,
+        "raw_stats_out_cls": _RawGroupedColStatsOut,
+        "identity_epi": epi_library.identity_epi,
+        "dx_scale": quack_lce._lce_dx_scale,
+        "dw_scale": quack_lce._lce_dw_scale,
+        "vscale_epi": quack_lce._lce_vscale_epi,
+        "glue_strip": quack_lce._lce_glue_strip,
+        "transform_a_operand": op_host.transform_a_operand,
+    }
+
+
+@functools.lru_cache(maxsize=8)
+def _load_quack_softcap_ce(cap_key: float | None) -> dict[str, Any] | None:
+    """Build & cache the SM90 CuTe-DSL scaled-exp epilogue with k hoisted into prepass stat_value."""
+    rt = _load_quack_ce_runtime()
+    if rt is None:
+        return None
+    cutlass_mod = rt["cutlass"]
+    cute = rt["cute"]
+    epi_frontend = rt["epi_frontend"]
+    epi_math = rt["epi_math"]
+    epi_ops = rt["epi_ops"]
+    epi_scaled = rt["epi_scaled"]
+    raw_stats_out_cls = rt["raw_stats_out_cls"]
+
+    float32_t = cutlass_mod.Float32
+    const_expr = cutlass_mod.const_expr
+    f2_t = epi_math.F2
+    pexp2 = epi_math.pexp2
+    log2e_const = float(epi_scaled.LOG2E)
+
+    def ptanh(v):
+        if isinstance(v, tuple):
+            return f2_t(cute.math.tanh(v[0], fastmath=True), cute.math.tanh(v[1], fastmath=True))
+        return cute.math.tanh(v, fastmath=True)
+
+    def pfma(a, b, c):
+        if isinstance(a, f2_t):
+            return a.fma(b, c)
+        return a * b + c
+
+    def _max_prepass(acc):
+        return {"max_log2": acc}
+
+    target_op = epi_ops.ColVecLoad("target")
+    if cap_key is not None:
+        cap_f = float(cap_key)
+        inv_cap_f = 1.0 / cap_f
+        cap_log2e_f = cap_f * log2e_const
+
+        class _SoftcapMaxLog2(epi_ops.GroupedColStatsBase):
+            """Per-(row, tile_N) prepass max -> k = rne(tanh(max/cap)*cap*log2e) computed once per row."""
+
+            combine = "max"
+
+            def __init__(self, name: str):
+                super().__init__(name)
+                self.cap = cap_f
+                self.inv_cap = inv_cap_f
+                self.cap_log2e = cap_log2e_f
+
+            def config_key(self):
+                return (self.cap,)
+
+            @cute.jit
+            def begin(self, gemm, param, smem_tensor, ctx):
+                group_cols = const_expr(self._group_cols(param))
+                assert ctx.tile_N == group_cols, "_SoftcapMaxLog2 groups the whole tile_N"
+                return (self.stats_begin(gemm, smem_tensor, ctx, group_cols),)
+
+            @cute.jit
+            def stat_value(self, total, group_cols):
+                z_max_log2 = cute.math.tanh(total * float32_t(self.inv_cap), fastmath=True) * float32_t(self.cap_log2e)
+                return cute.math.roundeven(z_max_log2)
+
+        max_log2_op: Any = _SoftcapMaxLog2("max_log2")
+
+        @epi_frontend.gemm_epilogue(
+            ops={"max_log2": max_log2_op},
+            prepass=_max_prepass,
+            prepass_outs=("max_log2",),
+            reduces={"sum_exp": epi_ops.ColVecReduce("sum_exp")},
+            outs={"target_logit": epi_ops.ColVecSelect("target_logit", idx_op=target_op)},
+            extra_ops=(
+                max_log2_op.out("max_log2_out"),
+                raw_stats_out_cls("raw_max_out", max_log2_op),
+                target_op,
+            ),
+        )
+        def _epi(acc, max_log2):
+            t = ptanh(acc * float32_t(inv_cap_f))
+            e = pexp2(pfma(t, float32_t(cap_log2e_f), -max_log2))
+            sech2 = pfma(t, -t, float32_t(1.0))
+            return {"D": e * sech2, "sum_exp": e, "target_logit": acc}
+    else:
+        max_log2_op = epi_scaled.MaxLog2("max_log2")
+
+        @epi_frontend.gemm_epilogue(
+            ops={"max_log2": max_log2_op},
+            prepass=_max_prepass,
+            prepass_outs=("max_log2",),
+            reduces={"sum_exp": epi_ops.ColVecReduce("sum_exp")},
+            outs={"target_logit": epi_ops.ColVecSelect("target_logit", idx_op=target_op)},
+            extra_ops=(
+                max_log2_op.out("max_log2_out"),
+                raw_stats_out_cls("raw_max_out", max_log2_op),
+                target_op,
+            ),
+        )
+        def _epi(acc, max_log2):
+            e = pexp2(pfma(acc, float32_t(log2e_const), -max_log2))
+            return {"D": e, "sum_exp": e, "target_logit": acc}
+
+    return {
+        "epi": _epi,
+        "identity_epi": rt["identity_epi"],
+        "dx_scale": rt["dx_scale"],
+        "dw_scale": rt["dw_scale"],
+        "vscale_epi": rt["vscale_epi"],
+        "glue_strip": rt["glue_strip"],
+        "transform_a_operand": rt["transform_a_operand"],
+    }
+
+
+def _pick_quack_ce_tile_n1(vocab_size: int) -> int | None:
+    env_tn = env_non_negative_int("HALO_QUACK_CE_TILE_N", 0)
+    if env_tn in (64, 128, 192, 256) and vocab_size % env_tn == 0:
+        return env_tn
+    # Prefer Hopper Ping-Pong widths (<= 208) so two-phase softcap/exp2 epilogue hides behind WGMMA.
+    for tile_n1 in (192, 128, 256, 64):
+        if vocab_size % tile_n1 == 0:
+            return tile_n1
+    return None
+
+
+def _can_use_quack_scaled_exp_ce(
+    h_valid: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    has_scale: bool,
+    has_softcap: bool,
+    cap_val: float,
+    backend: str,
+) -> dict[str, Any] | None:
+    if (
+        backend != "auto"
+        or not env_flag("HALO_QUACK_SOFTCAP_CE", True)
+        or not h_valid.is_cuda
+        or not weight.is_cuda
+        or h_valid.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or has_scale
+        or (has_softcap and not (0.0 < cap_val <= _QUACK_SOFTCAP_MAX_CAP))
+        or torch.are_deterministic_algorithms_enabled()
+        or not is_hopper_gpu()
+    ):
+        return None
+    vocab_size, hidden_size = weight.shape
+    if (
+        vocab_size % 128 != 0
+        or hidden_size % 8 != 0
+        or h_valid.stride(-1) != 1
+        or weight.stride(-1) != 1
+        or _pick_quack_ce_tile_n1(vocab_size) is None
+    ):
+        return None
+    return _load_quack_softcap_ce(float(cap_val) if has_softcap else None)
+
+
+def _run_quack_scaled_exp_ce(
+    qops: dict[str, Any],
+    h_valid: torch.Tensor,
+    weight: torch.Tensor,
+    t_valid: torch.Tensor,
+    *,
+    chunk: int,
+    has_softcap: bool,
+    cap_val: float,
+    inv_cap_val: float,
+    inv_denom_t: torch.Tensor | None,
+    inv_denom_scalar: float,
+    needs_dh_valid: bool,
+    needs_w: bool,
+    dw_accum_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Run Hopper SM90 scaled-exp linear CE (softcapped or plain) with sparse target fix and TMA add_to_output."""
+    device = h_valid.device
+    n_valid, hidden_size = h_valid.shape
+    vocab_size = weight.shape[0]
+    tile_n1 = _pick_quack_ce_tile_n1(vocab_size)
+    assert tile_n1 is not None
+    # QuACK strip GEMMs require 128-row aligned chunks.
+    chunk_q = max(128, ((chunk + 127) // 128) * 128)
+    n_tiles = vocab_size // tile_n1
+    rk = vocab_size // 64
+    num_chunks = -(-n_valid // chunk_q)
+    rem = n_valid - (num_chunks - 1) * chunk_q
+    rem_pad = -(-rem // 128) * 128
+    cs = chunk_q if num_chunks > 1 else rem_pad
+    n_pad = (num_chunks - 1) * chunk_q + rem_pad
+
+    if h_valid.stride(0) % 8 != 0:
+        h_valid = h_valid.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if t_valid.dtype not in (torch.int32, torch.int64) or not t_valid.is_contiguous():
+        t_valid = t_valid.to(torch.int64).contiguous()
+
+    # Single-chunk dW already accumulates in FP32 inside WGMMA registers; storing weight.dtype avoids FP32 HBM roundtrip.
+    accum_dtype = dw_accum_dtype if (dw_accum_dtype is not None and num_chunks > 1) else weight.dtype
+    loss_rows = torch.empty((n_pad,), device=device, dtype=torch.float32)
+    correct_rows = torch.empty((n_pad,), device=device, dtype=torch.int32)
+    dh_valid = torch.empty((n_pad, hidden_size), device=device, dtype=h_valid.dtype) if needs_dh_valid else None
+    dw = torch.empty((vocab_size, hidden_size), device=device, dtype=accum_dtype) if needs_w else None
+
+    e_buf = torch.empty((cs, vocab_size), device=device, dtype=h_valid.dtype)
+    sum_exp = torch.empty((cs, n_tiles), device=device, dtype=torch.float32)
+    raw_max = torch.empty((cs, n_tiles), device=device, dtype=torch.float32)
+    kk = torch.empty((cs, n_tiles), device=device, dtype=torch.float32)
+    ay = torch.empty((cs,), device=device, dtype=torch.float32)
+    kr = torch.empty((cs,), device=device, dtype=torch.float32)
+    v_row = torch.empty((cs,), device=device, dtype=torch.float32)
+    need_strips = needs_dh_valid or needs_w
+    strip = torch.empty((rk, cs), device=device, dtype=h_valid.dtype) if need_strips else None
+    strip_last = (
+        torch.empty((rk, rem_pad), device=device, dtype=h_valid.dtype)
+        if (need_strips and num_chunks > 1 and rem_pad != chunk_q)
+        else strip
+    )
+    xs = torch.empty((cs, hidden_size), device=device, dtype=h_valid.dtype) if needs_w else None
+
+    x_last = None
+    t_last = None
+    if rem_pad != rem:
+        x_last = torch.zeros((rem_pad, hidden_size), device=device, dtype=h_valid.dtype)
+        x_last[:rem].copy_(h_valid[n_valid - rem :])
+        t_last = torch.full((rem_pad,), LABEL_IGNORE_INDEX, device=device, dtype=t_valid.dtype)
+        t_last[:rem].copy_(t_valid[n_valid - rem :])
+
+    g1_pingpong = tile_n1 <= 208
+    tile_n2 = 192 if hidden_size % 192 == 0 else 256
+    # Avoid odd-N-tile cluster_N=2 OOB CTA waste on dW (e.g. H=2816, tile_N=256 -> 11 tiles); multicast xs along M instead.
+    dw_n_tiles = (hidden_size + tile_n2 - 1) // tile_n2
+    dw_cluster_m, dw_cluster_n = (2, 1) if (vocab_size % 256 == 0 and dw_n_tiles % 2 != 0) else (1, 2)
+    has_inv_denom_ptr = inv_denom_t is not None
+    inv_denom_arg = inv_denom_t if has_inv_denom_ptr else v_row
+    epi_mod = qops["epi"]
+    transform_a_operand = qops["transform_a_operand"]
+    dx_scale = qops["dx_scale"]
+    dw_scale = qops["dw_scale"]
+    vscale_epi = qops["vscale_epi"]
+    identity_epi = qops["identity_epi"]
+    glue_strip = qops["glue_strip"]
+
+    for i in range(num_chunks):
+        start = i * chunk_q
+        is_last = i == num_chunks - 1
+        n_rows = rem_pad if is_last else chunk_q
+        if is_last and x_last is not None:
+            x_c, t_c = x_last, t_last
+        else:
+            x_c = h_valid[start : start + n_rows]
+            t_c = t_valid[start : start + n_rows]
+        m_e = e_buf[:n_rows]
+        se_c = sum_exp[:n_rows]
+        rm_c = raw_max[:n_rows]
+        kk_c = kk[:n_rows]
+        ay_c = ay[:n_rows]
+        kr_c = kr[:n_rows]
+        v_c = v_row[:n_rows]
+        xs_c = xs[:n_rows] if needs_w and xs is not None else v_c
+        epi_args: dict[str, Any] = {
+            "max_log2": tile_n1,
+            "sum_exp": se_c,
+            "max_log2_out": kk_c,
+            "raw_max_out": rm_c,
+            "target": t_c,
+            "target_logit": ay_c,
+        }
+        epi_mod.gemm(
+            x_c,
+            weight,
+            m_e,
+            epi_args=epi_args,
+            tile_M=128,
+            tile_N=tile_n1,
+            cluster_M=2,
+            cluster_N=1,
+            pingpong=g1_pingpong,
+        )
+        _softcap_lce_glue_row_kernel[(n_rows,)](
+            kk_c,
+            rm_c,
+            se_c,
+            x_c,
+            t_c,
+            ay_c,
+            m_e,
+            loss_rows[start : start + n_rows],
+            correct_rows[start : start + n_rows],
+            kr_c,
+            v_c,
+            xs_c,
+            inv_denom_arg,
+            n_rows,
+            n_tiles,
+            hidden_size,
+            vocab_size,
+            x_c.stride(0),
+            LABEL_IGNORE_INDEX,
+            float(cap_val),
+            float(inv_cap_val),
+            inv_denom_scalar,
+            TILE_N1=tile_n1,
+            HAS_SOFTCAP=has_softcap,
+            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
+            WRITE_E_FIX=need_strips,
+            WRITE_XS=needs_w,
+            BLOCK_T=triton.next_power_of_2(n_tiles),
+            BLOCK_D=256,
+            num_warps=4,
+        )
+        if need_strips:
+            strip_c = strip_last if is_last else strip
+            assert strip_c is not None
+            glue_strip[(triton.cdiv(n_tiles, 64), triton.cdiv(n_rows, 64))](
+                kk_c,
+                kr_c,
+                strip_c,
+                n_rows,
+                n_tiles,
+                REP=tile_n1 // 64,
+                BLOCK_M=64,
+                BLOCK_T=64,
+                num_warps=4,
+            )
+            if needs_dh_valid and dh_valid is not None:
+                bundle_dx = transform_a_operand(dx_scale, m_e, {"u": strip_c}, 128, 64)
+                vscale_epi.gemm(
+                    bundle_dx,
+                    weight.mT,
+                    dh_valid[start : start + n_rows],
+                    epi_args={"v": v_c.unsqueeze(0)},
+                    transform_a=dx_scale,
+                    tile_M=128,
+                    tile_N=tile_n2,
+                    tile_K=64,
+                    cluster_M=2,
+                    cluster_N=1,
+                )
+            if needs_w and dw is not None:
+                bundle_dw = transform_a_operand(dw_scale, m_e.t(), {"u": strip_c}, 128, 64)
+                identity_epi.gemm(
+                    bundle_dw,
+                    xs_c.mT,
+                    dw,
+                    epi_args={},
+                    transform_a=dw_scale,
+                    add_to_output=i > 0,
+                    tile_M=128,
+                    tile_N=tile_n2,
+                    tile_K=64,
+                    cluster_M=dw_cluster_m,
+                    cluster_N=dw_cluster_n,
+                )
+
+    loss_sum = loss_rows[:n_valid].sum()
+    correct_sum = correct_rows[:n_valid].sum()
+    loss = loss_sum * inv_denom_t if has_inv_denom_ptr else loss_sum * inv_denom_scalar
+    acc = correct_sum.float() / float(n_valid)
+    dh_out = dh_valid[:n_valid] if needs_dh_valid and dh_valid is not None else None
+    return loss, acc, dh_out, dw
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_cols", "stride_row"])
@@ -744,7 +1299,9 @@ def _resolve_denom(
     """Return ``(inv_denom_tensor_or_None, inv_denom_scalar)`` without triggering CUDA host syncs."""
     if isinstance(num_items_in_batch, torch.Tensor):
         if num_items_in_batch.is_cuda:
-            inv_denom_t = torch.reciprocal(num_items_in_batch.detach().to(device=device, dtype=torch.float32).clamp(min=1.0))
+            inv_denom_t = torch.reciprocal(
+                num_items_in_batch.detach().to(device=device, dtype=torch.float32).clamp(min=1.0)
+            )
             return inv_denom_t.reshape(()), 1.0
         denom = max(float(num_items_in_batch.item()), 1.0)
         return None, 1.0 / denom
@@ -755,12 +1312,10 @@ def _resolve_denom(
 
 
 def _available_cuda_bytes(device: torch.device | None = None) -> int:
-    """Conservative available VRAM including allocator-cached blocks outside driver-free memory."""
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    allocated = torch.cuda.memory_allocated(device)
-    # Use half of (total - allocated) as a conservative ceiling when CUDA graph pools hold reserved segments.
-    headroom = max(0, total_bytes - allocated) // 2
-    return max(free_bytes, headroom)
+    """Conservative available VRAM: driver-free memory plus half of PyTorch's free cached segments."""
+    free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return free_bytes + cached_free // 2
 
 
 def _chunk_rows(
@@ -773,19 +1328,30 @@ def _chunk_rows(
 ) -> int:
     if chunk_size is not None and chunk_size > 0:
         return min(n_valid, int(chunk_size))
+    env_chunk = env_non_negative_int("HALO_LM_HEAD_CHUNK_ROWS", 0)
+    if env_chunk > 0:
+        return min(n_valid, env_chunk)
     budget_bytes = 2 * 1024 * 1024 * 1024
     if torch.cuda.is_available():
         free_bytes = _available_cuda_bytes() if avail_bytes is None else avail_bytes
         avail = max(0, free_bytes - reserve_bytes)
         if avail < _TIGHT_VRAM_BYTES:
-            budget_bytes = max(256 * 1024 * 1024, min(budget_bytes, avail // 3))
+            # Tight VRAM (e.g. long-context 16k): cap single reused logits buffer to <= 512 MiB (1024 rows @ 262k bf16).
+            budget_bytes = max(256 * 1024 * 1024, min(512 * 1024 * 1024, avail // 4))
         elif avail >= 16 * 1024 * 1024 * 1024:
-            # Plenty of H200 VRAM headroom: avoid 2-chunk addmm splits on ~4k-6k valid tokens (1024x6).
-            budget_bytes = 3 * 1024 * 1024 * 1024 + 512 * 1024 * 1024
+            # Plenty of VRAM headroom: cap at 2.0 GiB (4096 rows @ 262k bf16; balances 6144 -> 2x3072 full SM waves).
+            budget_bytes = 2 * 1024 * 1024 * 1024
+        else:
+            # Moderate headroom (8..16 GiB): target 1.5 GiB (~3072 rows @ 262k bf16).
+            budget_bytes = 1536 * 1024 * 1024
     max_rows = max(128, budget_bytes // max(1, vocab_size * max(1, element_size)))
     if max_rows >= 256:
         max_rows = (max_rows // 256) * 256
-    return min(n_valid, max_rows)
+    if n_valid <= max_rows:
+        return n_valid
+    num_chunks = (n_valid + max_rows - 1) // max_rows
+    balanced = (((n_valid + num_chunks - 1) // num_chunks + 127) // 128) * 128
+    return min(n_valid, max(128, min(max_rows, balanced)))
 
 
 def _select_backend(
@@ -1065,118 +1631,164 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                 reserve_bytes=dw_bytes,
                 avail_bytes=avail_bytes,
             )
-            # Bucket M to multiples of 128 on large batches (n_valid >= 2048) so cuBLASLt caches plans across
-            # variable-completion steps; keep tight align-8 on small batches (1024x1) to avoid wasted GEMM FLOPs.
-            pad_mult = 128 if n_valid >= 2048 else 8
-            align_pad = h_valid.is_cuda and (chunk % pad_mult == 0 or chunk >= n_valid)
-            n_pad = ((n_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else n_valid
-            if n_pad > n_valid:
-                h_padded = torch.zeros((n_pad, H), device=device, dtype=weight.dtype)
-                h_padded[:n_valid].copy_(h_valid)
-                h_proj_buf = h_padded
-            else:
-                h_proj_buf = h_valid
-            dh_valid = torch.empty((n_pad, H), device=device, dtype=weight.dtype) if needs_dh_valid else None
-            dw = None
-
-            loss_sum = hidden.new_zeros((), dtype=torch.float32)
-            correct_sum = hidden.new_zeros((), dtype=torch.int64)
-            inv_denom_arg = inv_denom_t if has_inv_denom_ptr else empty
-
-            for start in range(0, n_valid, chunk):
-                end_valid = min(start + chunk, n_valid)
-                rows_valid = end_valid - start
-                rows_pad = ((rows_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else rows_valid
-                end_pad = start + rows_pad
-                hc = h_proj_buf[start:end_pad]
-                tc = t_valid[start:end_valid]
-
-                logits_c = torch.matmul(hc, weight.t())
-                row_loss = torch.empty((rows_valid,), device=device, dtype=torch.float32)
-                row_correct = torch.empty((rows_valid,), device=device, dtype=torch.int32)
-                cuda_ext = (
-                    get_gemma4_cuda_ext()
-                    if (
-                        device.type == "cuda"
-                        and logits_c.dtype == torch.bfloat16
-                        and logits_c.stride(1) == 1
-                        and (logits_c.data_ptr() & 15) == 0
-                        and (logits_c.stride(0) & 7) == 0
-                        and env_flag("HALO_CUDA_SOFTCAP_CE", True)
-                    )
-                    else None
-                )
-                if cuda_ext is not None and hasattr(cuda_ext, "softcap_ce_inplace_bf16_exact"):
-                    tc_i64 = tc if tc.dtype == torch.int64 and tc.is_contiguous() else tc.to(torch.int64).contiguous()
-                    cuda_ext.softcap_ce_inplace_bf16_exact(
-                        logits_c[:rows_valid],
-                        tc_i64,
-                        row_loss,
-                        row_correct,
-                        inv_denom_arg,
-                        scale_val,
-                        cap_val,
-                        inv_cap_val,
-                        inv_denom_scalar,
-                        has_scale,
-                        has_softcap,
-                        has_inv_denom_ptr,
-                    )
-                else:
-                    use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
-                    _softcap_ce_inplace_kernel[(rows_valid,)](
-                        logits_c,
-                        tc,
-                        row_loss,
-                        row_correct,
-                        inv_denom_arg,
-                        rows_valid,
-                        vocab_size,
-                        logits_c.stride(0),
-                        scale_val,
-                        cap_val,
-                        inv_cap_val,
-                        inv_denom_scalar,
-                        HAS_SCALE=has_scale,
-                        HAS_SOFTCAP=has_softcap,
-                        HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-                        BLOCK_SIZE=ce_block_size,
-                        USE_MUFU_TANH=use_mufu_ce,
-                        EXACT_MULT=(vocab_size % ce_block_size == 0),
-                        num_warps=ce_num_warps,
-                    )
-                if rows_pad > rows_valid:
-                    logits_c[rows_valid:].zero_()
-                loss_sum = loss_sum + row_loss.sum()
-                correct_sum = correct_sum + row_correct.sum()
-
-                if needs_dh_valid:
-                    torch.matmul(logits_c, weight, out=dh_valid[start:end_pad])
-                if needs_w:
-                    if dw is None:
-                        if accum_dtype == weight.dtype:
-                            dw = torch.mm(logits_c.t(), hc)
-                        else:
-                            dw = torch.mm(logits_c.t(), hc, out_dtype=accum_dtype)
-                    else:
-                        if accum_dtype == weight.dtype:
-                            torch.addmm(dw, logits_c.t(), hc, out=dw)
-                        else:
-                            torch.addmm(dw, logits_c.t(), hc, out_dtype=accum_dtype, out=dw)
-
-            loss = loss_sum * inv_denom_t if has_inv_denom_ptr else loss_sum * inv_denom_scalar
-            acc = correct_sum.float() / float(n_valid)
-            dh_out = dh_valid[:n_valid] if needs_dh_valid and dh_valid is not None else empty
-
-            ctx.save_for_backward(
-                valid_idx_t,
-                dh_out,
-                dw if needs_w else empty,
-                rstd,
-                h3 if apply_norm else empty,
-                norm_weight if has_norm_w else empty,
+            qops = _can_use_quack_scaled_exp_ce(
+                h_valid,
+                weight,
+                has_scale=has_scale,
+                has_softcap=has_softcap,
+                cap_val=cap_val,
+                backend=backend,
             )
-            ctx.backend_used = "chunked"
+            if qops is not None:
+                loss, acc, dh_q, dw_q = _run_quack_scaled_exp_ce(
+                    qops,
+                    h_valid,
+                    weight,
+                    t_valid,
+                    chunk=chunk,
+                    has_softcap=has_softcap,
+                    cap_val=cap_val,
+                    inv_cap_val=inv_cap_val,
+                    inv_denom_t=inv_denom_t,
+                    inv_denom_scalar=inv_denom_scalar,
+                    needs_dh_valid=needs_dh_valid,
+                    needs_w=needs_w,
+                    dw_accum_dtype=dw_accum_dtype,
+                )
+                ctx.save_for_backward(
+                    valid_idx_t,
+                    dh_q if needs_dh_valid and dh_q is not None else empty,
+                    dw_q if needs_w and dw_q is not None else empty,
+                    rstd,
+                    h3 if apply_norm else empty,
+                    norm_weight if has_norm_w else empty,
+                )
+                ctx.backend_used = "quack_scaled_exp"
+            else:
+                # Bucket M to multiples of 128 on large batches (n_valid >= 2048) so cuBLASLt caches plans across
+                # variable-completion steps; keep tight align-8 on small batches (1024x1) to avoid wasted GEMM FLOPs.
+                pad_mult = 128 if n_valid >= 2048 else 8
+                align_pad = h_valid.is_cuda and (chunk % pad_mult == 0 or chunk >= n_valid)
+                n_pad = ((n_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else n_valid
+                if n_pad > n_valid:
+                    h_padded = torch.zeros((n_pad, H), device=device, dtype=weight.dtype)
+                    h_padded[:n_valid].copy_(h_valid)
+                    h_proj_buf = h_padded
+                else:
+                    h_proj_buf = h_valid
+                dh_valid = torch.empty((n_pad, H), device=device, dtype=weight.dtype) if needs_dh_valid else None
+                dw = None
+
+                # Preallocate ONE logits chunk buffer reused across iterations so multi-chunk runs never
+                # hold two [chunk, V] tensors live simultaneously during torch.matmul reassignment.
+                first_valid = min(chunk, n_valid)
+                first_pad = ((first_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else first_valid
+                logits_buf = torch.empty((first_pad, vocab_size), device=device, dtype=weight.dtype)
+                row_loss_buf = torch.empty((first_valid,), device=device, dtype=torch.float32)
+                row_correct_buf = torch.empty((first_valid,), device=device, dtype=torch.int32)
+                w_t = weight.t()
+
+                loss_sum = hidden.new_zeros((), dtype=torch.float32)
+                correct_sum = hidden.new_zeros((), dtype=torch.int64)
+                inv_denom_arg = inv_denom_t if has_inv_denom_ptr else empty
+
+                for start in range(0, n_valid, chunk):
+                    end_valid = min(start + chunk, n_valid)
+                    rows_valid = end_valid - start
+                    rows_pad = ((rows_valid + pad_mult - 1) // pad_mult) * pad_mult if align_pad else rows_valid
+                    end_pad = start + rows_pad
+                    hc = h_proj_buf[start:end_pad]
+                    tc = t_valid[start:end_valid]
+
+                    logits_c = logits_buf[:rows_pad]
+                    torch.mm(hc, w_t, out=logits_c)
+                    row_loss = row_loss_buf[:rows_valid]
+                    row_correct = row_correct_buf[:rows_valid]
+                    cuda_ext = (
+                        get_gemma4_cuda_ext()
+                        if (
+                            device.type == "cuda"
+                            and logits_c.dtype == torch.bfloat16
+                            and logits_c.stride(1) == 1
+                            and (logits_c.data_ptr() & 15) == 0
+                            and (logits_c.stride(0) & 7) == 0
+                            and env_flag("HALO_CUDA_SOFTCAP_CE", True)
+                        )
+                        else None
+                    )
+                    if cuda_ext is not None and hasattr(cuda_ext, "softcap_ce_inplace_bf16_exact"):
+                        tc_i64 = (
+                            tc if tc.dtype == torch.int64 and tc.is_contiguous() else tc.to(torch.int64).contiguous()
+                        )
+                        cuda_ext.softcap_ce_inplace_bf16_exact(
+                            logits_c[:rows_valid],
+                            tc_i64,
+                            row_loss,
+                            row_correct,
+                            inv_denom_arg,
+                            scale_val,
+                            cap_val,
+                            inv_cap_val,
+                            inv_denom_scalar,
+                            has_scale,
+                            has_softcap,
+                            has_inv_denom_ptr,
+                        )
+                    else:
+                        use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
+                        _softcap_ce_inplace_kernel[(rows_valid,)](
+                            logits_c,
+                            tc,
+                            row_loss,
+                            row_correct,
+                            inv_denom_arg,
+                            rows_valid,
+                            vocab_size,
+                            logits_c.stride(0),
+                            scale_val,
+                            cap_val,
+                            inv_cap_val,
+                            inv_denom_scalar,
+                            HAS_SCALE=has_scale,
+                            HAS_SOFTCAP=has_softcap,
+                            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
+                            BLOCK_SIZE=ce_block_size,
+                            USE_MUFU_TANH=use_mufu_ce,
+                            EXACT_MULT=(vocab_size % ce_block_size == 0),
+                            num_warps=ce_num_warps,
+                        )
+                    if rows_pad > rows_valid:
+                        logits_c[rows_valid:].zero_()
+                    loss_sum = loss_sum + row_loss.sum()
+                    correct_sum = correct_sum + row_correct.sum()
+
+                    if needs_dh_valid and dh_valid is not None:
+                        torch.mm(logits_c, weight, out=dh_valid[start:end_pad])
+                    if needs_w:
+                        if dw is None:
+                            if accum_dtype == weight.dtype:
+                                dw = torch.mm(logits_c.t(), hc)
+                            else:
+                                dw = torch.mm(logits_c.t(), hc, out_dtype=accum_dtype)
+                        else:
+                            if accum_dtype == weight.dtype:
+                                torch.addmm(dw, logits_c.t(), hc, out=dw)
+                            else:
+                                torch.addmm(dw, logits_c.t(), hc, out_dtype=accum_dtype, out=dw)
+
+                loss = loss_sum * inv_denom_t if has_inv_denom_ptr else loss_sum * inv_denom_scalar
+                acc = correct_sum.float() / float(n_valid)
+                dh_out = dh_valid[:n_valid] if needs_dh_valid and dh_valid is not None else empty
+
+                ctx.save_for_backward(
+                    valid_idx_t,
+                    dh_out,
+                    dw if needs_w else empty,
+                    rstd,
+                    h3 if apply_norm else empty,
+                    norm_weight if has_norm_w else empty,
+                )
+                ctx.backend_used = "chunked"
 
         ctx.h_shape = hidden.shape
         ctx.h3_shape = h3.shape
@@ -1285,9 +1897,10 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
 
         if ctx.needs_w:
             numel = dw.numel()
+            dw_grid = _persistent_dw_grid(device, numel, _SCALE_CAST_BLOCK_SIZE)
             if ctx.backend_used == "cce_exact":
                 grad_w = torch.empty(ctx.w_shape, device=device, dtype=ctx.w_dtype)
-                _scale_cast_dw_kernel[(triton.cdiv(numel, _SCALE_CAST_BLOCK_SIZE),)](
+                _scale_cast_dw_kernel[(dw_grid,)](
                     dw,
                     grad_w,
                     grad_loss_for_norm,
@@ -1296,7 +1909,7 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                     num_warps=8,
                 )
             elif dw.dtype == ctx.w_dtype:
-                _scale_dw_inplace_kernel[(triton.cdiv(numel, _SCALE_CAST_BLOCK_SIZE),)](
+                _scale_dw_inplace_kernel[(dw_grid,)](
                     dw,
                     grad_loss,
                     numel,
@@ -1306,7 +1919,7 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                 grad_w = dw
             else:
                 grad_w = torch.empty(ctx.w_shape, device=device, dtype=ctx.w_dtype)
-                _scale_cast_dw_kernel[(triton.cdiv(numel, _SCALE_CAST_BLOCK_SIZE),)](
+                _scale_cast_dw_kernel[(dw_grid,)](
                     dw,
                     grad_w,
                     grad_loss,
@@ -1577,6 +2190,29 @@ def warm_gemma4_masked_softcap_ce(
         backend="chunked",
     )
     (loss4 * 0.5).backward()
+    if (
+        dtype == torch.bfloat16
+        and is_hopper_gpu()
+        and env_flag("HALO_QUACK_SOFTCAP_CE", True)
+        and hidden_size % 8 == 0
+        and (logit_scale is None or logit_scale == 1.0)
+        and (softcap is None or 0.0 < float(softcap) <= _QUACK_SOFTCAP_MAX_CAP)
+    ):
+        # Pre-compile SM90 QuACK scaled-exp CuTe-DSL kernels (1-chunk and multi-chunk TMA add_to_output).
+        hq = torch.zeros((1, 257, hidden_size), device=device, dtype=dtype, requires_grad=True)
+        wq = torch.zeros((256, hidden_size), device=device, dtype=dtype, requires_grad=True)
+        lq = torch.arange(257, device=device, dtype=torch.long).remainder(256).unsqueeze(0)
+        loss_q, _ = fused_masked_softcap_ce(
+            hq,
+            wq,
+            lq,
+            logit_scale=logit_scale,
+            softcap=softcap,
+            num_items_in_batch=num_items,
+            chunk_size=128,
+            backend="auto",
+        )
+        loss_q.backward()
 
 
 __all__ = [

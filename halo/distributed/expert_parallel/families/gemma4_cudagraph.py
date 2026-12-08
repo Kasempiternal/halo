@@ -118,11 +118,7 @@ class _UnitGraphAutogradFn(torch.autograd.Function):
             elif up.grad.data_ptr() != gt.data_ptr():
                 up.grad.add_(gt)
         static_l2_sum = getattr(unit, "static_expert_l2_sq_sum", None)
-        if (
-            static_l2_sum is not None
-            and unit.expert_params
-            and all(p.grad is None for p in unit.expert_params)
-        ):
+        if static_l2_sum is not None and unit.expert_params and all(p.grad is None for p in unit.expert_params):
             for p, gt in zip(unit.expert_params, unit.static_expert_grads, strict=True):
                 p.grad = gt
             register_precomputed_l2_norm_sq_group(unit.static_expert_grads, static_l2_sum)
@@ -151,6 +147,8 @@ class _Gemma4UnitGraphRunner:
         self._active_sliding_mask: torch.Tensor | None = None
         self._in_flight_out: weakref.ReferenceType[torch.Tensor] | None = None
         self._units: list[_CapturedUnit] = []
+        self._all_grad_params: tuple[nn.Parameter, ...] = ()
+        self._all_trainable_fps: tuple[Any, ...] = ()
         self._static_pos_emb: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._pinned_free_fns: list[tuple[Any, Any]] = []
         self._ep_backends: list[EP2SymmP2PBackend] = []
@@ -191,6 +189,8 @@ class _Gemma4UnitGraphRunner:
                 if up is not None and up.grad is not None and up.grad.data_ptr() == gt.data_ptr():
                     up.grad = gt.detach().clone()
         self._units.clear()
+        self._all_grad_params = ()
+        self._all_trainable_fps = ()
         self._static_pos_emb.clear()
         self._pool = None
         self._active_key = None
@@ -425,6 +425,10 @@ class _Gemma4UnitGraphRunner:
                 backend.reset_arena_slots(n_local, hidden_dim, topk, dev)
 
             self._units = [u for u in captured_units if u is not None]
+            self._all_grad_params = tuple(
+                p for u in self._units for p in (*u.expert_params, *u.dense_unsharded_params)
+            )
+            self._all_trainable_fps = tuple(fp for u in self._units for fp in u.trainable_fsdp_params)
             self._active_key = key
             self._active_sliding_mask = causal_mask_mapping.get("sliding_attention")
             gc.collect()
@@ -512,12 +516,13 @@ class _Gemma4UnitGraphRunner:
     ) -> torch.Tensor:
         clear_precomputed_l2_norm_sq(hidden_states.device)
         units = self._units
-        for lt, (cos, sin) in position_embeddings.items():
-            sc, ss = self._static_pos_emb[lt]
-            if sc.data_ptr() != cos.data_ptr():
-                sc.copy_(cos.detach())
-            if ss.data_ptr() != sin.data_ptr():
-                ss.copy_(sin.detach())
+        if position_embeddings is not self._static_pos_emb:
+            for lt, (cos, sin) in position_embeddings.items():
+                sc, ss = self._static_pos_emb[lt]
+                if sc.data_ptr() != cos.data_ptr():
+                    sc.copy_(cos.detach())
+                if ss.data_ptr() != sin.data_ptr():
+                    ss.copy_(sin.detach())
 
         if self._param_dtype is not None and hidden_states.dtype != self._param_dtype:
             hidden_states = hidden_states.to(self._param_dtype)
@@ -574,7 +579,7 @@ class _Gemma4UnitGraphRunner:
     ) -> torch.Tensor | None:
         """Run all decoder layers via FSDP2 ZeRO-2 CUDA graphs if eligible, else return ``None`` for eager fallback."""
         model = self.model
-        layers = list(model.layers[: model.config.num_hidden_layers])
+        n_layers = min(len(model.layers), model.config.num_hidden_layers)
         sliding_mask = causal_mask_mapping.get("sliding_attention")
         full_mask = causal_mask_mapping.get("full_attention")
         max_tokens = env_non_negative_int("HALO_FSDP_CUDAGRAPH_MAX_TOKENS", 8192)
@@ -589,12 +594,12 @@ class _Gemma4UnitGraphRunner:
             and cache is None
             and per_layer_inputs is None
             and not getattr(model, "hidden_size_per_layer_input", 0)
-            and getattr(model, "first_kv_shared_layer_idx", len(layers)) >= len(layers)
+            and getattr(model, "first_kv_shared_layer_idx", n_layers) >= n_layers
             and not getattr(model, "gradient_checkpointing", False)
             and not kwargs.get("output_hidden_states", False)
             and not kwargs.get("output_attentions", False)
-            and len(layers) > 0
-            and len(layers) % 2 == 0
+            and n_layers > 0
+            and n_layers % 2 == 0
             and full_mask is None
             and (sliding_mask is None or bool(getattr(sliding_mask, STATIC_SLIDING_CAUSAL_ATTR, False)))
             and hidden_states.shape[0] * hidden_states.shape[1] <= max_tokens
@@ -614,14 +619,13 @@ class _Gemma4UnitGraphRunner:
             hidden_states.shape[1],
             hidden_states.dtype,
             sliding_mask is not None,
-            len(layers),
+            n_layers,
         )
         if self._active_key == key and self._units and sliding_mask is self._active_sliding_mask:
-            if all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units) and not any(
-                any(p.grad is not None for p in u.expert_params)
-                or any(up.grad is not None for up in u.dense_unsharded_params)
-                or any(fp.unsharded_accumulated_grad is not None for fp in u.trainable_fsdp_params)
-                for u in self._units
+            if (
+                all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units)
+                and not any(p.grad is not None for p in self._all_grad_params)
+                and not any(fp.unsharded_accumulated_grad is not None for fp in self._all_trainable_fps)
             ):
                 return self._replay(hidden_states, position_embeddings)
             self.invalidate()
@@ -637,6 +641,7 @@ class _Gemma4UnitGraphRunner:
             self._warmed_keys.add(key)
             return None
 
+        layers = list(model.layers[: model.config.num_hidden_layers])
         discovered = self._discover_units(layers)
         if discovered is None:
             self._failed_keys.add(key)

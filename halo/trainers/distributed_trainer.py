@@ -681,18 +681,21 @@ class DistributedTrainerMixin(
         )
 
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
-        """Start FSDP2 root+Unit0 prefetch right after step-end sync when step metrics are already coalesced."""
+        """Start FSDP2 root+Unit0 prefetch right after step-end sync when no logging collective blocks ahead."""
         prefetched = False
         control = getattr(self, "control", None)
         bundle = getattr(self, "_coalesced_step_log", None)
+        should_log = bool(getattr(control, "should_log", False))
+        log_ready = (not should_log) or (
+            bundle is not None and hasattr(self, "state") and bundle.get("step") == self.state.global_step
+        )
         if (
-            bundle is not None
+            log_ready
             and hasattr(self, "state")
             and self.state.global_step > 0
-            and bundle.get("step") == self.state.global_step
             and self._can_prefetch_next_step(control)
         ):
-            if hasattr(self, "_settle_device_verdict") and getattr(control, "should_log", False):
+            if hasattr(self, "_settle_device_verdict") and should_log:
                 self._settle_device_verdict()
             prefetched = self._maybe_prefetch_fsdp2_root()
         super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
@@ -708,7 +711,12 @@ class DistributedTrainerMixin(
             if prefetched:
                 cancel_fsdp2_root_prefetch(self._top_level_model())
             raise
-        if not batch_samples and self._fsdp_wrapped and self._pp_runner is None and getattr(self, "model", None) is not None:
+        if (
+            not batch_samples
+            and self._fsdp_wrapped
+            and self._pp_runner is None
+            and getattr(self, "model", None) is not None
+        ):
             cancel_fsdp2_root_prefetch(self._top_level_model())
         return batch_samples, num_items_in_batch
 
@@ -846,9 +854,7 @@ class DistributedTrainerMixin(
             ]
             expert_id_set = {id(param) for param in expert_params}
             ready_dense_params = [
-                param
-                for param in self.model.parameters()
-                if param.requires_grad and id(param) not in expert_id_set
+                param for param in self.model.parameters() if param.requires_grad and id(param) not in expert_id_set
             ]
             install_root_rs_grad_norm_overlap(self.model, expert_params, ready_dense_params)
         _ensure_fast_model_train(self.model)

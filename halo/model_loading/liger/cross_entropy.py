@@ -144,6 +144,18 @@ _SYNC_FREE_FLCE_ATTR = "_halo_sync_free_flce_backward"
 _valid_idx_streams: dict[int, torch.cuda.Stream] = {}
 _valid_idx_in_slots: dict[int, list] = {}
 _valid_idx_out_slots: dict[int, list[list]] = {}
+_cache_name_cache: dict[tuple[type, object], str] = {}
+
+
+def _cached_cache_name(backbone: nn.Module) -> str:
+    """Resolve ``backbone.forward``'s cache kwarg once per (class, function) instead of calling inspect.signature per step."""
+    fwd = backbone.forward
+    key = (type(backbone), getattr(fwd, "__func__", fwd))
+    name = _cache_name_cache.get(key)
+    if name is None:
+        name = resolve_cache_name(fwd)
+        _cache_name_cache[key] = name
+    return name
 
 
 def _start_async_valid_idx_d2h(t_src: torch.Tensor) -> tuple[int, int, torch.cuda.Event] | None:
@@ -164,12 +176,14 @@ def _start_async_valid_idx_d2h(t_src: torch.Tensor) -> tuple[int, int, torch.cud
         slot[0] = None
     if slot is None or slot[1].numel() < n or slot[1].dtype != flat.dtype:
         cap = max(2048, ((n + 1023) // 1024) * 1024)
-        slot = [None, torch.empty(cap, dtype=flat.dtype, pin_memory=True)]
+        ready_ev = slot[2] if slot is not None else torch.cuda.Event()
+        done_ev = slot[3] if slot is not None else torch.cuda.Event()
+        slot = [None, torch.empty(cap, dtype=flat.dtype, pin_memory=True), ready_ev, done_ev]
         _valid_idx_in_slots[dev_idx] = slot
+    ready_ev = slot[2]
+    done_ev = slot[3]
     cur = torch.cuda.current_stream(dev)
-    ready_ev = torch.cuda.Event()
     ready_ev.record(cur)
-    done_ev = torch.cuda.Event()
     with torch.cuda.stream(side):
         side.wait_event(ready_ev)
         slot[1][:n].copy_(flat, non_blocking=True)
@@ -443,7 +457,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             if t_src is not None:
                 pending_valid_idx = _start_async_valid_idx_d2h(t_src)
 
-        cache_name = resolve_cache_name(self.model.forward)
+        cache_name = _cached_cache_name(self.model)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -466,7 +480,10 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             precomputed_valid_idx = None
             if pending_valid_idx is not None:
                 shape_matches = kept_hidden_states.dim() == 3 and (
-                    (shift_labels is not None and shift_labels.numel() == kept_hidden_states.shape[0] * kept_hidden_states.shape[1])
+                    (
+                        shift_labels is not None
+                        and shift_labels.numel() == kept_hidden_states.shape[0] * kept_hidden_states.shape[1]
+                    )
                     or (labels is not None and kept_hidden_states.shape[:2] == labels.shape[:2])
                 )
                 if shape_matches and kept_hidden_states.is_cuda:
