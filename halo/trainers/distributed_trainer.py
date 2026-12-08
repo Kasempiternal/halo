@@ -755,9 +755,11 @@ class DistributedTrainerMixin(
         if getattr(self, "_next_microstep_starts_window", True):
             clear_precomputed_l2_norm_sq()
         self._set_window_end(is_last)
+        # Issue the 1-byte modality AllReduce BEFORE root/unit AllGathers so it completes in ~15us instead
+        # of queuing behind multi-GB FSDP2 AllGathers and stalling embed_backbone's pre-forward sync.
+        begin_fsdp2_step_modality_check(inputs, is_fsdp=self._fsdp_wrapped, is_last_in_window=is_last)
         if self._fsdp_wrapped:
             prefetch_fsdp2_root(model)
-        begin_fsdp2_step_modality_check(inputs, is_fsdp=self._fsdp_wrapped, is_last_in_window=is_last)
         orig_labels = inputs.get("labels") if isinstance(inputs, dict) else None
         if isinstance(inputs, dict):
             prefetch_attention_mask_all_ones(inputs.get("attention_mask"))

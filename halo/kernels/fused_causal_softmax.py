@@ -723,6 +723,8 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
         out_sg = torch.empty_like(q_sg)
         cuda_sm_ext = get_gemma4_cuda_ext()
         apply_scale = scaling != 1.0
+        # Match ATen SoftMax.cu's full-row dispatch threshold (<=1024: 32-thread warp; >1024: 1024-thread block).
+        use_warp = q_len <= 1024
         p_chunks: list[torch.Tensor] = []
         p32_chunks: list[torch.Tensor] = []
 
@@ -737,12 +739,12 @@ class _ChunkedCausalMatmulGlobalAttention(torch.autograd.Function):
             if save_fp32:
                 pc_f32 = torch.empty_like(sc_c)
                 cuda_sm_ext.causal_softmax_chunk_fwd_fp32_exact(
-                    sc_c, pc, pc_f32, chunk_size, s0, s1, group, float(scaling), apply_scale
+                    sc_c, pc, pc_f32, chunk_size, s0, s1, group, float(scaling), apply_scale, use_warp
                 )
                 p32_chunks.append(pc_f32)
             else:
                 cuda_sm_ext.causal_softmax_chunk_fwd_exact(
-                    sc_c, pc, chunk_size, s0, s1, group, float(scaling), apply_scale
+                    sc_c, pc, chunk_size, s0, s1, group, float(scaling), apply_scale, use_warp
                 )
             del sc_c
             torch.bmm(pc, vc, out=out_sg[:, s0 * group : s1 * group, :])
