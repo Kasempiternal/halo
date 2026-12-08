@@ -4,6 +4,9 @@ Hides dispatch/combine forward and backward collectives behind local Dense MLP G
 
 from __future__ import annotations
 
+import contextlib
+import threading
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -284,6 +287,18 @@ def _grouped_mm_cpu_or_cuda(
 
 
 _COMPACT_CAP_THRESHOLD = 196608
+_SPLIT_COMBINE_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def dualpipe_split_combine_context(enabled: bool = True):
+    """Allow ``Gemma4DualPipeFFNFunction`` to return ``(mlp_out, moe_local, moe_peer)`` for fused post-FFN add."""
+    prev = getattr(_SPLIT_COMBINE_TLS, "enabled", False)
+    _SPLIT_COMBINE_TLS.enabled = bool(enabled)
+    try:
+        yield
+    finally:
+        _SPLIT_COMBINE_TLS.enabled = prev
 
 
 class Gemma4DualPipeFFNFunction(torch.autograd.Function):
@@ -436,7 +451,11 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
             dense_act = _gelu_tanh_mul_fwd(dense_gate, dense_up, combine)
         mlp_out = quack_dense_linear_zero_memset(dense_act, mlp_down_w)
         del dense_act
-        moe_out = comb.wait()
+        use_split_combine = bool(getattr(_SPLIT_COMBINE_TLS, "enabled", False)) and hasattr(comb, "wait_split")
+        if use_split_combine:
+            moe_local, moe_peer = comb.wait_split()
+        else:
+            moe_out = comb.wait()
 
         ctx.save_for_backward(
             dense_in,
@@ -467,10 +486,18 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         ctx.w_dtype = top_k_weights.dtype
         ctx.compact = compact
         ctx.save_sorted = save_sorted
+        ctx.split_combine = use_split_combine
+        if use_split_combine:
+            return mlp_out, moe_local, moe_peer
         return mlp_out, moe_out
 
     @staticmethod
-    def backward(ctx, grad_mlp_out: torch.Tensor, grad_moe_out: torch.Tensor):
+    def backward(
+        ctx,
+        grad_mlp_out: torch.Tensor,
+        grad_moe_out: torch.Tensor,
+        grad_moe_peer: torch.Tensor | None = None,
+    ):
         (
             dense_in,
             dense_gate,
@@ -497,6 +524,8 @@ class Gemma4DualPipeFFNFunction(torch.autograd.Function):
         width = exp_down_w.shape[1]
         n_valid_ptr = offs[-1:]
 
+        if grad_moe_out is None:
+            grad_moe_out = grad_moe_peer
         if grad_moe_out.dtype != ctx.out_dtype:
             grad_moe_out = grad_moe_out.to(ctx.out_dtype)
         grad_mlp_c = grad_mlp_out if grad_mlp_out.dtype == dense_in.dtype else grad_mlp_out.to(dense_in.dtype)
