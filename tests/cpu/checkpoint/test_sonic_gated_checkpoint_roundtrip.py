@@ -23,7 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.compute import (
     deinterleave_gate_up_weight,
     interleave_gate_up_weight,
 )
-from halo.kernels.moe_fused_grouped import GluCombine
+from halo.kernels.fused_glu import GluCombine
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
 
