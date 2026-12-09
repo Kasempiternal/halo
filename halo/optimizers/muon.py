@@ -267,7 +267,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
         # Upstream's ``param_groups`` property shadows the slot the base restore writes, so restored hyperparameters
         # land in an unread attribute.
         for live, saved in zip(self.param_groups, state_dict["param_groups"], strict=True):
-            live.update({k: v for k, v in saved.items() if k != "params"})
+            live.update({k: v for k, v in saved.items() if k not in ("params", "param_names")})
         if self.scalar_optimizer is None:
             return
         self.scalar_optimizer._fused_meta_cache.clear()

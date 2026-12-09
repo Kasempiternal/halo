@@ -460,6 +460,23 @@ def test_muon_load_state_dict_preserves_scalar_fp8_moments_and_clears_caches(mon
     assert torch.equal(restored2d["exp_avg_sq_scale"], st2d["exp_avg_sq_scale"])
     assert sc_opt2._fp8_meta_cache == {}
 
+    # Loading that same FP8 checkpoint into an excluded live name preserves live param_names and dequantizes to BF16.
+    w_muon3 = nn.Parameter(w_muon.detach().clone())
+    w_emb3 = nn.Parameter(w_sc.detach().clone())
+    sc_opt3 = AdamWBF16([("model.embed_tokens.weight", w_emb3)], lr=1e-3, fp8_sqrtv=True)
+    m_opt3 = type(opt)(
+        params=[{"params": [w_muon3], "param_names": ["w_muon"], "weight_decay": 0.0}],
+        lr=1e-2,
+        ns_use_kernels=False,
+        scalar_optimizer=sc_opt3,
+    )
+    m_opt3.load_state_dict(copy.deepcopy(saved2d))
+    assert sc_opt3.param_groups[0]["param_names"] == ["model.embed_tokens.weight"]
+    restored_emb = sc_opt3.state[w_emb3]
+    assert not is_fp8_sqrtv_state(restored_emb)
+    assert torch.equal(restored_emb["exp_avg"], torch.full((2, 64), 1.5, dtype=torch.bfloat16))
+    assert torch.equal(restored_emb["exp_avg_sq"], torch.full((2, 64), 9.0, dtype=torch.bfloat16))
+
 
 def test_live_env_toggle_dispatches_existing_state_by_actual_format_without_cache_crash(monkeypatch):
     """Flipping HALO_ADAMW_FP8_SQRTV mid-run keeps initialized FP8 params on FP8 and BF16 params on BF16."""
