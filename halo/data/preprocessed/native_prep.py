@@ -9,7 +9,8 @@ import json
 import logging
 import mmap
 import os
-import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,6 @@ _PARITY_PROBES = (
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
     "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
 )
-_NON_ASCII_WIN_RE = re.compile(r".?[^\x00-\x7f]+")
 
 
 def fast_parquet_fingerprint(path: str, columns: Sequence[str] | None, num_rows: int) -> str:
@@ -126,6 +126,11 @@ class _TokChunkOut(ctypes.Structure):
         ("n_toks", ctypes.c_int64),
         ("suspect_rows", ctypes.c_void_p),
         ("n_suspect", ctypes.c_int64),
+        ("sus_win_bytes", ctypes.c_void_p),
+        ("sus_win_offs", ctypes.c_void_p),
+        ("sus_win_total", ctypes.c_int64),
+        ("r_start", ctypes.c_int64),
+        ("r_end", ctypes.c_int64),
         ("err", ctypes.c_int32),
     ]
 
@@ -140,6 +145,52 @@ class _PackedShardOut(ctypes.Structure):
         ("n_toks", ctypes.c_int64),
         ("n_pieces", ctypes.c_int64),
         ("err", ctypes.c_int32),
+    ]
+
+
+class _ArrowIpcTemplate(ctypes.Structure):
+    _fields_ = [
+        ("schema_msg", ctypes.c_void_p),
+        ("rb_hdr_tmpl", ctypes.c_void_p),
+        ("schema_msg_len", ctypes.c_int32),
+        ("rb_hdr_len", ctypes.c_int32),
+        ("body_align", ctypes.c_int32),
+        ("off_body_length", ctypes.c_int32),
+        ("off_rb_length", ctypes.c_int32),
+        ("pad0", ctypes.c_int32),
+        ("off_node_len", ctypes.c_int32 * 4),
+        ("off_buf_off", ctypes.c_int32 * 4),
+        ("off_buf_len", ctypes.c_int32 * 4),
+        ("off_null_buf_off", ctypes.c_int32 * 3),
+        ("pad1", ctypes.c_int32),
+    ]
+
+
+class _ShardFpSample(ctypes.Structure):
+    _fields_ = [
+        ("n_bins", ctypes.c_int64),
+        ("n_toks", ctypes.c_int64),
+        ("n_pieces", ctypes.c_int64),
+        ("n_io_head", ctypes.c_int32),
+        ("n_io_tail", ctypes.c_int32),
+        ("n_lo_head", ctypes.c_int32),
+        ("n_lo_tail", ctypes.c_int32),
+        ("n_iv_head", ctypes.c_int32),
+        ("n_iv_tail", ctypes.c_int32),
+        ("n_iv_stride", ctypes.c_int32),
+        ("n_lv_head", ctypes.c_int32),
+        ("n_lv_tail", ctypes.c_int32),
+        ("n_lv_stride", ctypes.c_int32),
+        ("io_head", ctypes.c_int32 * 32),
+        ("io_tail", ctypes.c_int32 * 32),
+        ("lo_head", ctypes.c_int32 * 32),
+        ("lo_tail", ctypes.c_int32 * 32),
+        ("iv_head", ctypes.c_int32 * 64),
+        ("iv_tail", ctypes.c_int32 * 64),
+        ("iv_stride", ctypes.c_int32 * 65),
+        ("lv_head", ctypes.c_int32 * 64),
+        ("lv_tail", ctypes.c_int32 * 64),
+        ("lv_stride", ctypes.c_int32 * 65),
     ]
 
 
@@ -172,17 +223,18 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.native_free.argtypes = [ctypes.c_void_p]
     lib.native_free.restype = None
 
-    lib.pq_decode_text_chunks.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_PqPageDesc),
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_ArrowStrChunkOut),
-        ctypes.POINTER(ctypes.c_int32),
-    ]
-    lib.pq_decode_text_chunks.restype = ctypes.c_int32
+    if hasattr(lib, "pq_decode_text_chunks"):
+        lib.pq_decode_text_chunks.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_PqPageDesc),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(_ArrowStrChunkOut),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.pq_decode_text_chunks.restype = ctypes.c_int32
 
     lib.bpe_load_json.argtypes = [
         ctypes.c_char_p,
@@ -205,111 +257,209 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     ]
     lib.bpe_encode_single.restype = ctypes.c_int32
 
-    lib.bpe_tokenize_arrow_chunks.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_ArrowStrChunkIn),
-        ctypes.c_int32,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_TokChunkOut),
-        ctypes.POINTER(ctypes.c_int32),
-    ]
-    lib.bpe_tokenize_arrow_chunks.restype = ctypes.c_int32
+    if hasattr(lib, "bpe_tokenize_arrow_chunks"):
+        lib.bpe_tokenize_arrow_chunks.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_ArrowStrChunkIn),
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(_TokChunkOut),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.bpe_tokenize_arrow_chunks.restype = ctypes.c_int32
 
-    lib.pq_fused_tokenize_phase1.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_PqPageDesc),
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_void_p,
-        ctypes.c_int32,
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64),
-    ]
-    lib.pq_fused_tokenize_phase1.restype = ctypes.c_void_p
-    lib.fused_tok_get_suspect_windows.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int32),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int64),
-    ]
-    lib.fused_tok_get_suspect_windows.restype = ctypes.c_int32
-    lib.fused_tok_get_suspect_doc.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int32),
-    ]
-    lib.fused_tok_get_suspect_doc.restype = ctypes.c_int32
-    lib.fused_tok_patch_row.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_char_p,
-        ctypes.c_int32,
-    ]
-    lib.fused_tok_patch_row.restype = ctypes.c_int32
-    lib.fused_tok_free.argtypes = [ctypes.c_void_p]
-    lib.fused_tok_free.restype = None
+    if hasattr(lib, "pq_fused_tokenize_phase1"):
+        lib.pq_fused_tokenize_phase1.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_PqPageDesc),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.pq_fused_tokenize_phase1.restype = ctypes.c_void_p
+    if hasattr(lib, "fused_tok_get_suspect_windows"):
+        lib.fused_tok_get_suspect_windows.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.fused_tok_get_suspect_windows.restype = ctypes.c_int32
+        lib.fused_tok_get_suspect_doc.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.fused_tok_get_suspect_doc.restype = ctypes.c_int32
+        lib.fused_tok_patch_row.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+        ]
+        lib.fused_tok_patch_row.restype = ctypes.c_int32
+        lib.fused_tok_free.argtypes = [ctypes.c_void_p]
+        lib.fused_tok_free.restype = None
 
-    lib.pq_fused_pack_phase2.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_PackedShardOut),
-        ctypes.POINTER(ctypes.c_int32),
-    ]
-    lib.pq_fused_pack_phase2.restype = ctypes.c_int32
+    if hasattr(lib, "pq_fused_pack_phase2"):
+        lib.pq_fused_pack_phase2.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(_PackedShardOut),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.pq_fused_pack_phase2.restype = ctypes.c_int32
 
-    lib.bfd_pack_flat_shards.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_PackedShardOut),
-        ctypes.POINTER(ctypes.c_int32),
-    ]
-    lib.bfd_pack_flat_shards.restype = ctypes.c_int32
+    if hasattr(lib, "pq_fused_pack_and_write_arrow"):
+        lib.pq_fused_pack_and_write_arrow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.POINTER(_ArrowIpcTemplate),
+            ctypes.POINTER(_ShardFpSample),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.pq_fused_pack_and_write_arrow.restype = ctypes.c_int32
+
+    if hasattr(lib, "bfd_pack_flat_shards"):
+        lib.bfd_pack_flat_shards.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(_PackedShardOut),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.bfd_pack_flat_shards.restype = ctypes.c_int32
 
 
-_NATIVE_COMPILE_PARTS: tuple[tuple[int, str], ...] = (
-    (1, "-O2"),
-    (2, "-O1"),
-    (3, "-O1"),
-    (4, "-O2"),
-    (5, "-O2"),
-    (6, "-O1"),
-    (7, "-O2"),
-    (8, "-O2"),
-    (9, "-O2"),
+_BASE_PARTS: tuple[tuple[str, str], ...] = (
+    ("1", "-O1"),
+    ("2A", "-O1"),
+    ("2B", "-O1"),
+    ("3A", "-O0"),
+    ("3B", "-O0"),
+    ("4A", "-O1"),
+    ("4B", "-O1"),
+    ("6", "-O1"),
 )
+_PROFILE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {
+    "full": (
+        (),
+        (
+            *_BASE_PARTS,
+            ("5Q", "-O1"),
+            ("5O", "-O1"),
+            ("5G", "-O1"),
+            ("7", "-O1"),
+            ("8A", "-O1"),
+            ("8B", "-O0"),
+            ("9", "-O1"),
+            ("10", "-O1"),
+            ("11", "-O1"),
+        ),
+    ),
+    "fused_qwen3": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_QWEN3"),
+        (*_BASE_PARTS, ("5Q", "-O1"), ("7", "-O1"), ("8A", "-O1"), ("8B", "-O0")),
+    ),
+    "fused_o200k": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_O200K"),
+        (*_BASE_PARTS, ("5O", "-O1"), ("7", "-O1"), ("8A", "-O1"), ("8B", "-O0")),
+    ),
+    "fused_gemma4": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_GEMMA4"),
+        (*_BASE_PARTS, ("5G", "-O1"), ("7", "-O1"), ("8A", "-O1"), ("8B", "-O0")),
+    ),
+    "tok_qwen3": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_QWEN3"),
+        (*_BASE_PARTS, ("5Q", "-O1"), ("9", "-O1"), ("10", "-O1")),
+    ),
+    "tok_o200k": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_O200K"),
+        (*_BASE_PARTS, ("5O", "-O1"), ("9", "-O1"), ("10", "-O1")),
+    ),
+    "tok_gemma4": (
+        ("-DNP_DIALECT_ONLY", "-DNP_DIALECT_GEMMA4"),
+        (*_BASE_PARTS, ("5G", "-O1"), ("9", "-O1"), ("10", "-O1")),
+    ),
+}
+
+_PEEK_QWEN3_SIG = b"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+"
+_PEEK_O200K_SIG = b"[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+"
+
+
+def _match_peek_dialect(buf: bytes) -> str | None:
+    if _PEEK_QWEN3_SIG in buf:
+        return "qwen3"
+    if _PEEK_O200K_SIG in buf:
+        return "o200k"
+    if b'"MergedWithPrevious"' in buf and (b"\\u2581" in buf or b"\xe2\x96\x81" in buf):
+        return "gemma4"
+    return None
+
+
+def peek_native_bpe_dialect(model_dir: str) -> str | None:
+    """Sub-0.2ms peek of ``model_dir/tokenizer.json`` header to select a minimal dialect compile profile."""
+    if not model_dir:
+        return None
+    tok_json = os.path.join(model_dir, "tokenizer.json")
+    try:
+        with open(tok_json, "rb") as handle:
+            head = handle.read(65536)
+            dialect = _match_peek_dialect(head)
+            if dialect is not None or len(head) < 65536:
+                return dialect
+            # Models with large added_tokens lists (e.g. Mistral-Small-4, Nemotron-3.5, Muse-Spark)
+            # place normalizer/pre_tokenizer between 64 KB and 512 KB.
+            tail = handle.read(524288 - 65536)
+    except OSError:
+        return None
+    return _match_peek_dialect(head[-256:] + tail)
 
 
 def _native_env_enabled() -> bool:
     return env_flag("HALO_NATIVE_DATA_PREP", default=True)
 
 
-def _compile_one_part(part_id: int, opt_flag: str, src_path: str, obj_path: str) -> tuple[int, str]:
+def _compile_one_part(
+    part_id: str, opt_flag: str, extra_defs: tuple[str, ...], src_path: str, obj_path: str
+) -> tuple[int, str]:
     cmd = [
         "gcc",
         opt_flag,
-        "-march=native",
         "-fPIC",
+        "-fno-asynchronous-unwind-tables",
         "-pipe",
         "-DNP_SPLIT_BUILD",
+        *extra_defs,
         f"-DNP_PART_{part_id}",
         "-c",
         "-o",
@@ -320,9 +470,13 @@ def _compile_one_part(part_id: int, opt_flag: str, src_path: str, obj_path: str)
     return proc.returncode, proc.stderr
 
 
-def _compile_native_lib() -> ctypes.CDLL | None:
+def _compile_native_lib(profile: str = "full") -> ctypes.CDLL | None:
     if sys.platform != "linux" or not _native_env_enabled():
         return None
+    spec = _PROFILE_SPECS.get(profile)
+    if spec is None:
+        return None
+    extra_defs, parts = spec
     src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_native_prep.c")
     if not os.path.isfile(src_path):
         return None
@@ -331,32 +485,42 @@ def _compile_native_lib() -> ctypes.CDLL | None:
             avail_cpus = len(os.sched_getaffinity(0))
         except (AttributeError, OSError):
             avail_cpus = os.cpu_count() or 1
-        workers = max(1, min(len(_NATIVE_COMPILE_PARTS), avail_cpus))
-        with tempfile.TemporaryDirectory(prefix="halo_native_prep_") as build_dir:
-            obj_paths = [os.path.join(build_dir, f"p{pid}.o") for pid, _ in _NATIVE_COMPILE_PARTS]
+        workers = max(1, min(len(parts), avail_cpus))
+        with tempfile.TemporaryDirectory(prefix=f"halo_native_prep_{profile}_") as build_dir:
+            obj_paths = [os.path.join(build_dir, f"p{pid}.o") for pid, _ in parts]
             if workers > 1:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [
-                        pool.submit(_compile_one_part, pid, opt, src_path, obj)
-                        for (pid, opt), obj in zip(_NATIVE_COMPILE_PARTS, obj_paths, strict=True)
+                        pool.submit(_compile_one_part, pid, opt, extra_defs, src_path, obj)
+                        for (pid, opt), obj in zip(parts, obj_paths, strict=True)
                     ]
                     results = [fut.result() for fut in futures]
             else:
                 results = [
-                    _compile_one_part(pid, opt, src_path, obj)
-                    for (pid, opt), obj in zip(_NATIVE_COMPILE_PARTS, obj_paths, strict=True)
+                    _compile_one_part(pid, opt, extra_defs, src_path, obj)
+                    for (pid, opt), obj in zip(parts, obj_paths, strict=True)
                 ]
             for rc, err in results:
                 if rc != 0:
                     logger.debug("Skipping native data-prep C99 compile (gcc rc=%d): %s", rc, err[:400])
                     return None
 
-            so_path = os.path.join(build_dir, "halo_native_prep.so")
+            so_path = os.path.join(build_dir, f"halo_native_prep_{profile}.so")
             lib: ctypes.CDLL | None = None
-            ld_proc = subprocess.run(["ld", "-shared", "-o", so_path, *obj_paths], capture_output=True, text=True, check=False)
-            if ld_proc.returncode == 0:
-                with contextlib.suppress(OSError):
-                    lib = ctypes.CDLL(so_path)
+            for linker in ("ld.gold", "ld"):
+                if shutil.which(linker) is None:
+                    continue
+                ld_proc = subprocess.run(
+                    [linker, "-shared", "-o", so_path, *obj_paths],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ld_proc.returncode == 0:
+                    with contextlib.suppress(OSError):
+                        lib = ctypes.CDLL(so_path)
+                    if lib is not None:
+                        break
             if lib is None:
                 gcc_link = subprocess.run(
                     ["gcc", "-shared", "-pthread", "-o", so_path, *obj_paths],
@@ -379,21 +543,46 @@ def _compile_native_lib() -> ctypes.CDLL | None:
 
 
 _native_lib_lock = threading.Lock()
+_native_lib_cache: dict[str, ctypes.CDLL | None] = {}
 _native_lib_attempted: bool = False
 _native_lib: ctypes.CDLL | None = None
 
 
-def get_native_lib() -> ctypes.CDLL | None:
-    """Return the loaded C99 native preparation shared library when enabled and available, else ``None``."""
+def get_native_lib(profile: str = "full") -> ctypes.CDLL | None:
+    """Return the loaded C99 native preparation shared library for ``profile`` when enabled and available."""
     global _native_lib, _native_lib_attempted
     if not _native_env_enabled():
         return None
-    if not _native_lib_attempted:
-        with _native_lib_lock:
-            if not _native_lib_attempted:
-                _native_lib = _compile_native_lib()
-                _native_lib_attempted = True
-    return _native_lib
+    if profile == "full" and _native_lib_attempted:
+        return _native_lib
+    if profile in _native_lib_cache:
+        return _native_lib_cache[profile]
+    with _native_lib_lock:
+        if profile == "full" and _native_lib_attempted:
+            return _native_lib
+        if profile not in _native_lib_cache:
+            # If the full library is already compiled, every specialized profile is a strict subset of it.
+            if profile != "full" and _native_lib_attempted and _native_lib is not None:
+                _native_lib_cache[profile] = _native_lib
+            else:
+                compiled = _compile_native_lib(profile)
+                _native_lib_cache[profile] = compiled
+                if profile == "full":
+                    _native_lib = compiled
+                    _native_lib_attempted = True
+    return _native_lib_cache[profile]
+
+
+def get_native_lib_with_symbol(symbol: str, fallback_profile: str = "full") -> ctypes.CDLL | None:
+    """Reuse any already-compiled native profile exposing ``symbol`` before compiling ``fallback_profile``."""
+    if not _native_env_enabled():
+        return None
+    if _native_lib_attempted and _native_lib is not None and hasattr(_native_lib, symbol):
+        return _native_lib
+    for cached in _native_lib_cache.values():
+        if cached is not None and hasattr(cached, symbol):
+            return cached
+    return get_native_lib(fallback_profile)
 
 
 class NativeBpeModel:
@@ -451,20 +640,40 @@ class NativeBpeModel:
                 self._lib.bpe_free(ptr)
 
 
-def load_native_bpe_model(model_dir: str, num_threads: int = 16) -> NativeBpeModel | None:
+def load_native_bpe_model(
+    model_dir: str,
+    num_threads: int = 16,
+    *,
+    mode: str = "tok",
+    lib_profile: str | None = None,
+) -> NativeBpeModel | None:
     """Load ``model_dir/tokenizer.json`` into the C99 BPE engine when its normalizer/pretokenizer are supported."""
-    lib = get_native_lib()
-    if lib is None or not model_dir:
+    if not model_dir or not _native_env_enabled():
         return None
     tok_json = os.path.join(model_dir, "tokenizer.json")
     if not os.path.isfile(tok_json):
         return None
+    profile = lib_profile
+    if profile is None:
+        if _native_lib_attempted and _native_lib is not None:
+            profile = "full"
+        else:
+            dialect = peek_native_bpe_dialect(model_dir)
+            profile = f"{mode}_{dialect}" if dialect is not None and mode in ("fused", "tok") else "full"
+    lib = get_native_lib(profile)
+    if lib is None:
+        return None
     vs = ctypes.c_int32(0)
     pk = ctypes.c_int32(0)
     nk = ctypes.c_int32(0)
-    ptr = lib.bpe_load_json(
-        os.fsencode(tok_json), max(1, min(int(num_threads), 32)), ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk)
-    )
+    tok_bytes = os.fsencode(tok_json)
+    n_thr = max(1, min(int(num_threads), 32))
+    ptr = lib.bpe_load_json(tok_bytes, n_thr, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk))
+    if not ptr and profile != "full":
+        lib = get_native_lib("full")
+        if lib is None:
+            return None
+        ptr = lib.bpe_load_json(tok_bytes, n_thr, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk))
     if not ptr:
         return None
     return NativeBpeModel(lib, int(ptr), vs.value, pk.value, nk.value, tok_json)
@@ -612,7 +821,12 @@ class FastNativeTextTokenizer:
 
 
 def try_load_fast_native_tokenizer(
-    config: PreprocessingConfig, *, hf_config: Any = None, num_threads: int = 16
+    config: PreprocessingConfig,
+    *,
+    hf_config: Any = None,
+    num_threads: int = 16,
+    mode: str = "tok",
+    lib_profile: str | None = None,
 ) -> FastNativeTextTokenizer | None:
     """Build a ``FastNativeTextTokenizer`` for local ``mode='text'`` configs backed by a supported ``tokenizer.json``."""
     if (
@@ -667,7 +881,9 @@ def try_load_fast_native_tokenizer(
         return None
     pad_str = pad_raw or eos_str
 
-    native_model = load_native_bpe_model(config.model_name_or_path, num_threads=num_threads)
+    native_model = load_native_bpe_model(
+        config.model_name_or_path, num_threads=num_threads, mode=mode, lib_profile=lib_profile
+    )
     if native_model is None:
         return None
 
@@ -710,7 +926,7 @@ _verified_native_bpe_cache: weakref.WeakKeyDictionary[object, NativeBpeModel | N
 
 def get_native_bpe_model(tokenizer: object, num_threads: int = 16) -> NativeBpeModel | None:
     """Return a verified ``NativeBpeModel`` for ``tokenizer`` (instant for ``FastNativeTextTokenizer``)."""
-    if get_native_lib() is None:
+    if not _native_env_enabled():
         return None
     if type(tokenizer) is FastNativeTextTokenizer:
         return tokenizer._native_model
@@ -778,7 +994,7 @@ def native_decode_parquet_pages(
     num_threads: int,
 ) -> pa.ChunkedArray | None:
     """Decode pre-parsed Parquet string/large_string column pages in C99 pthreads into zero-copy Arrow chunks."""
-    lib = get_native_lib()
+    lib = get_native_lib_with_symbol("pq_decode_text_chunks")
     if lib is None or num_threads < 1 or not pages:
         return None
     is_large = pa.types.is_large_string(target_type)
@@ -820,11 +1036,6 @@ def native_decode_parquet_pages(
     return pa.chunked_array(arrays, type=arr_type)
 
 
-def _extract_non_ascii_window(text: str) -> str:
-    """Extract only non-ASCII runs + 1 preceding ASCII character for fast exact NFC testing."""
-    return "\n".join(_NON_ASCII_WIN_RE.findall(text))
-
-
 def native_tokenize_arrow_column(
     model: NativeBpeModel,
     col: pa.ChunkedArray | pa.Array,
@@ -836,7 +1047,11 @@ def native_tokenize_arrow_column(
     num_threads: int,
 ) -> pa.Table | None:
     """Tokenize a non-null Arrow string/large_string column in C99 pthreads -> ``(input_ids, attention_mask)``."""
-    lib = get_native_lib()
+    lib = (
+        model._lib
+        if hasattr(model._lib, "bpe_tokenize_arrow_chunks")
+        else get_native_lib_with_symbol("bpe_tokenize_arrow_chunks")
+    )
     if lib is None or not model._ptr:
         return None
     chunks = list(col.chunks) if isinstance(col, pa.ChunkedArray) else [col]
@@ -881,52 +1096,66 @@ def native_tokenize_arrow_column(
     if rc != 0 or n_out.value <= 0:
         return None
 
-    # Check if any NFC-suspect rows actually change under NFC; patch only those rare rows cleanly.
+    # Single-call batched NFC check over C-extracted '\n'-delimited non-ASCII windows (~0.05ms when already NFC).
     patches_by_chunk: dict[int, dict[int, list[int]]] = {}
     cap_len = (max_length - 1 if add_eos else max_length) if truncate else None
-    chunk_spans: list[tuple[int, int]] = []
-    base = total_rows // n_out.value
-    rem = total_rows % n_out.value
-    cur = 0
-    for w in range(n_out.value):
-        span_len = base + (1 if w < rem else 0)
-        chunk_spans.append((cur, cur + span_len))
-        cur += span_len
 
     for w in range(n_out.value):
         ch = outs[w]
-        if model.norm_kind == _NORM_NFC and ch.n_suspect > 0 and ch.suspect_rows:
-            sus_arr = np.ctypeslib.as_array((ctypes.c_int64 * ch.n_suspect).from_address(ch.suspect_rows))
-            span_start, span_end = chunk_spans[w]
-            need_remap = ch.n_rows != (span_end - span_start)
-            kept_pos_map: dict[int, int] | None = None
-            for gr in sus_arr.tolist():
-                raw_text = col[gr].as_py()
-                if isinstance(raw_text, str) and not unicodedata.is_normalized(
-                    "NFC", _extract_non_ascii_window(raw_text)
-                ):
-                    ids = model.encode_single(raw_text)
-                    if cap_len is not None and len(ids) > cap_len:
-                        ids = ids[:cap_len]
-                    if add_eos and eos_id is not None:
-                        ids.append(eos_id)
-                    if need_remap:
-                        if kept_pos_map is None:
-                            kept_pos_map = {}
-                            kpos = 0
-                            for ridx in range(span_start, span_end):
-                                txt = col[ridx].as_py()
-                                if isinstance(txt, str) and txt:
-                                    kept_pos_map[ridx] = kpos
-                                    kpos += 1
-                        local_r = kept_pos_map.get(gr)
-                        if local_r is not None:
-                            patches_by_chunk.setdefault(w, {})[local_r] = ids
-                    else:
-                        patches_by_chunk.setdefault(w, {})[gr - span_start] = ids
-        if ch.suspect_rows:
-            lib.native_free(ch.suspect_rows)
-            ch.suspect_rows = 0
+        try:
+            if model.norm_kind == _NORM_NFC and ch.n_suspect > 0 and ch.suspect_rows:
+                wbytes = (
+                    ctypes.string_at(ch.sus_win_bytes, ch.sus_win_total)
+                    if ch.sus_win_bytes and ch.sus_win_total > 0
+                    else b""
+                )
+                all_win = wbytes.decode("utf-8", errors="surrogateescape")
+                if not unicodedata.is_normalized("NFC", all_win):
+                    sus_arr = np.ctypeslib.as_array((ctypes.c_int64 * ch.n_suspect).from_address(ch.suspect_rows))
+                    woff_arr = (
+                        np.ctypeslib.as_array((ctypes.c_int32 * (ch.n_suspect + 1)).from_address(ch.sus_win_offs))
+                        if ch.sus_win_offs
+                        else None
+                    )
+                    span_start, span_end = int(ch.r_start), int(ch.r_end)
+                    need_remap = ch.n_rows != (span_end - span_start)
+                    kept_pos_map: dict[int, int] | None = None
+                    for idx_s, gr in enumerate(sus_arr.tolist()):
+                        if woff_arr is not None:
+                            w_slice = wbytes[int(woff_arr[idx_s]) : int(woff_arr[idx_s + 1])]
+                            if unicodedata.is_normalized("NFC", w_slice.decode("utf-8", errors="surrogateescape")):
+                                continue
+                        raw_text = col[gr].as_py()
+                        if isinstance(raw_text, str) and not unicodedata.is_normalized("NFC", raw_text):
+                            ids = model.encode_single(raw_text)
+                            if cap_len is not None and len(ids) > cap_len:
+                                ids = ids[:cap_len]
+                            if add_eos and eos_id is not None:
+                                ids.append(eos_id)
+                            if need_remap:
+                                if kept_pos_map is None:
+                                    kept_pos_map = {}
+                                    kpos = 0
+                                    for ridx in range(span_start, span_end):
+                                        txt = col[ridx].as_py()
+                                        if isinstance(txt, str) and txt:
+                                            kept_pos_map[ridx] = kpos
+                                            kpos += 1
+                                local_r = kept_pos_map.get(gr)
+                                if local_r is not None:
+                                    patches_by_chunk.setdefault(w, {})[local_r] = ids
+                            else:
+                                patches_by_chunk.setdefault(w, {})[gr - span_start] = ids
+        finally:
+            if ch.suspect_rows:
+                lib.native_free(ch.suspect_rows)
+                ch.suspect_rows = 0
+            if ch.sus_win_bytes:
+                lib.native_free(ch.sus_win_bytes)
+                ch.sus_win_bytes = 0
+            if ch.sus_win_offs:
+                lib.native_free(ch.sus_win_offs)
+                ch.sus_win_offs = 0
 
     max_toks = max((outs[w].n_toks for w in range(n_out.value)), default=0)
     ones_buf = np.ones(max(1, max_toks), dtype=np.int8)
@@ -1021,7 +1250,7 @@ def native_bfd_pack_flat(
     schema: pa.Schema = _PACKED_SCHEMA_PLAIN,
 ) -> list[pa.RecordBatch] | None:
     """16-thread C99 hardware-bitmask BFD packer directly over flat ``(tok_offsets[int64], tok_values[int32])``."""
-    lib = get_native_lib()
+    lib = get_native_lib_with_symbol("bfd_pack_flat_shards")
     if lib is None or strategy not in ("bfd", "bfd_split"):
         return None
     n_rows = len(tok_offsets) - 1
@@ -1049,6 +1278,35 @@ def native_bfd_pack_flat(
     return _shards_to_record_batches(lib, shards, n_shards.value, schema=schema)
 
 
+def _check_and_patch_fused_nfc(lib: ctypes.CDLL, tok_handle: int, model: NativeBpeModel, ns: int) -> bool:
+    """Single-call batched NFC check over C-extracted '\n'-delimited non-ASCII windows; patches only non-NFC docs."""
+    gidx = (ctypes.c_int64 * ns)()
+    woffs = (ctypes.c_int32 * (ns + 1))()
+    wptr = ctypes.c_void_p(0)
+    wtotal = ctypes.c_int64(0)
+    if lib.fused_tok_get_suspect_windows(tok_handle, gidx, woffs, ctypes.byref(wptr), ctypes.byref(wtotal)) != 0:
+        return False
+    try:
+        wbytes = ctypes.string_at(wptr.value, wtotal.value) if wptr.value and wtotal.value > 0 else b""
+    finally:
+        if wptr.value:
+            lib.native_free(wptr)
+    if unicodedata.is_normalized("NFC", wbytes.decode("utf-8", errors="surrogateescape")):
+        return True
+    for i in range(ns):
+        win = wbytes[woffs[i] : woffs[i + 1]].decode("utf-8", errors="surrogateescape")
+        if not unicodedata.is_normalized("NFC", win):
+            dptr = ctypes.c_void_p(0)
+            dlen = ctypes.c_int32(0)
+            if lib.fused_tok_get_suspect_doc(tok_handle, i, ctypes.byref(dptr), ctypes.byref(dlen)) != 0:
+                return False
+            full = ctypes.string_at(dptr.value, dlen.value).decode("utf-8", errors="surrogateescape")
+            norm_bytes = unicodedata.normalize("NFC", full).encode("utf-8", errors="surrogateescape")
+            if lib.fused_tok_patch_row(tok_handle, model._ptr, gidx[i], norm_bytes, len(norm_bytes)) != 0:
+                return False
+    return True
+
+
 def native_fused_parquet_tokenize_and_pack(
     pq_path: str,
     pages: Sequence[tuple[int, int, int, int, int, int, int, int, int]],
@@ -1061,63 +1319,47 @@ def native_fused_parquet_tokenize_and_pack(
     pack_batch_rows: int,
     num_threads: int,
 ) -> tuple[list[pa.RecordBatch], int, int] | None:
-    """Fused C99 Parquet Snappy/PLAIN/DICT -> L3-hot BPE -> window NFC check -> 16-shard BFD pack."""
-    lib = get_native_lib()
+    """Fused C99 Parquet Snappy/PLAIN/DICT -> L3-hot BPE -> batched NFC check -> 16-shard BFD pack."""
+    lib = (
+        model._lib
+        if hasattr(model._lib, "pq_fused_tokenize_phase1")
+        else get_native_lib_with_symbol("pq_fused_tokenize_phase1")
+    )
     if lib is None or not model._ptr or not pages or strategy not in ("bfd", "bfd_split"):
         return None
 
+    c_pages = (_PqPageDesc * len(pages))(*(_PqPageDesc(*p) for p in pages))
+    n_threads = max(1, min(int(num_threads), _MAX_NATIVE_SHARDS))
     with open(pq_path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         mm_arr = np.frombuffer(mm, dtype=np.uint8)
-        mm_addr = int(mm_arr.ctypes.data)
-        c_pages = (_PqPageDesc * len(pages))(*(_PqPageDesc(*p) for p in pages))
-        n_threads = max(1, min(int(num_threads), _MAX_NATIVE_SHARDS))
-
-        tot_valid = ctypes.c_int64(0)
-        tot_orig = ctypes.c_int64(0)
-        n_suspect = ctypes.c_int64(0)
-        tok_handle = lib.pq_fused_tokenize_phase1(
-            mm_addr,
-            c_pages,
-            len(pages),
-            num_row_groups,
-            model._ptr,
-            n_threads,
-            ctypes.byref(tot_valid),
-            ctypes.byref(tot_orig),
-            ctypes.byref(n_suspect),
-        )
-        del mm_arr
+        try:
+            mm_addr = int(mm_arr.ctypes.data)
+            tot_valid = ctypes.c_int64(0)
+            tot_orig = ctypes.c_int64(0)
+            n_suspect = ctypes.c_int64(0)
+            tok_handle = lib.pq_fused_tokenize_phase1(
+                mm_addr,
+                c_pages,
+                len(pages),
+                num_row_groups,
+                model._ptr,
+                n_threads,
+                ctypes.byref(tot_valid),
+                ctypes.byref(tot_orig),
+                ctypes.byref(n_suspect),
+            )
+        finally:
+            del mm_arr
         if not tok_handle:
             return None
 
         try:
-            if model.norm_kind == _NORM_NFC and n_suspect.value > 0:
-                ns = n_suspect.value
-                gidx = (ctypes.c_int64 * ns)()
-                woffs = (ctypes.c_int32 * (ns + 1))()
-                wptr = ctypes.c_void_p(0)
-                wtotal = ctypes.c_int64(0)
-                rc_sus = lib.fused_tok_get_suspect_windows(
-                    tok_handle, gidx, woffs, ctypes.byref(wptr), ctypes.byref(wtotal)
-                )
-                if rc_sus != 0:
-                    return None
-                try:
-                    wbytes = ctypes.string_at(wptr.value, wtotal.value) if wptr.value and wtotal.value > 0 else b""
-                finally:
-                    if wptr.value:
-                        lib.native_free(wptr)
-                for i in range(ns):
-                    win = wbytes[woffs[i] : woffs[i + 1]].decode("utf-8", errors="surrogateescape")
-                    if not unicodedata.is_normalized("NFC", win):
-                        dptr = ctypes.c_void_p(0)
-                        dlen = ctypes.c_int32(0)
-                        if lib.fused_tok_get_suspect_doc(tok_handle, i, ctypes.byref(dptr), ctypes.byref(dlen)) != 0:
-                            return None
-                        full = ctypes.string_at(dptr.value, dlen.value).decode("utf-8", errors="surrogateescape")
-                        norm_bytes = unicodedata.normalize("NFC", full).encode("utf-8", errors="surrogateescape")
-                        if lib.fused_tok_patch_row(tok_handle, model._ptr, gidx[i], norm_bytes, len(norm_bytes)) != 0:
-                            return None
+            if (
+                model.norm_kind == _NORM_NFC
+                and n_suspect.value > 0
+                and not _check_and_patch_fused_nfc(lib, tok_handle, model, int(n_suspect.value))
+            ):
+                return None
 
             if tot_valid.value == 0:
                 return [], int(tot_orig.value), 0
@@ -1138,6 +1380,363 @@ def native_fused_parquet_tokenize_and_pack(
                 return None
             batches = _shards_to_record_batches(lib, shards, n_shards.value, schema=_PACKED_SCHEMA)
             return batches, int(tot_orig.value), int(tot_valid.value)
+        finally:
+            lib.fused_tok_free(tok_handle)
+
+
+_ARROW_IPC_EOS = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+_packed_ipc_template_lock = threading.Lock()
+_packed_ipc_template_attempted: bool = False
+_packed_ipc_template: tuple[_ArrowIpcTemplate, bytes, bytes] | None = None
+
+
+def _make_dummy_packed_batch(n_bins: int, n_toks: int, n_pieces: int) -> pa.RecordBatch:
+    ids_offs = np.arange(n_bins + 1, dtype=np.int32)
+    ids_offs[-1] = n_toks
+    lens_offs = np.arange(n_bins + 1, dtype=np.int32)
+    lens_offs[-1] = n_pieces
+    pa_ids = pa.ListArray.from_arrays(pa.array(ids_offs), pa.array(np.arange(n_toks, dtype=np.int32)))
+    pa_lens = pa.ListArray.from_arrays(pa.array(lens_offs), pa.array(np.arange(n_pieces, dtype=np.int32)))
+    return pa.RecordBatch.from_arrays([pa_ids, pa_lens], schema=_PACKED_SCHEMA)
+
+
+def _serialize_ipc_stream(batches: Sequence[pa.RecordBatch]) -> bytes:
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, _PACKED_SCHEMA) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+    return sink.getvalue().to_pybytes()
+
+
+def _ipc_layout(n_bins: int, n_toks: int, n_pieces: int, align: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    def _pad(n: int) -> int:
+        return (align - (n & (align - 1))) & (align - 1)
+
+    l0 = (n_bins + 1) * 4
+    o0 = 0
+    l1 = n_toks * 4
+    o1 = o0 + l0 + _pad(l0)
+    l2 = (n_bins + 1) * 4
+    o2 = o1 + l1 + _pad(l1)
+    l3 = n_pieces * 4
+    o3 = o2 + l2 + _pad(l2)
+    body = o3 + l3 + _pad(l3)
+    return body, (o0, o1, o2, o3), (l0, l1, l2, l3)
+
+
+def _build_packed_arrow_ipc_template() -> tuple[_ArrowIpcTemplate, bytes, bytes] | None:
+    """Self-verifying Arrow IPC RecordBatch template derived directly from live PyArrow serialization."""
+    try:
+        schema_stream = _serialize_ipc_stream([])
+        if not schema_stream.endswith(_ARROW_IPC_EOS):
+            return None
+        schema_msg = schema_stream[: -len(_ARROW_IPC_EOS)]
+        s_len = len(schema_msg)
+
+        def _split_rb_msg(n_bins: int, n_toks: int, n_pieces: int) -> tuple[pa.RecordBatch, bytes, bytes] | None:
+            batch = _make_dummy_packed_batch(n_bins, n_toks, n_pieces)
+            raw = _serialize_ipc_stream([batch])
+            if not raw.startswith(schema_msg) or not raw.endswith(_ARROW_IPC_EOS):
+                return None
+            rb_msg = raw[s_len : -len(_ARROW_IPC_EOS)]
+            if len(rb_msg) < 16 or rb_msg[:4] != b"\xff\xff\xff\xff":
+                return None
+            meta_sz = struct.unpack_from("<I", rb_msg, 4)[0]
+            hdr_len = 8 + meta_sz
+            if hdr_len > len(rb_msg) or hdr_len > 1024:
+                return None
+            return batch, rb_msg[:hdr_len], rb_msg[hdr_len:]
+
+        res_a = _split_rb_msg(13, 37, 29)
+        res_b = _split_rb_msg(17, 53, 41)
+        res_c = _split_rb_msg(23, 71, 59)
+        if res_a is None or res_b is None or res_c is None:
+            return None
+        _, hdr_a, body_a_raw = res_a
+        _, hdr_b, body_b_raw = res_b
+        batch_c, hdr_c, body_c_raw = res_c
+        if not (len(hdr_a) == len(hdr_b) == len(hdr_c)):
+            return None
+
+        align = 0
+        for cand in (64, 8):
+            ba, _, _ = _ipc_layout(13, 37, 29, cand)
+            bb, _, _ = _ipc_layout(17, 53, 41, cand)
+            if ba == len(body_a_raw) and bb == len(body_b_raw):
+                align = cand
+                break
+        if align == 0:
+            return None
+
+        body_a, offs_a, lens_a = _ipc_layout(13, 37, 29, align)
+        body_b, offs_b, lens_b = _ipc_layout(17, 53, 41, align)
+
+        def _find_i64_pair(va: int, vb: int) -> list[int]:
+            hits = []
+            for pos in range(8, len(hdr_a) - 7, 4):
+                if struct.unpack_from("<q", hdr_a, pos)[0] == va and struct.unpack_from("<q", hdr_b, pos)[0] == vb:
+                    hits.append(pos)
+            return hits
+
+        body_hits = _find_i64_pair(body_a, body_b)
+        n1_hits = _find_i64_pair(37, 53)
+        b1_off_hits = [
+            pos
+            for pos in _find_i64_pair(offs_a[1], offs_b[1])
+            if pos + 8 <= len(hdr_a) - 8
+            and struct.unpack_from("<q", hdr_a, pos + 8)[0] == lens_a[1]
+            and struct.unpack_from("<q", hdr_b, pos + 8)[0] == lens_b[1]
+        ]
+        if len(body_hits) != 1 or len(n1_hits) != 1 or len(b1_off_hits) != 1:
+            return None
+        off_body = body_hits[0]
+        off_n1 = n1_hits[0]
+        off_n0, off_n2, off_n3 = off_n1 - 16, off_n1 + 16, off_n1 + 32
+        off_b1_off = b1_off_hits[0]
+        off_b0_off, off_b2_off, off_b3_off = off_b1_off - 32, off_b1_off + 32, off_b1_off + 64
+        off_buf_off = (off_b0_off, off_b1_off, off_b2_off, off_b3_off)
+        off_buf_len = (off_b0_off + 8, off_b1_off + 8, off_b2_off + 8, off_b3_off + 8)
+        off_node_len = (off_n0, off_n1, off_n2, off_n3)
+        # Zero-length validity buffers (Buffers 2, 4, 6) carry the stream offset (o1, o2, o3) in PyArrow IPC.
+        off_null_buf_off = tuple(
+            (b_off - 16)
+            if (
+                b_off - 16 >= 8
+                and struct.unpack_from("<q", hdr_a, b_off - 16)[0] == oa
+                and struct.unpack_from("<q", hdr_b, b_off - 16)[0] == ob
+            )
+            else 0
+            for b_off, oa, ob in (
+                (off_b1_off, offs_a[1], offs_b[1]),
+                (off_b2_off, offs_a[2], offs_b[2]),
+                (off_b3_off, offs_a[3], offs_b[3]),
+            )
+        )
+
+        rb_len_hits = [pos for pos in _find_i64_pair(13, 17) if pos not in (off_n0, off_n2)]
+        if len(rb_len_hits) != 1:
+            return None
+        off_rb_len = rb_len_hits[0]
+
+        def _patch(n_bins: int, n_toks: int, n_pieces: int) -> bytes:
+            b_len, boffs, blens = _ipc_layout(n_bins, n_toks, n_pieces, align)
+            buf = bytearray(hdr_a)
+            struct.pack_into("<q", buf, off_body, b_len)
+            struct.pack_into("<q", buf, off_rb_len, n_bins)
+            for p_off, val in zip(off_node_len, (n_bins, n_toks, n_bins, n_pieces), strict=True):
+                struct.pack_into("<q", buf, p_off, val)
+            for p_off, val in zip(off_buf_off, boffs, strict=True):
+                struct.pack_into("<q", buf, p_off, val)
+            for p_off, val in zip(off_buf_len, blens, strict=True):
+                struct.pack_into("<q", buf, p_off, val)
+            for p_off, val in zip(off_null_buf_off, boffs[1:], strict=True):
+                if p_off > 0:
+                    struct.pack_into("<q", buf, p_off, val)
+            return bytes(buf)
+
+        if _patch(17, 53, 41) != hdr_b:
+            return None
+        patched_c = _patch(23, 71, 59)
+        if patched_c != hdr_c:
+            return None
+        # Round-trip decode verification through PyArrow IPC stream reader.
+        rt = pa.ipc.open_stream(pa.py_buffer(schema_msg + patched_c + body_c_raw + _ARROW_IPC_EOS)).read_all()
+        if not rt.equals(pa.Table.from_batches([batch_c]), check_metadata=True):
+            return None
+
+        schema_keep = ctypes.create_string_buffer(schema_msg, len(schema_msg))
+        hdr_keep = ctypes.create_string_buffer(hdr_a, len(hdr_a))
+        tmpl = _ArrowIpcTemplate(
+            schema_msg=ctypes.addressof(schema_keep),
+            rb_hdr_tmpl=ctypes.addressof(hdr_keep),
+            schema_msg_len=len(schema_msg),
+            rb_hdr_len=len(hdr_a),
+            body_align=align,
+            off_body_length=off_body,
+            off_rb_length=off_rb_len,
+            pad0=0,
+            off_node_len=(ctypes.c_int32 * 4)(*off_node_len),
+            off_buf_off=(ctypes.c_int32 * 4)(*off_buf_off),
+            off_buf_len=(ctypes.c_int32 * 4)(*off_buf_len),
+            off_null_buf_off=(ctypes.c_int32 * 3)(*off_null_buf_off),
+            pad1=0,
+        )
+        return tmpl, schema_keep, hdr_keep
+    except (OSError, ValueError, RuntimeError, struct.error):
+        return None
+
+
+def _get_packed_arrow_ipc_template() -> tuple[_ArrowIpcTemplate, bytes, bytes] | None:
+    global _packed_ipc_template_attempted, _packed_ipc_template
+    if not _packed_ipc_template_attempted:
+        with _packed_ipc_template_lock:
+            if not _packed_ipc_template_attempted:
+                _packed_ipc_template = _build_packed_arrow_ipc_template()
+                _packed_ipc_template_attempted = True
+    return _packed_ipc_template
+
+
+def _update_fp_from_shard_samples(fp: Any, fps: Any, n_shards: int, data_files: Sequence[dict[str, str]]) -> None:
+    n_files = len(data_files)
+    base, rem, cur = n_shards // n_files, n_shards % n_files, 0
+    for f_idx, f_entry in enumerate(data_files):
+        cnt = base + (1 if f_idx < rem else 0)
+        f_rows = sum(int(fps[s].n_bins) for s in range(cur, cur + cnt))
+        fp.update(f"|{f_entry['filename']}:{f_rows}".encode())
+        for s in range(cur, cur + cnt):
+            sf = fps[s]
+            fp.update(f":{sf.n_toks}".encode())
+            if sf.n_io_head > 0:
+                fp.update(memoryview(sf.io_head).cast("B")[: sf.n_io_head * 4])
+                fp.update(memoryview(sf.io_tail).cast("B")[: sf.n_io_tail * 4])
+            if sf.n_iv_head > 0:
+                fp.update(memoryview(sf.iv_head).cast("B")[: sf.n_iv_head * 4])
+                fp.update(memoryview(sf.iv_tail).cast("B")[: sf.n_iv_tail * 4])
+                if sf.n_iv_stride > 0:
+                    fp.update(memoryview(sf.iv_stride).cast("B")[: sf.n_iv_stride * 4])
+            fp.update(f":{sf.n_pieces}".encode())
+            if sf.n_lo_head > 0:
+                fp.update(memoryview(sf.lo_head).cast("B")[: sf.n_lo_head * 4])
+                fp.update(memoryview(sf.lo_tail).cast("B")[: sf.n_lo_tail * 4])
+            if sf.n_lv_head > 0:
+                fp.update(memoryview(sf.lv_head).cast("B")[: sf.n_lv_head * 4])
+                fp.update(memoryview(sf.lv_tail).cast("B")[: sf.n_lv_tail * 4])
+                if sf.n_lv_stride > 0:
+                    fp.update(memoryview(sf.lv_stride).cast("B")[: sf.n_lv_stride * 4])
+        cur += cnt
+
+
+def native_fused_parquet_tokenize_pack_and_write_arrow(
+    pq_path: str,
+    pages: Sequence[tuple[int, int, int, int, int, int, int, int, int]],
+    num_row_groups: int,
+    model: NativeBpeModel,
+    *,
+    output_dir: str,
+    model_name: str,
+    vocab_size: int,
+    eos_id: int,
+    seq_length: int,
+    strategy: str,
+    pack_batch_rows: int,
+    num_threads: int,
+    num_output_files: int = 1,
+) -> tuple[int, int, int] | None:
+    """End-to-end C99 Parquet -> BPE -> batched NFC -> BFD pack -> direct ``writev()`` Arrow IPC stream files."""
+    lib = (
+        model._lib
+        if hasattr(model._lib, "pq_fused_pack_and_write_arrow")
+        else get_native_lib_with_symbol("pq_fused_pack_and_write_arrow")
+    )
+    if lib is None or not model._ptr or not pages or strategy not in ("bfd", "bfd_split"):
+        return None
+    tmpl_pack = _get_packed_arrow_ipc_template()
+    if tmpl_pack is None:
+        return None
+    tmpl, _keep_schema, _keep_hdr = tmpl_pack
+
+    c_pages = (_PqPageDesc * len(pages))(*(_PqPageDesc(*p) for p in pages))
+    n_threads = max(1, min(int(num_threads), _MAX_NATIVE_SHARDS))
+    with open(pq_path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        mm_arr = np.frombuffer(mm, dtype=np.uint8)
+        try:
+            mm_addr = int(mm_arr.ctypes.data)
+            tot_valid = ctypes.c_int64(0)
+            tot_orig = ctypes.c_int64(0)
+            n_suspect = ctypes.c_int64(0)
+            tok_handle = lib.pq_fused_tokenize_phase1(
+                mm_addr,
+                c_pages,
+                len(pages),
+                num_row_groups,
+                model._ptr,
+                n_threads,
+                ctypes.byref(tot_valid),
+                ctypes.byref(tot_orig),
+                ctypes.byref(n_suspect),
+            )
+        finally:
+            del mm_arr
+        if not tok_handle:
+            return None
+
+        try:
+            if (
+                model.norm_kind == _NORM_NFC
+                and n_suspect.value > 0
+                and not _check_and_patch_fused_nfc(lib, tok_handle, model, int(n_suspect.value))
+            ):
+                return None
+
+            if tot_valid.value == 0:
+                return 0, int(tot_orig.value), 0
+
+            n_batches = (int(tot_valid.value) + pack_batch_rows - 1) // pack_batch_rows
+            max_shards = max(1, min(n_threads, n_batches, _MAX_NATIVE_SHARDS))
+            n_files = max(1, min(int(num_output_files), max_shards))
+
+            train_dir = os.path.join(output_dir, "train")
+            os.makedirs(train_dir, exist_ok=True)
+            fnames = [f"data-{i:05d}-of-{n_files:05d}.arrow" for i in range(n_files)]
+            fpath_bytes = [os.fsencode(os.path.join(train_dir, fn)) for fn in fnames]
+            c_paths = (ctypes.c_char_p * n_files)(*fpath_bytes)
+            fps = (_ShardFpSample * max_shards)()
+            out_n_shards = ctypes.c_int32(0)
+            out_n_files = ctypes.c_int32(0)
+            out_total_bins = ctypes.c_int64(0)
+
+            rc = lib.pq_fused_pack_and_write_arrow(
+                tok_handle,
+                int(eos_id),
+                int(seq_length),
+                0 if strategy == "bfd" else 1,
+                int(pack_batch_rows),
+                n_threads,
+                n_files,
+                c_paths,
+                ctypes.byref(tmpl),
+                fps,
+                ctypes.byref(out_n_shards),
+                ctypes.byref(out_n_files),
+                ctypes.byref(out_total_bins),
+            )
+            if rc != 0 or out_n_files.value <= 0 or out_total_bins.value <= 0:
+                return None
+
+            actual_files = int(out_n_files.value)
+            data_files = [{"filename": fnames[i]} for i in range(actual_files)]
+            fp = hashlib.sha256()
+            fp.update(
+                f"train|{model_name}|{vocab_size}|{seq_length}|{strategy}|{out_total_bins.value}|0".encode()
+            )
+            _update_fp_from_shard_samples(fp, fps, int(out_n_shards.value), data_files)
+
+            with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle_dd:
+                json.dump({"splits": ["train"]}, handle_dd)
+            info_payload = json.dumps(
+                {
+                    "citation": "",
+                    "description": "",
+                    "features": _PACKED_FEATURES_DICT,
+                    "homepage": "",
+                    "license": "",
+                },
+                indent=2,
+            )
+            with open(os.path.join(train_dir, "dataset_info.json"), "w", encoding="utf-8") as handle_di:
+                handle_di.write(info_payload)
+            state = {
+                "_data_files": data_files,
+                "_fingerprint": fp.hexdigest()[:16],
+                "_format_columns": None,
+                "_format_kwargs": {},
+                "_format_type": None,
+                "_output_all_columns": False,
+                "_split": None,
+            }
+            with open(os.path.join(train_dir, "state.json"), "w", encoding="utf-8") as handle_st:
+                json.dump(state, handle_st, indent=2)
+            return int(out_total_bins.value), int(tot_orig.value), int(tot_valid.value)
         finally:
             lib.fused_tok_free(tok_handle)
 

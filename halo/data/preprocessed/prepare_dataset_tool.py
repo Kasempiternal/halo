@@ -36,13 +36,20 @@ from halo.data.preprocessed.batch_text_packing import (
 )
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.data.preprocessed.native_prep import (
+    _get_packed_arrow_ipc_template as native_prep_warm_ipc_template,
+)
+from halo.data.preprocessed.native_prep import (
     fast_parquet_fingerprint,
+    get_native_lib,
     native_fused_parquet_tokenize_and_pack,
+    native_fused_parquet_tokenize_pack_and_write_arrow,
+    peek_native_bpe_dialect,
     try_load_fast_native_tokenizer,
     write_packed_arrow_dataset_fast,
 )
 from halo.data.preprocessed.parquet_reader import gc_paused, parse_native_parquet_pages, read_parquet_table
 from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.shard_index import write_stamped_sidecar
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -106,7 +113,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 def load_tokenizer(config: PreprocessingConfig, *, hf_config=None, preload_gigatoken: bool = True) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     fast_num_proc = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
-    fast_tok = try_load_fast_native_tokenizer(config, hf_config=hf_config, num_threads=fast_num_proc)
+    fast_tok = try_load_fast_native_tokenizer(config, hf_config=hf_config, num_threads=fast_num_proc, mode="tok")
     if fast_tok is not None:
         logger.info(f"Tokenizer vocab size: {len(fast_tok)}")
         logger.info(f"Pad token: {fast_tok.pad_token}")
@@ -371,208 +378,329 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    hf_config = None
-    if config.pack_sequences:
-        hf_config = AutoConfig.from_pretrained(
-            config.model_name_or_path,
-            trust_remote_code=config.trust_remote_code,
-            local_files_only=os.path.isdir(config.model_name_or_path),
-        )
-        reject_unpackable_family(
-            hf_config,
-            allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
-            flag="--pack_sequences",
-        )
 
-    logger.info("=" * 60)
-    logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
-    logger.info("=" * 60)
-    logger.info(f"Input: {args.input}")
-    logger.info(f"Output: {args.output} (type: {output_type})")
-    logger.info(f"Model: {config.model_name_or_path}")
-    logger.info(f"Max length: {config.max_length}")
-    if not config.is_vlm:
-        logger.info(f"Pack sequences: {config.pack_sequences}")
-    logger.info(f"Num shards: {config.num_shards}")
-    logger.info("=" * 60)
+    # When eligible for the fused C99 path, overlap its 12-part dialect compile with AutoConfig/Parquet header setup.
+    fused_profile: str | None = None
+    compile_pool: ThreadPoolExecutor | None = None
+    compile_future = None
+    if (
+        not args.dry_run
+        and not config.is_vlm
+        and config.pack_sequences
+        and str(args.input).endswith(".parquet")
+        and os.path.isfile(args.input)
+        and os.path.isdir(config.model_name_or_path)
+        and not getattr(args, "test_size", None)
+        and getattr(config, "mode", None) == "text"
+        and getattr(config, "packing_strategy", None) in ("bfd", "bfd_split")
+        and getattr(config, "append_eos", False)
+        and getattr(config, "tokenizer_backend", None) == "hf"
+        and not getattr(config, "train_on_completions_only", False)
+        and not getattr(config, "chat_template", None)
+        and getattr(config, "num_shards", 1) == 1
+        and all(not getattr(config, knob, None) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field"))
+        and load_tokenizer is _default_load_tokenizer
+        and load_input_dataset is _default_load_input_dataset
+        and preprocess_dataset is _default_preprocess_dataset
+    ):
+        dialect = peek_native_bpe_dialect(config.model_name_or_path)
+        if dialect is not None:
+            fused_profile = f"fused_{dialect}"
+            compile_pool = ThreadPoolExecutor(max_workers=1)
+            compile_future = compile_pool.submit(get_native_lib, fused_profile)
 
-    if args.dry_run:
-        logger.info("DRY RUN - no changes will be made")
-        return
-
-    # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so every
-    # spelling of one output takes one lock.
-    if output_type == "local":
-        destination = os.path.abspath(output_key)
-    elif output_type == "s3":
-        destination = f"s3://{output_bucket}/{output_key}"
-    else:
-        destination = args.output
-    scratch = bake_scratch_path(destination)
     try:
-        held = FileLock(f"{scratch}.lock").acquire(timeout=0)
-    except Timeout:
-        sys.exit(
-            f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's scratch "
-            "and staged output. Wait for it to finish, or bake to another --output."
-        )
-    with held:
-        if output_type == "local":
-            staged = stage_local_output(destination, args.overwrite)
-        else:
-            staged = stage_remote_output(output_type, output_key, scratch, args)
-        if not config.is_vlm and str(args.input).endswith(".parquet") and os.path.isfile(args.input):
-            pq_file = pq.ParquetFile(args.input)
-            pq_cols = pq_file.schema_arrow.names
-            has_unconsumed_images = bool(set(pq_cols) & set(VLM_IMAGE_COLUMNS))
-            needed_cols: list[str] | None = None
-            if (
-                config.mode == "text"
-                and not args.test_size
-                and not has_unconsumed_images
-                and config.text_field in pq_cols
-            ):
-                needed_cols = [config.text_field]
-            total_workers = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
-
-            can_fused_native = (
-                needed_cols is not None
-                and load_tokenizer is _default_load_tokenizer
-                and load_input_dataset is _default_load_input_dataset
-                and preprocess_dataset is _default_preprocess_dataset
-                and config.pack_sequences
-                and config.packing_strategy in ("bfd", "bfd_split")
-                and config.append_eos
-                and config.tokenizer_backend == "hf"
-                and not config.train_on_completions_only
-                and not config.chat_template
-                and config.num_shards == 1
-                and all(not getattr(config, knob) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field"))
+        hf_config = None
+        if config.pack_sequences:
+            hf_config = AutoConfig.from_pretrained(
+                config.model_name_or_path,
+                trust_remote_code=config.trust_remote_code,
+                local_files_only=os.path.isdir(config.model_name_or_path),
             )
-            if can_fused_native:
-                with gc_paused():
-                    fast_tok = try_load_fast_native_tokenizer(config, hf_config=hf_config, num_threads=total_workers)
-                    pages = (
-                        parse_native_parquet_pages(args.input, pq_file, config.text_field)
-                        if fast_tok is not None and fast_tok.eos_token_id is not None
-                        else None
-                    )
-                    if fast_tok is not None and fast_tok.eos_token_id is not None and pages is not None:
-                        logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0)...")
-                        fused_res = native_fused_parquet_tokenize_and_pack(
-                            args.input,
-                            pages,
-                            pq_file.num_row_groups,
-                            fast_tok._native_model,
-                            eos_id=fast_tok.eos_token_id,
-                            seq_length=config.max_length,
-                            strategy=config.packing_strategy,
-                            pack_batch_rows=PACK_BATCH_ROWS,
-                            num_threads=total_workers,
-                        )
-                        if fused_res is not None:
-                            batches, orig_rows, valid_rows = fused_res
-                            if valid_rows == 0:
-                                check_dropped_rows(orig_rows, 0, "train", config)
-                                raise ValueError("Cannot pack the train split: it has no rows.")
-                            check_dropped_rows(orig_rows, valid_rows, "train", config)
-                            logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0) completed")
-                            total_train = sum(b.num_rows for b in batches)
-                            metadata = PreprocessedDatasetMetadata(
-                                model_name=config.model_name_or_path,
-                                tokenizer_vocab_size=len(fast_tok),
-                                rendered_chat_template=None,
-                                eos_token_ids=None,
-                                final_turn_closer_ids=None,
-                                max_length=config.max_length,
-                                packed=True,
-                                packing_strategy=config.packing_strategy,
-                                train_on_completions_only=False,
-                                is_vlm=False,
-                                has_pixel_values=False,
-                                num_shards=1,
-                                total_train_examples=total_train,
-                                total_test_examples=0,
-                                config=asdict(config),
+            reject_unpackable_family(
+                hf_config,
+                allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
+                flag="--pack_sequences",
+            )
+
+        logger.info("=" * 60)
+        logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
+        logger.info("=" * 60)
+        logger.info(f"Input: {args.input}")
+        logger.info(f"Output: {args.output} (type: {output_type})")
+        logger.info(f"Model: {config.model_name_or_path}")
+        logger.info(f"Max length: {config.max_length}")
+        if not config.is_vlm:
+            logger.info(f"Pack sequences: {config.pack_sequences}")
+        logger.info(f"Num shards: {config.num_shards}")
+        logger.info("=" * 60)
+
+        if args.dry_run:
+            logger.info("DRY RUN - no changes will be made")
+            return
+
+        # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so every
+        # spelling of one output takes one lock.
+        if output_type == "local":
+            destination = os.path.abspath(output_key)
+        elif output_type == "s3":
+            destination = f"s3://{output_bucket}/{output_key}"
+        else:
+            destination = args.output
+        scratch = bake_scratch_path(destination)
+        try:
+            held = FileLock(f"{scratch}.lock").acquire(timeout=0)
+        except Timeout:
+            sys.exit(
+                f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's scratch "
+                "and staged output. Wait for it to finish, or bake to another --output."
+            )
+        with held:
+            if output_type == "local":
+                staged = stage_local_output(destination, args.overwrite)
+            else:
+                staged = stage_remote_output(output_type, output_key, scratch, args)
+            if not config.is_vlm and str(args.input).endswith(".parquet") and os.path.isfile(args.input):
+                pq_file = pq.ParquetFile(args.input)
+                pq_cols = pq_file.schema_arrow.names
+                has_unconsumed_images = bool(set(pq_cols) & set(VLM_IMAGE_COLUMNS))
+                needed_cols: list[str] | None = None
+                if (
+                    config.mode == "text"
+                    and not args.test_size
+                    and not has_unconsumed_images
+                    and config.text_field in pq_cols
+                ):
+                    needed_cols = [config.text_field]
+                total_workers = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
+
+                can_fused_native = (
+                    needed_cols is not None
+                    and load_tokenizer is _default_load_tokenizer
+                    and load_input_dataset is _default_load_input_dataset
+                    and preprocess_dataset is _default_preprocess_dataset
+                    and config.pack_sequences
+                    and config.packing_strategy in ("bfd", "bfd_split")
+                    and config.append_eos
+                    and config.tokenizer_backend == "hf"
+                    and not config.train_on_completions_only
+                    and not config.chat_template
+                    and config.num_shards == 1
+                    and all(not getattr(config, knob) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field"))
+                )
+                if can_fused_native:
+                    with gc_paused():
+                        pages = parse_native_parquet_pages(args.input, pq_file, config.text_field)
+                        # Build/verify the Arrow IPC header template while the dialect compile finishes.
+                        if pages is not None:
+                            _ = native_prep_warm_ipc_template()
+                        if compile_future is not None:
+                            compile_future.result()
+                            compile_future = None
+                        fast_tok = (
+                            try_load_fast_native_tokenizer(
+                                config,
+                                hf_config=hf_config,
+                                num_threads=total_workers,
+                                mode="fused",
+                                lib_profile=fused_profile,
                             )
+                            if pages is not None
+                            else None
+                        )
+                        if fast_tok is not None and fast_tok.eos_token_id is not None and pages is not None:
+                            logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0)...")
                             try:
                                 shutil.rmtree(scratch, ignore_errors=True)
-                                write_packed_arrow_dataset_fast(
-                                    staged, {"train": batches}, metadata, num_threads=total_workers
+                                direct_res = native_fused_parquet_tokenize_pack_and_write_arrow(
+                                    args.input,
+                                    pages,
+                                    pq_file.num_row_groups,
+                                    fast_tok._native_model,
+                                    output_dir=staged,
+                                    model_name=config.model_name_or_path,
+                                    vocab_size=len(fast_tok),
+                                    eos_id=fast_tok.eos_token_id,
+                                    seq_length=config.max_length,
+                                    strategy=config.packing_strategy,
+                                    pack_batch_rows=PACK_BATCH_ROWS,
+                                    num_threads=total_workers,
+                                    num_output_files=4,
                                 )
-                                if output_type == "local":
-                                    publish_local_output(staged, destination)
                             except BaseException:
                                 shutil.rmtree(staged, ignore_errors=True)
                                 raise
-                            if output_type != "local":
-                                publish_remote_output(staged, output_type, output_key, args)
-                            logger.info("=" * 60)
-                            logger.info("Preprocessing Complete")
-                            logger.info("=" * 60)
-                            logger.info(f"Train examples: {metadata.total_train_examples}")
-                            logger.info(f"Test examples: {metadata.total_test_examples}")
-                            logger.info(f"Num shards: {metadata.num_shards}")
-                            logger.info(f"Packed: {metadata.packed}")
-                            logger.info("=" * 60)
-                            logger.info("Done!")
-                            return
+                            if direct_res is not None:
+                                total_train, orig_rows, valid_rows = direct_res
+                                if valid_rows == 0:
+                                    shutil.rmtree(staged, ignore_errors=True)
+                                    check_dropped_rows(orig_rows, 0, "train", config)
+                                    raise ValueError("Cannot pack the train split: it has no rows.")
+                                check_dropped_rows(orig_rows, valid_rows, "train", config)
+                                logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0) completed")
+                                metadata = PreprocessedDatasetMetadata(
+                                    model_name=config.model_name_or_path,
+                                    tokenizer_vocab_size=len(fast_tok),
+                                    rendered_chat_template=None,
+                                    eos_token_ids=None,
+                                    final_turn_closer_ids=None,
+                                    max_length=config.max_length,
+                                    packed=True,
+                                    packing_strategy=config.packing_strategy,
+                                    train_on_completions_only=False,
+                                    is_vlm=False,
+                                    has_pixel_values=False,
+                                    num_shards=1,
+                                    total_train_examples=total_train,
+                                    total_test_examples=0,
+                                    config=asdict(config),
+                                )
+                                try:
+                                    write_stamped_sidecar(os.path.join(staged, METADATA_FILE), metadata)
+                                    logger.info(f"Saved metadata to {os.path.join(staged, METADATA_FILE)}")
+                                    if output_type == "local":
+                                        publish_local_output(staged, destination)
+                                except BaseException:
+                                    shutil.rmtree(staged, ignore_errors=True)
+                                    raise
+                                if output_type != "local":
+                                    publish_remote_output(staged, output_type, output_key, args)
+                                logger.info("=" * 60)
+                                logger.info("Preprocessing Complete")
+                                logger.info("=" * 60)
+                                logger.info(f"Train examples: {metadata.total_train_examples}")
+                                logger.info(f"Test examples: {metadata.total_test_examples}")
+                                logger.info(f"Num shards: {metadata.num_shards}")
+                                logger.info(f"Packed: {metadata.packed}")
+                                logger.info("=" * 60)
+                                logger.info("Done!")
+                                return
 
-            pq_workers = max(1, total_workers - 2)
-            can_spec_encode = (
-                needed_cols is not None
-                and config.tokenizer_backend in ("hf", "gigatoken")
-                and not config.train_on_completions_only
-                and not config.eos_token
-            )
+                            shutil.rmtree(staged, ignore_errors=True)
+                            fused_res = native_fused_parquet_tokenize_and_pack(
+                                args.input,
+                                pages,
+                                pq_file.num_row_groups,
+                                fast_tok._native_model,
+                                eos_id=fast_tok.eos_token_id,
+                                seq_length=config.max_length,
+                                strategy=config.packing_strategy,
+                                pack_batch_rows=PACK_BATCH_ROWS,
+                                num_threads=total_workers,
+                            )
+                            if fused_res is not None:
+                                batches, orig_rows, valid_rows = fused_res
+                                if valid_rows == 0:
+                                    check_dropped_rows(orig_rows, 0, "train", config)
+                                    raise ValueError("Cannot pack the train split: it has no rows.")
+                                check_dropped_rows(orig_rows, valid_rows, "train", config)
+                                logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0) completed")
+                                total_train = sum(b.num_rows for b in batches)
+                                metadata = PreprocessedDatasetMetadata(
+                                    model_name=config.model_name_or_path,
+                                    tokenizer_vocab_size=len(fast_tok),
+                                    rendered_chat_template=None,
+                                    eos_token_ids=None,
+                                    final_turn_closer_ids=None,
+                                    max_length=config.max_length,
+                                    packed=True,
+                                    packing_strategy=config.packing_strategy,
+                                    train_on_completions_only=False,
+                                    is_vlm=False,
+                                    has_pixel_values=False,
+                                    num_shards=1,
+                                    total_train_examples=total_train,
+                                    total_test_examples=0,
+                                    config=asdict(config),
+                                )
+                                try:
+                                    shutil.rmtree(scratch, ignore_errors=True)
+                                    write_packed_arrow_dataset_fast(
+                                        staged, {"train": batches}, metadata, num_threads=total_workers
+                                    )
+                                    if output_type == "local":
+                                        publish_local_output(staged, destination)
+                                except BaseException:
+                                    shutil.rmtree(staged, ignore_errors=True)
+                                    raise
+                                if output_type != "local":
+                                    publish_remote_output(staged, output_type, output_key, args)
+                                logger.info("=" * 60)
+                                logger.info("Preprocessing Complete")
+                                logger.info("=" * 60)
+                                logger.info(f"Train examples: {metadata.total_train_examples}")
+                                logger.info(f"Test examples: {metadata.total_test_examples}")
+                                logger.info(f"Num shards: {metadata.num_shards}")
+                                logger.info(f"Packed: {metadata.packed}")
+                                logger.info("=" * 60)
+                                logger.info("Done!")
+                                return
 
-            def _load_parquet() -> DatasetDict:
-                if needed_cols is not None:
-                    table = read_parquet_table(
-                        args.input, columns=needed_cols, num_proc=pq_workers, parquet_file=pq_file
-                    )
-                    fp = fast_parquet_fingerprint(args.input, needed_cols, table.num_rows)
-                    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fp)})
-                return load_input_dataset(args)
+                pq_workers = max(1, total_workers - 2)
+                can_spec_encode = (
+                    needed_cols is not None
+                    and config.tokenizer_backend in ("hf", "gigatoken")
+                    and not config.train_on_completions_only
+                    and not config.eos_token
+                )
 
-            with gc_paused(), ThreadPoolExecutor(max_workers=3) as pool:
-                if can_spec_encode:
-                    gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
-                    ds_future = pool.submit(_load_parquet)
+                def _load_parquet() -> DatasetDict:
+                    if needed_cols is not None:
+                        table = read_parquet_table(
+                            args.input, columns=needed_cols, num_proc=pq_workers, parquet_file=pq_file
+                        )
+                        fp = fast_parquet_fingerprint(args.input, needed_cols, table.num_rows)
+                        return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fp)})
+                    return load_input_dataset(args)
 
-                    def _spec_encode_stage():
-                        gt_obj = gt_future.result()
-                        ds_obj = ds_future.result()
-                        if gt_obj is not None:
-                            speculative_encode_text_dataset(ds_obj["train"], config.text_field, gt_obj, total_workers)
-                        return gt_obj, ds_obj
+                with gc_paused(), ThreadPoolExecutor(max_workers=3) as pool:
+                    if can_spec_encode:
+                        gt_future = pool.submit(preload_gigatoken_from_dir, config.model_name_or_path)
+                        ds_future = pool.submit(_load_parquet)
 
-                    spec_future = pool.submit(_spec_encode_stage)
-                    tokenizer_or_processor = _invoke_load_tokenizer(
-                        config, hf_config=hf_config, preload_gigatoken=False
-                    )
-                    prebuilt_gt, dataset = spec_future.result()
-                    if prebuilt_gt is not None:
-                        cache_prebuilt_gigatoken(tokenizer_or_processor, prebuilt_gt)
-                else:
-                    tok_future = pool.submit(_invoke_load_tokenizer, config, hf_config=hf_config)
-                    ds_future = pool.submit(_load_parquet)
-                    tokenizer_or_processor = tok_future.result()
-                    dataset = ds_future.result()
-        else:
-            tokenizer_or_processor = (
-                load_vlm_processor(config) if config.is_vlm else _invoke_load_tokenizer(config, hf_config=hf_config)
-            )
-            dataset = load_input_dataset(args)
-        require_declared_columns(dataset, config, args.input)
-        try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
-            if output_type == "local":
-                publish_local_output(staged, destination)
-        except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
-            raise
-        if output_type != "local":
-            publish_remote_output(staged, output_type, output_key, args)
+                        def _spec_encode_stage():
+                            gt_obj = gt_future.result()
+                            ds_obj = ds_future.result()
+                            if gt_obj is not None:
+                                speculative_encode_text_dataset(
+                                    ds_obj["train"], config.text_field, gt_obj, total_workers
+                                )
+                            return gt_obj, ds_obj
+
+                        spec_future = pool.submit(_spec_encode_stage)
+                        tokenizer_or_processor = _invoke_load_tokenizer(
+                            config, hf_config=hf_config, preload_gigatoken=False
+                        )
+                        prebuilt_gt, dataset = spec_future.result()
+                        if prebuilt_gt is not None:
+                            cache_prebuilt_gigatoken(tokenizer_or_processor, prebuilt_gt)
+                    else:
+                        tok_future = pool.submit(_invoke_load_tokenizer, config, hf_config=hf_config)
+                        ds_future = pool.submit(_load_parquet)
+                        tokenizer_or_processor = tok_future.result()
+                        dataset = ds_future.result()
+            else:
+                tokenizer_or_processor = (
+                    load_vlm_processor(config)
+                    if config.is_vlm
+                    else _invoke_load_tokenizer(config, hf_config=hf_config)
+                )
+                dataset = load_input_dataset(args)
+            require_declared_columns(dataset, config, args.input)
+            try:
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
+    finally:
+        if compile_future is not None:
+            with contextlib.suppress(BaseException):
+                compile_future.result()
+        if compile_pool is not None:
+            compile_pool.shutdown(wait=True)
 
     logger.info("Done!")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """CPU contract tests for batched Rust/gigatoken tokenization, bitset BFD packing, and parallel Parquet reading."""
 
+import ctypes
 import json
 import pickle
 import random
@@ -31,9 +32,13 @@ from halo.data.preprocessed.metadata import (
     load_preprocessed_metadata,
 )
 from halo.data.preprocessed.native_prep import (
+    _compile_native_lib,
+    _get_packed_arrow_ipc_template,
     get_native_lib,
     load_native_bpe_model,
     native_bfd_pack_flat,
+    native_fused_parquet_tokenize_pack_and_write_arrow,
+    peek_native_bpe_dialect,
     try_load_fast_native_tokenizer,
     write_packed_arrow_dataset_fast,
 )
@@ -41,6 +46,7 @@ from halo.data.preprocessed.parquet_reader import (
     _decode_plain_slices,
     _decode_rle_bitpacked,
     _skip_thrift,
+    parse_native_parquet_pages,
     read_parquet_table,
 )
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -592,7 +598,8 @@ def test_native_c99_gemma4_space_metaspace_byte_fallback_parity(tmp_path, monkey
 def test_native_prep_import_does_not_compile_eagerly():
     probe = (
         "import halo.data.preprocessed.native_prep as np_mod; "
-        "assert not np_mod._native_lib_attempted and np_mod._native_lib is None"
+        "assert not np_mod._native_lib_attempted and np_mod._native_lib is None "
+        "and not np_mod._native_lib_cache and not np_mod._packed_ipc_template_attempted"
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -714,6 +721,176 @@ def test_native_c99_bfd_long_context_131k_and_fast_writer_fingerprint_sensitivit
     fp_a = json.loads((dir_a / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
     fp_b = json.loads((dir_b / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
     assert fp_a != fp_b
+
+
+def test_native_modular_profiles_peek_and_dialect_mismatch_rejection(tmp_path):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    qwen_dir = tmp_path / "qwen3_mod"
+    gemma_dir = tmp_path / "gemma4_mod"
+    _build_synthetic_qwen3_bytelevel_dir(qwen_dir)
+    _build_synthetic_gemma4_dir(gemma_dir)
+
+    assert peek_native_bpe_dialect(str(qwen_dir)) == "qwen3"
+    assert peek_native_bpe_dialect(str(gemma_dir)) == "gemma4"
+    assert peek_native_bpe_dialect(str(tmp_path / "missing")) is None
+
+    # Simulate a large added_tokens header (>128 KB) like Mistral-Small-4 / Muse-Spark before pre_tokenizer.
+    big_o200k_dir = tmp_path / "big_o200k"
+    big_o200k_dir.mkdir()
+    pad_added = ",".join(f'{{"id":{i},"content":"<tok_{i:05d}>"}}' for i in range(4500))
+    (big_o200k_dir / "tokenizer.json").write_text(
+        f'{{"added_tokens":[{pad_added}],"pre_tokenizer":{{"pattern":{{"Regex":"[\\\\p{{Lu}}\\\\p{{Lt}}\\\\p{{Lm}}\\\\p{{Lo}}\\\\p{{M}}]*[\\\\p{{Ll}}\\\\p{{Lm}}\\\\p{{Lo}}\\\\p{{M}}]+"}}}}}}',
+        encoding="utf-8",
+    )
+    assert (big_o200k_dir / "tokenizer.json").stat().st_size > 128 * 1024
+    assert peek_native_bpe_dialect(str(big_o200k_dir)) == "o200k"
+
+    # Minimal dialect profiles compile cleanly; mismatched profiles reject in C and fall back to "full".
+    lib_gemma = _compile_native_lib("tok_gemma4")
+    lib_qwen = _compile_native_lib("fused_qwen3")
+    assert lib_gemma is not None and lib_qwen is not None
+    vs, pk, nk = ctypes.c_int32(0), ctypes.c_int32(0), ctypes.c_int32(0)
+    assert not lib_gemma.bpe_load_json(
+        str(qwen_dir / "tokenizer.json").encode(), 2, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk)
+    )
+    assert not lib_qwen.bpe_load_json(
+        str(gemma_dir / "tokenizer.json").encode(), 2, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk)
+    )
+    ptr_g = lib_gemma.bpe_load_json(
+        str(gemma_dir / "tokenizer.json").encode(), 2, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk)
+    )
+    assert ptr_g
+    lib_gemma.bpe_free(ptr_g)
+    ptr_q = lib_qwen.bpe_load_json(
+        str(qwen_dir / "tokenizer.json").encode(), 2, ctypes.byref(vs), ctypes.byref(pk), ctypes.byref(nk)
+    )
+    assert ptr_q
+    lib_qwen.bpe_free(ptr_q)
+    assert load_native_bpe_model(str(qwen_dir), num_threads=2, mode="tok") is not None
+    assert load_native_bpe_model(str(qwen_dir), num_threads=2, mode="fused") is not None
+    assert load_native_bpe_model(str(gemma_dir), num_threads=2, mode="tok") is not None
+    assert load_native_bpe_model(str(gemma_dir), num_threads=2, mode="fused") is not None
+
+
+def test_native_short16_sse2_boundaries_and_exact_nfc_window_extraction(tmp_path, monkeypatch):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    model_dir = tmp_path / "qwen3_nfc_sse2"
+    hf_tok = _build_synthetic_qwen3_bytelevel_dir(model_dir)
+
+    # Exercise Short16 lengths (7,8,15,16,17), SSE2 16B word-scan boundaries (15,16,17,31,32,33),
+    # and all NFC-relevant Unicode classes (decomposed accents, Hangul L+V+T, LV+T, Angstrom,
+    # multi-combining-mark canonical reordering) embedded inside long clean CJK/Cyrillic/ASCII text.
+    samples = [
+        "short7_ len8____ exactly15bytes_ sixteen16bytes__ seventeen17bytes_",
+        " ".join("a" * n for n in (14, 15, 16, 17, 31, 32, 33)) + " " + " ".join("b" * n + "\u00e9" for n in (14, 15, 16, 17)),
+        "\u4e2d\u6587\u6d4b\u8bd5 " * 20 + "cafe\u0301 " + "\u041f\u0440\u0438\u0432\u0435\u0442 " * 20,
+        "hangul \u1100\u1161\u11a8 and \uac00\u11a8 plus angstrom \u212b and reorder a\u0323\u0302 end",
+        "the " + "a" * 16 + "'s " + "b" * 15 + "'re " + "c" * 17 + "'ve",
+    ]
+    corpus = samples * 25
+    raw_ds = Dataset.from_dict({"text": corpus})
+    cfg_tok = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=2,
+    )
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    tok_nat = tokenize_dataset(raw_ds, try_load_fast_native_tokenizer(cfg_tok, num_threads=2, mode="tok"), cfg_tok, "train")
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    tok_ref = tokenize_dataset(raw_ds, hf_tok, cfg_tok, "train")
+    assert tok_nat["input_ids"] == tok_ref["input_ids"]
+    assert tok_nat["attention_mask"] == tok_ref["attention_mask"]
+
+    pq_path = tmp_path / "nfc_sse2.parquet"
+    pq.write_table(pa.table({"text": corpus}), pq_path, compression="snappy", data_page_size=4096)
+    cfg_pack = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    out_nat, out_ref = tmp_path / "pack_nat", tmp_path / "pack_ref"
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_nat)), cfg_pack)
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_ref)), cfg_pack)
+    assert load_from_disk(str(out_nat))["train"]["input_ids"] == load_from_disk(str(out_ref))["train"]["input_ids"]
+    assert load_from_disk(str(out_nat))["train"]["seq_lengths"] == load_from_disk(str(out_ref))["train"]["seq_lengths"]
+
+
+def test_native_direct_c99_arrow_ipc_writer_multi_file_and_fingerprint(tmp_path):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    assert _get_packed_arrow_ipc_template() is not None
+
+    model_dir = tmp_path / "qwen3_ipc"
+    hf_tok = _build_synthetic_qwen3_bytelevel_dir(model_dir)
+    model = load_native_bpe_model(str(model_dir), num_threads=2, mode="fused")
+    assert model is not None
+
+    corpus_a = [f"the abab row {i} cafe\u0301" for i in range(400)]
+    corpus_b = [f"the abab row {i} caf\u00e9" for i in range(400)]
+    corpus_c = [f"the baba row {i} cafe\u0301" for i in range(400)]
+    pq_a, pq_b, pq_c = tmp_path / "a.parquet", tmp_path / "b.parquet", tmp_path / "c.parquet"
+    for path, rows in ((pq_a, corpus_a), (pq_b, corpus_b), (pq_c, corpus_c)):
+        pq.write_table(pa.table({"text": rows}), path, compression="snappy", data_page_size=2048)
+
+    def _run_direct(pq_path, out_dir, n_files):
+        pf = pq.ParquetFile(pq_path)
+        pages = parse_native_parquet_pages(str(pq_path), pf, "text")
+        assert pages is not None
+        res = native_fused_parquet_tokenize_pack_and_write_arrow(
+            str(pq_path),
+            pages,
+            pf.num_row_groups,
+            model,
+            output_dir=str(out_dir),
+            model_name=str(model_dir),
+            vocab_size=model.vocab_size,
+            eos_id=hf_tok.eos_token_id,
+            seq_length=64,
+            strategy="bfd",
+            pack_batch_rows=100,
+            num_threads=4,
+            num_output_files=n_files,
+        )
+        assert res is not None
+        return res
+
+    out_1f = tmp_path / "out_1f"
+    out_4f = tmp_path / "out_4f"
+    out_4f_nfc_eq = tmp_path / "out_4f_nfc_eq"
+    out_4f_diff = tmp_path / "out_4f_diff"
+    r1 = _run_direct(pq_a, out_1f, 1)
+    r4 = _run_direct(pq_a, out_4f, 4)
+    r4_eq = _run_direct(pq_b, out_4f_nfc_eq, 4)
+    r4_diff = _run_direct(pq_c, out_4f_diff, 4)
+    assert r1 == r4 == r4_eq
+
+    ds_1f = load_from_disk(str(out_1f))["train"]
+    ds_4f = load_from_disk(str(out_4f))["train"]
+    ds_eq = load_from_disk(str(out_4f_nfc_eq))["train"]
+    assert ds_1f["input_ids"] == ds_4f["input_ids"] == ds_eq["input_ids"]
+    assert ds_1f["seq_lengths"] == ds_4f["seq_lengths"] == ds_eq["seq_lengths"]
+    assert len(list((out_4f / "train").glob("data-*.arrow"))) == 4
+
+    # Same-shape different-content corpus MUST yield a different _fingerprint.
+    assert r4_diff[0] == r4[0]
+    fp_a = json.loads((out_4f / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
+    fp_eq = json.loads((out_4f_nfc_eq / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
+    fp_diff = json.loads((out_4f_diff / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
+    assert fp_a == fp_eq
+    assert fp_a != fp_diff
 
 
 if __name__ == "__main__":

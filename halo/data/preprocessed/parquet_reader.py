@@ -14,7 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from halo.data.preprocessed.native_prep import get_native_lib, native_decode_parquet_pages
+from halo.data.preprocessed.native_prep import get_native_lib_with_symbol, native_decode_parquet_pages
 
 # Deprecated Hadoop-framed "LZ4" is omitted intentionally so PyArrow decodes it safely.
 _CODEC_MAP = {
@@ -433,7 +433,7 @@ def _try_read_parquet_parallel(
     par_arrays: dict[str, pa.Array | pa.ChunkedArray] = {}
     fallback_future = None
     fallback_pool: ThreadPoolExecutor | None = None
-    use_native = get_native_lib() is not None
+    use_native = get_native_lib_with_symbol("pq_decode_text_chunks") is not None
     try:
         if fallback_cols:
             fallback_pool = ThreadPoolExecutor(max_workers=1)
@@ -445,6 +445,17 @@ def _try_read_parquet_parallel(
             try:
                 file_len = len(mv)
                 py_specs: list[tuple[int, str, int, int, bool]] = []
+                native_jobs: list[
+                    tuple[
+                        int,
+                        str,
+                        int,
+                        int,
+                        bool,
+                        list[tuple[int, int, int, int, int, int, int, int, int]],
+                        list[tuple[int, int, int, int, int, int, dict[int, int], str, bool]],
+                    ]
+                ] = []
                 for c_pos, (name, arrow_idx, leaf_idx, is_opt) in enumerate(parallel_specs):
                     col_pages: list[tuple[int, int, int, int, int, int, int, int, int]] = []
                     col_native_ok = use_native
@@ -489,20 +500,56 @@ def _try_read_parquet_parallel(
                             raise ValueError(f"Parquet column chunk ended at {pos} != {end}.")
 
                     if col_native_ok and mm_arr is not None and len(col_pages) >= 2:
-                        native_workers = max(1, max_workers - (1 if fallback_cols else 0))
-                        decoded = native_decode_parquet_pages(
-                            int(mm_arr.ctypes.data),
-                            col_pages,
-                            pf.num_row_groups,
-                            num_rows,
-                            schema.field(arrow_idx).type,
-                            native_workers,
-                        )
-                        if decoded is not None:
-                            par_arrays[name] = decoded
-                            continue
-                    py_specs.append((c_pos, name, arrow_idx, leaf_idx, is_opt))
-                    tasks.extend(col_tasks)
+                        native_jobs.append((c_pos, name, arrow_idx, leaf_idx, is_opt, col_pages, col_tasks))
+                    else:
+                        py_specs.append((c_pos, name, arrow_idx, leaf_idx, is_opt))
+                        tasks.extend(col_tasks)
+
+                if native_jobs and mm_arr is not None:
+                    mm_addr = int(mm_arr.ctypes.data)
+                    avail_w = max(1, max_workers - (1 if fallback_cols else 0))
+                    if len(native_jobs) == 1 or avail_w <= 1:
+                        for c_pos, name, arrow_idx, leaf_idx, is_opt, col_pages, col_tasks in native_jobs:
+                            decoded = native_decode_parquet_pages(
+                                mm_addr, col_pages, pf.num_row_groups, num_rows, schema.field(arrow_idx).type, avail_w
+                            )
+                            if decoded is not None:
+                                par_arrays[name] = decoded
+                            else:
+                                py_pos = len(py_specs)
+                                py_specs.append((c_pos, name, arrow_idx, leaf_idx, is_opt))
+                                tasks.extend((py_pos, *t[1:]) for t in col_tasks)
+                    else:
+                        # Decode multiple native string columns (e.g. id + text) concurrently, budgeted by byte size.
+                        job_bytes = [max(1, sum(p[2] for p in j[5])) for j in native_jobs]
+                        tot_b = sum(job_bytes)
+                        allocs = [max(1, int(round(avail_w * (b / tot_b)))) for b in job_bytes]
+                        while sum(allocs) > avail_w:
+                            idx_max = max(range(len(allocs)), key=allocs.__getitem__)
+                            if allocs[idx_max] <= 1:
+                                break
+                            allocs[idx_max] -= 1
+                        while sum(allocs) < avail_w:
+                            idx_big = max(range(len(job_bytes)), key=job_bytes.__getitem__)
+                            allocs[idx_big] += 1
+
+                        def _run_native_col(job_and_w):
+                            job, nw = job_and_w
+                            _, col_name, a_idx, _, _, c_pages, _ = job
+                            return col_name, native_decode_parquet_pages(
+                                mm_addr, c_pages, pf.num_row_groups, num_rows, schema.field(a_idx).type, nw
+                            )
+
+                        with ThreadPoolExecutor(max_workers=len(native_jobs)) as npool:
+                            decoded_list = list(npool.map(_run_native_col, zip(native_jobs, allocs, strict=True)))
+                        for job, (col_name, decoded) in zip(native_jobs, decoded_list, strict=True):
+                            if decoded is not None:
+                                par_arrays[col_name] = decoded
+                            else:
+                                c_pos, name, arrow_idx, leaf_idx, is_opt, _, col_tasks = job
+                                py_pos = len(py_specs)
+                                py_specs.append((c_pos, name, arrow_idx, leaf_idx, is_opt))
+                                tasks.extend((py_pos, *t[1:]) for t in col_tasks)
 
                 if tasks:
                     if len(tasks) < 2 and not par_arrays:

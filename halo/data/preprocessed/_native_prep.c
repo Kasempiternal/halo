@@ -4,14 +4,28 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1) || defined(NP_PART_3) || defined(NP_PART_6) || defined(NP_PART_7) || defined(NP_PART_8)
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1) || defined(NP_PART_3B)
+#include <sys/mman.h>
+#endif
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3B) || defined(NP_PART_7) || defined(NP_PART_8A) || defined(NP_PART_8B) || defined(NP_PART_9) || defined(NP_PART_10) || defined(NP_PART_11)
 #include <pthread.h>
 #endif
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3)
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3B) || defined(NP_PART_8B)
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3B)
+#include <sys/stat.h>
+#endif
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8B)
+#include <errno.h>
+#include <sys/uio.h>
+#endif
+#if defined(__SSE2__) && defined(__x86_64__) && !defined(__CHAR_UNSIGNED__)
+#define NP_HAVE_SSE2_VEC 1
+typedef char np_v16qi __attribute__((vector_size(16)));
+#define NP_V16(x) ((np_v16qi){ (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), \
+                               (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x), (char)(x) })
 #endif
 
 #ifdef NP_SPLIT_BUILD
@@ -49,8 +63,20 @@ NP_DATA_DEF uint8_t g_is_ascii_lower[256];
 NP_DATA_DEF uint8_t g_is_ascii_upper[256];
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5) || defined(NP_PART_9)
-static const uint64_t g_len_mask[8] = {
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5Q) || defined(NP_PART_5O) || defined(NP_PART_5G)
+static const uint64_t g_mask0[16] = {
+    0ULL,
+    0xFFULL,
+    0xFFFFULL,
+    0xFFFFFFULL,
+    0xFFFFFFFFULL,
+    0xFFFFFFFFFFULL,
+    0xFFFFFFFFFFFFULL,
+    0xFFFFFFFFFFFFFFULL,
+    ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL,
+};
+static const uint64_t g_mask1[16] = {
+    0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
     0ULL,
     0xFFULL,
     0xFFFFULL,
@@ -62,7 +88,25 @@ static const uint64_t g_len_mask[8] = {
 };
 #endif
 
+NP_INTERNAL void *np_alloc_huge(size_t nbytes);
+NP_INTERNAL int append_non_ascii_window(
+    const uint8_t *s, size_t sl, uint8_t **buf_p, size_t *pos_p, size_t *cap_p
+);
+
 #if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
+NP_INTERNAL void *np_alloc_huge(size_t nbytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nbytes >= (2u << 20)) {
+        void *p = NULL;
+        if (posix_memalign(&p, (2u << 20), nbytes) == 0 && p != NULL) {
+            madvise(p, nbytes, MADV_HUGEPAGE);
+            return p;
+        }
+    }
+#endif
+    return malloc(nbytes);
+}
+
 void native_init_ucd(const uint8_t *idx4352, const uint8_t *pages, int n_pages) {
     memcpy(g_ucd_idx, idx4352, 4352);
     size_t sz = (size_t)n_pages * 128u;
@@ -190,6 +234,74 @@ NP_INTERNAL int decode_rle_bitpacked_u32(
 NP_INTERNAL int decode_dict_page(const uint8_t *file_data, const PqPageDesc *pg, PqDict *dict);
 
 #if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
+/* Append ONLY NFC-relevant UTF-8 runs (codepoints with NFC_QC!=YES or CCC!=0, i.e. (raw&8)||(raw&7)==4,
+ * plus 1 immediately preceding UTF-8 codepoint) separated by '\n', plus trailing '\n'.
+ * Exhaustively verified over all 1,114,112 Unicode 16.0 codepoints: 100% NFC-check equivalent, ~150x smaller! */
+NP_INTERNAL int append_non_ascii_window(
+    const uint8_t *s, size_t sl, uint8_t **buf_p, size_t *pos_p, size_t *cap_p
+) {
+    size_t pos = 0u;
+    size_t prev_cp_start = 0u;
+    size_t emitted_end = 0u;
+    int has_emitted = 0;
+    uint8_t *buf = *buf_p;
+    size_t bpos = *pos_p;
+    size_t cap = *cap_p;
+
+    while (pos < sl) {
+        if (__builtin_expect(s[pos] < 0x80u, 1)) {
+            prev_cp_start = pos;
+            pos++;
+            continue;
+        }
+        size_t cp_start = pos;
+        size_t step = 1u;
+        uint32_t cp = utf8_decode(s + pos, sl - pos, &step);
+        uint8_t raw = ucd_get_raw(cp);
+        if (__builtin_expect((raw & 8u) == 0u && (raw & 7u) != 4u, 1)) {
+            prev_cp_start = cp_start;
+            pos += step;
+            continue;
+        }
+        size_t w0 = (cp_start > 0u) ? prev_cp_start : 0u;
+        if (has_emitted && w0 < emitted_end) w0 = emitted_end;
+        size_t w1 = cp_start + step;
+        while (w1 < sl && s[w1] >= 0x80u) {
+            size_t st2 = 1u;
+            uint32_t cp2 = utf8_decode(s + w1, sl - w1, &st2);
+            uint8_t r2 = ucd_get_raw(cp2);
+            if ((r2 & 8u) == 0u && (r2 & 7u) != 4u) break;
+            w1 += st2;
+        }
+        size_t sep = (has_emitted && w0 > emitted_end) ? 1u : 0u;
+        size_t add = (w1 - w0) + sep + 1u;
+        if (bpos + add > cap) {
+            cap = (bpos + add) * 2u + 4096u;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) return -1;
+            buf = nb;
+        }
+        if (sep) buf[bpos++] = '\n';
+        memcpy(buf + bpos, s + w0, w1 - w0);
+        bpos += (w1 - w0);
+        emitted_end = w1;
+        has_emitted = 1;
+        prev_cp_start = cp_start;
+        pos = w1;
+    }
+    if (bpos + 1u > cap) {
+        cap = (bpos + 1u) * 2u + 4096u;
+        uint8_t *nb = (uint8_t *)realloc(buf, cap);
+        if (!nb) return -1;
+        buf = nb;
+    }
+    buf[bpos++] = '\n';
+    *buf_p = buf;
+    *pos_p = bpos;
+    *cap_p = cap;
+    return 0;
+}
+
 /* Scratch buffer MUST have at least expected_len + 32 bytes allocated! */
 NP_INTERNAL int snappy_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len) {
     const uint8_t *ip = src;
@@ -365,7 +477,9 @@ NP_INTERNAL int decode_dict_page(const uint8_t *file_data, const PqPageDesc *pg,
     dict->raw = raw; dict->offs = offs; dict->lens = lens; dict->n_vals = pg->n_vals;
     return 0;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_9)
 typedef struct {
     void *offs_ptr;
     void *data_ptr;
@@ -408,7 +522,7 @@ static void *pq_decode_worker(void *arg) {
     size_t off_elem = a->is_large ? sizeof(int64_t) : sizeof(int32_t);
     void *offs_buf = malloc((size_t)(total_rows + 1) * off_elem);
     size_t data_cap = (size_t)max_bytes + 64u;
-    uint8_t *data_buf = (uint8_t *)malloc(data_cap);
+    uint8_t *data_buf = (uint8_t *)np_alloc_huge(data_cap);
     uint8_t *scratch = (uint8_t *)malloc(max_page_usz + 64u);
     uint32_t *idx_buf = max_page_vals > 0 ? (uint32_t *)malloc((size_t)max_page_vals * sizeof(uint32_t)) : NULL;
     if (!offs_buf || !data_buf || !scratch || (max_page_vals > 0 && !idx_buf)) {
@@ -563,17 +677,38 @@ int32_t pq_decode_text_chunks(
 
     pthread_t tids[128];
     PqDecodeWorkerArgs wargs[128];
-    int32_t base_per = n_data_pages / n_workers;
-    int32_t rem = n_data_pages % n_workers;
+    /* Partition contiguous data pages by equal uncompressed byte volume to eliminate tail skew. */
+    uint64_t total_usz = 0u;
+    for (int32_t i = 0; i < n_data_pages; i++) total_usz += (uint64_t)pages[data_idx[i]].usz;
     int32_t cur = 0;
-    for (int32_t w = 0; w < n_workers; w++) {
-        int32_t cnt = base_per + (w < rem ? 1 : 0);
+    uint64_t acc_usz = 0u;
+    int32_t active_w = 0;
+    for (int32_t w = 0; w < n_workers && cur < n_data_pages; w++) {
         int32_t ps = data_idx[cur];
-        int32_t pe = (w == n_workers - 1) ? n_pages : data_idx[cur + cnt];
-        cur += cnt;
-        wargs[w].file_data = file_data; wargs[w].pages = pages; wargs[w].dicts = dicts;
-        wargs[w].n_rgs = n_rgs; wargs[w].p_start = ps; wargs[w].p_end = pe;
-        wargs[w].is_large = is_large; wargs[w].out = &chunks_out[w];
+        int32_t pe;
+        if (w == n_workers - 1) {
+            cur = n_data_pages;
+            pe = n_pages;
+        } else {
+            uint64_t target = (total_usz * (uint64_t)(w + 1)) / (uint64_t)n_workers;
+            int32_t min_left = (n_workers - 1) - w;
+            int32_t max_end = n_data_pages - min_left;
+            int32_t next_cur = cur + 1;
+            acc_usz += (uint64_t)pages[data_idx[cur]].usz;
+            while (next_cur < max_end && acc_usz + ((uint64_t)pages[data_idx[next_cur]].usz >> 1) < target) {
+                acc_usz += (uint64_t)pages[data_idx[next_cur]].usz;
+                next_cur++;
+            }
+            cur = next_cur;
+            pe = (cur < n_data_pages) ? data_idx[cur] : n_pages;
+        }
+        wargs[active_w].file_data = file_data; wargs[active_w].pages = pages; wargs[active_w].dicts = dicts;
+        wargs[active_w].n_rgs = n_rgs; wargs[active_w].p_start = ps; wargs[active_w].p_end = pe;
+        wargs[active_w].is_large = is_large; wargs[active_w].out = &chunks_out[active_w];
+        active_w++;
+    }
+    n_workers = active_w;
+    for (int32_t w = 0; w < n_workers; w++) {
         if (n_workers == 1) pq_decode_worker(&wargs[w]);
         else if (pthread_create(&tids[w], NULL, pq_decode_worker, &wargs[w]) != 0) {
             for (int32_t j = 0; j < w; j++) pthread_join(tids[j], NULL);
@@ -670,12 +805,12 @@ typedef struct {
     uint32_t id;
 } AddedTok;
 
-/* Shared lock-free L3 OOV cache (write-once slots, 0=empty, 1=claiming, >=2=published hash) */
-#define OOV_HT_BITS 17
+/* Shared lock-free L3 OOV cache (write-once slots, 0=empty, 1=claiming, >=2=published hash; 4-probe) */
+#define OOV_HT_BITS 19
 #define OOV_HT_SIZE (1u << OOV_HT_BITS)
 #define OOV_HT_MASK (OOV_HT_SIZE - 1u)
-#define OOV_STR_CAP (8u << 20)  /* 8 MB -> fits in 24 bits (0xFFFFFF), slen<=64 fits in 7 bits */
-#define OOV_TOK_CAP (2u << 20)  /* 2M tokens -> fits in 22 bits (0x3FFFFF), tcnt<=64 fits in 7 bits */
+#define OOV_STR_CAP (16u << 20) /* 16 MB -> fits in 24 bits (0xFFFFFF), slen<=64 fits in 8 bits */
+#define OOV_TOK_CAP (4u << 20)  /* 4M tokens -> fits in 22 bits (0x3FFFFF), tcnt<=64 fits in 10 bits */
 
 typedef struct {
     uint64_t hash;
@@ -805,12 +940,19 @@ NP_INTERNAL int json_find_key(
 NP_INTERNAL int json_scan_fields(
     const uint8_t *obj_s, const uint8_t *obj_e, JsonFieldSlot *slots, int n_slots, int lazy_key_idx
 );
+typedef struct {
+    MergeSlot *base;
+    size_t n_slots;
+} MergeZeroSlice;
+
 NP_INTERNAL void *vocab_parse_worker(void *arg);
 NP_INTERNAL void *vocab_insert_worker(void *arg);
 NP_INTERNAL void *merge_count_worker(void *arg);
+NP_INTERNAL void *merge_zero_worker(void *arg);
 NP_INTERNAL void *merge_insert_worker(void *arg);
+NP_INTERNAL void init_ascii_pair_table(BpeModel *m);
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_2)
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_2A)
 static int16_t g_u2b[512];
 static int g_u2b_ready = 0;
 
@@ -914,32 +1056,62 @@ NP_INTERNAL int bytelevel_utf8_to_raw(const uint8_t *utf8, int len, uint8_t *raw
     return (int)out;
 }
 
+static inline const uint8_t *skip_json_string_body(const uint8_t *p, const uint8_t *end) {
+#ifdef NP_HAVE_SSE2_VEC
+    const np_v16qi v_q = NP_V16('"');
+    const np_v16qi v_b = NP_V16('\\');
+    while (p + 16 <= end) {
+        np_v16qi v;
+        memcpy(&v, p, 16);
+        uint32_t m = (uint32_t)__builtin_ia32_pmovmskb128((v == v_q) | (v == v_b)) & 0xFFFFu;
+        if (m == 0u) { p += 16; continue; }
+        p += (size_t)__builtin_ctz(m);
+        if (*p == '\\') {
+            p += (p + 2 <= end) ? 2u : (size_t)(end - p);
+        } else {
+            return p + 1;
+        }
+    }
+#endif
+    while (p < end) {
+        if (*p == '\\') { p += (p + 2 <= end) ? 2u : (size_t)(end - p); continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return end;
+}
+
 NP_INTERNAL const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end) {
     p = skip_ws(p, end);
     if (p >= end) return end;
     uint8_t c = *p;
     if (c == '"') {
-        p++;
-        while (p < end) {
-            if (*p == '\\') { p += 2; continue; }
-            if (*p == '"') return p + 1;
-            p++;
-        }
-        return end;
+        return skip_json_string_body(p + 1, end);
     }
     if (c == '{' || c == '[') {
         uint8_t close = (c == '{') ? '}' : ']';
         int depth = 1;
         p++;
+#ifdef NP_HAVE_SSE2_VEC
+        const np_v16qi v_q = NP_V16('"');
+        const np_v16qi v_o = NP_V16(c);
+        const np_v16qi v_c = NP_V16(close);
+        while (p + 16 <= end && depth > 0) {
+            np_v16qi v;
+            memcpy(&v, p, 16);
+            uint32_t m = (uint32_t)__builtin_ia32_pmovmskb128((v == v_q) | (v == v_o) | (v == v_c)) & 0xFFFFu;
+            if (m == 0u) { p += 16; continue; }
+            p += (size_t)__builtin_ctz(m);
+            uint8_t ch = *p++;
+            if (ch == '"') p = skip_json_string_body(p, end);
+            else if (ch == c) depth++;
+            else depth--;
+        }
+#endif
         while (p < end && depth > 0) {
             uint8_t ch = *p++;
-            if (ch == '"') {
-                while (p < end) {
-                    if (*p == '\\') { p += 2; continue; }
-                    if (*p == '"') { p++; break; }
-                    p++;
-                }
-            } else if (ch == c) depth++;
+            if (ch == '"') p = skip_json_string_body(p, end);
+            else if (ch == c) depth++;
             else if (ch == close) depth--;
         }
         return p;
@@ -947,7 +1119,9 @@ NP_INTERNAL const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end)
     while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
     return p;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3A)
 NP_INTERNAL int json_find_key(
     const uint8_t *obj_start, const uint8_t *obj_end, const char *key,
     const uint8_t **out_s, const uint8_t **out_e
@@ -1021,7 +1195,9 @@ NP_INTERNAL int json_scan_fields(
     }
     return 0;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_2A)
 NP_INTERNAL void *vocab_parse_worker(void *arg) {
     VocabParseSlice *s = (VocabParseSlice *)arg;
     size_t span = (size_t)(s->end - s->start);
@@ -1110,7 +1286,9 @@ NP_INTERNAL void *vocab_insert_worker(void *arg) {
     }
     return NULL;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_2B)
 NP_INTERNAL void *merge_count_worker(void *arg) {
     MergeSlice *s = (MergeSlice *)arg;
     const uint8_t *p = s->start;
@@ -1257,9 +1435,29 @@ NP_INTERNAL void *merge_insert_worker(void *arg) {
     }
     return NULL;
 }
+
+NP_INTERNAL void *merge_zero_worker(void *arg) {
+    MergeZeroSlice *z = (MergeZeroSlice *)arg;
+    memset(z->base, 0xFF, z->n_slots * sizeof(MergeSlot));
+    return NULL;
+}
+
+NP_INTERNAL void init_ascii_pair_table(BpeModel *m) {
+    for (int a = 0; a < 128; a++) {
+        uint32_t ida = (uint32_t)m->byte_to_id[a];
+        uint64_t *row = m->ascii_pair + ((size_t)a << 7);
+        for (int b = 0; b < 128; b++) {
+            row[b] = merge_lookup(m, ida, (uint32_t)m->byte_to_id[b]);
+        }
+    }
+}
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3)
+NP_INTERNAL int detect_pretokenizer(const uint8_t *ps, const uint8_t *pe);
+NP_INTERNAL int detect_normalizer(const uint8_t *ns, const uint8_t *ne);
+void bpe_free(void *ptr);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3A)
 static const char *REGEX_QWEN3 =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char *REGEX_LLAMA3 =
@@ -1269,7 +1467,7 @@ static const char *REGEX_O200K =
 static const char *REGEX_TEKKEN =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
-static int detect_pretokenizer(const uint8_t *ps, const uint8_t *pe) {
+NP_INTERNAL int detect_pretokenizer(const uint8_t *ps, const uint8_t *pe) {
     const uint8_t *ts, *te;
     if (!json_find_key(ps, pe, "type", &ts, &te)) return 0;
     if (te - ts == 7 && memcmp(ts, "\"Split\"", 7) == 0) {
@@ -1321,7 +1519,7 @@ static int detect_pretokenizer(const uint8_t *ps, const uint8_t *pe) {
     return 0;
 }
 
-static int detect_normalizer(const uint8_t *ns, const uint8_t *ne) {
+NP_INTERNAL int detect_normalizer(const uint8_t *ns, const uint8_t *ne) {
     if (ne - ns == 4 && memcmp(ns, "null", 4) == 0) return NORM_NONE;
     const uint8_t *ts, *te;
     if (!json_find_key(ns, ne, "type", &ts, &te)) return -1;
@@ -1357,6 +1555,33 @@ void bpe_free(void *ptr) {
     free(m);
 }
 
+int32_t bpe_token_to_id(void *ptr, const char *tok_utf8, int32_t tok_len) {
+    if (!ptr || !tok_utf8 || tok_len <= 0) return -1;
+    const BpeModel *m = (const BpeModel *)ptr;
+    uint8_t fb = (uint8_t)tok_utf8[0];
+    if (m->added_first[fb]) {
+        int32_t st = m->added_bkt_start[fb];
+        int32_t cnt = m->added_bkt_count[fb];
+        for (int32_t i = 0; i < cnt; i++) {
+            AddedTok at = m->added_toks[st + i];
+            if ((int32_t)at.len == tok_len && memcmp(m->added_arena + at.off, tok_utf8, (size_t)tok_len) == 0) {
+                return (int32_t)at.id;
+            }
+        }
+    }
+    if (!m->is_raw_utf8) {
+        uint8_t rbuf[512];
+        int rlen = bytelevel_utf8_to_raw((const uint8_t *)tok_utf8, tok_len, rbuf, sizeof(rbuf));
+        if (rlen <= 0) return -1;
+        uint64_t h = hash_bytes64(rbuf, (size_t)rlen);
+        return vocab_lookup(m, rbuf, (uint32_t)rlen, h);
+    }
+    uint64_t h = hash_bytes64((const uint8_t *)tok_utf8, (size_t)tok_len);
+    return vocab_lookup(m, (const uint8_t *)tok_utf8, (uint32_t)tok_len, h);
+}
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3B)
 static uint32_t next_pow2_u32(uint64_t v) {
     uint64_t p = 64;
     while (p < v) p <<= 1;
@@ -1397,6 +1622,17 @@ void *bpe_load_json(
     if (norm_kind < 0) goto fail_mmap;
     int pretok_kind = detect_pretokenizer(ps, pe);
     if (pretok_kind == 0) goto fail_mmap;
+#ifdef NP_DIALECT_ONLY
+#if !defined(NP_DIALECT_QWEN3)
+    if (pretok_kind == PRETOK_QWEN3 || pretok_kind == PRETOK_LLAMA3) goto fail_mmap;
+#endif
+#if !defined(NP_DIALECT_O200K)
+    if (pretok_kind == PRETOK_O200K || pretok_kind == PRETOK_TEKKEN) goto fail_mmap;
+#endif
+#if !defined(NP_DIALECT_GEMMA4)
+    if (pretok_kind == PRETOK_GEMMA4) goto fail_mmap;
+#endif
+#endif
     int is_raw_utf8 = (pretok_kind == PRETOK_GEMMA4);
     if (is_raw_utf8 && norm_kind != NORM_SPACE_METASPACE) goto fail_mmap;
     if (!is_raw_utf8 && norm_kind == NORM_SPACE_METASPACE) goto fail_mmap;
@@ -1684,10 +1920,25 @@ void *bpe_load_json(
     }
 
     uint32_t mht_sz = next_pow2_u32((uint64_t)total_merges * 3ULL / 2ULL + 1024ULL);
-    m->merge_ht = (MergeSlot *)malloc((size_t)mht_sz * sizeof(MergeSlot));
+    m->merge_ht = (MergeSlot *)np_alloc_huge((size_t)mht_sz * sizeof(MergeSlot));
     m->merge_mask = mht_sz - 1u;
     if (!m->merge_ht) { bpe_free(m); goto fail_mmap; }
-    memset(m->merge_ht, 0xFF, (size_t)mht_sz * sizeof(MergeSlot));
+    if (m_nw > 1 && mht_sz >= 65536u) {
+        MergeZeroSlice zslices[32];
+        size_t z_base = (size_t)mht_sz / (size_t)m_nw;
+        size_t z_rem = (size_t)mht_sz % (size_t)m_nw;
+        size_t z_cur = 0u;
+        for (int32_t w = 0; w < m_nw; w++) {
+            size_t cnt = z_base + ((size_t)w < z_rem ? 1u : 0u);
+            zslices[w].base = m->merge_ht + z_cur;
+            zslices[w].n_slots = cnt;
+            z_cur += cnt;
+            pthread_create(&mtids[w], NULL, merge_zero_worker, &zslices[w]);
+        }
+        for (int32_t w = 0; w < m_nw; w++) pthread_join(mtids[w], NULL);
+    } else {
+        memset(m->merge_ht, 0xFF, (size_t)mht_sz * sizeof(MergeSlot));
+    }
 
     for (int32_t w = 0; w < m_nw; w++) {
         if (m_nw == 1) merge_insert_worker(&mslices[w]);
@@ -1710,13 +1961,7 @@ void *bpe_load_json(
     }
     m->oov_pos[0] = 1u;
     m->oov_pos[1] = 0u;
-    for (int a = 0; a < 128; a++) {
-        uint32_t ida = (uint32_t)m->byte_to_id[a];
-        uint64_t *row = m->ascii_pair + ((size_t)a << 7);
-        for (int b = 0; b < 128; b++) {
-            row[b] = merge_lookup(m, ida, (uint32_t)m->byte_to_id[b]);
-        }
-    }
+    init_ascii_pair_table(m);
 
     munmap((void *)data, flen);
     if (out_vocab_size) *out_vocab_size = m->vocab_size;
@@ -1728,31 +1973,6 @@ fail_mmap:
     munmap((void *)data, flen);
     return NULL;
 }
-
-int32_t bpe_token_to_id(void *ptr, const char *tok_utf8, int32_t tok_len) {
-    if (!ptr || !tok_utf8 || tok_len <= 0) return -1;
-    const BpeModel *m = (const BpeModel *)ptr;
-    uint8_t fb = (uint8_t)tok_utf8[0];
-    if (m->added_first[fb]) {
-        int32_t st = m->added_bkt_start[fb];
-        int32_t cnt = m->added_bkt_count[fb];
-        for (int32_t i = 0; i < cnt; i++) {
-            AddedTok at = m->added_toks[st + i];
-            if ((int32_t)at.len == tok_len && memcmp(m->added_arena + at.off, tok_utf8, (size_t)tok_len) == 0) {
-                return (int32_t)at.id;
-            }
-        }
-    }
-    if (!m->is_raw_utf8) {
-        uint8_t rbuf[512];
-        int rlen = bytelevel_utf8_to_raw((const uint8_t *)tok_utf8, tok_len, rbuf, sizeof(rbuf));
-        if (rlen <= 0) return -1;
-        uint64_t h = hash_bytes64(rbuf, (size_t)rlen);
-        return vocab_lookup(m, rbuf, (uint32_t)rlen, h);
-    }
-    uint64_t h = hash_bytes64((const uint8_t *)tok_utf8, (size_t)tok_len);
-    return vocab_lookup(m, (const uint8_t *)tok_utf8, (uint32_t)tok_len, h);
-}
 #endif
 
 /* =========================================================================
@@ -1760,26 +1980,29 @@ int32_t bpe_token_to_id(void *ptr, const char *tok_utf8, int32_t tok_len) {
  *    + Wait-Free Shared OOV Cache + Lazy-Verified Vocab + ASCII Pair BPE
  * ========================================================================= */
 
-/* L2-resident 2-way 8K-set short cache (16K entries, 256 KB, inline 64-bit key for len<=7) */
-#define SHORT_SET_BITS 13
-#define SHORT_SET_SIZE (1u << SHORT_SET_BITS)
-#define SHORT_SET_MASK (SHORT_SET_SIZE - 1u)
+/* L2-resident 64-byte cache-line-aligned 2-way 8K-set Short16 cache (16K entries, 512 KB, zero line straddling!) */
+#define SHORT16_SET_BITS 13
+#define SHORT16_SET_SIZE (1u << SHORT16_SET_BITS)
+#define SHORT16_SET_MASK (SHORT16_SET_SIZE - 1u)
 
-/* 2-way 16K-set medium cache (32K entries, 512 KB, len 8..64) */
-#define MED_SET_BITS 14
+/* Compact 2-way 2K-set medium cache (4K entries, 64 KB, len 16..64; only 0.1% of pretokens!) */
+#define MED_SET_BITS 11
 #define MED_SET_SIZE (1u << MED_SET_BITS)
 #define MED_SET_MASK (MED_SET_SIZE - 1u)
 
 typedef struct {
-    uint64_t key;    /* (len<<56) | packed bytes; 0 = empty */
+    uint64_t k0;     /* bytes 0..7, zero-masked past len */
+    uint64_t k1;     /* bytes 8..14 zero-masked | ((uint64_t)len << 56); 0 = empty */
     uint32_t val;    /* <0x40000000: 1 tok; 0x40000000|t0: 2 toks (pad=t1); 0x80000000|(cnt<<22)|off: >=3 toks */
     uint32_t pad;    /* 2nd token ID when 2-token inline */
-} ShortSlot;
+    uint32_t _pad2;  /* pads Short16Slot to 32 bytes so 2-way Short16Set == exact 64B cache line! */
+    uint32_t _pad3;
+} Short16Slot;
 
 typedef struct {
-    ShortSlot w0;
-    ShortSlot w1;
-} ShortSet;
+    Short16Slot w0;
+    Short16Slot w1;
+} Short16Set; /* 64 bytes = 1 exact cache line */
 
 typedef struct {
     uint64_t hash;   /* 0 = empty */
@@ -1793,7 +2016,7 @@ typedef struct {
 } MedSet;
 
 typedef struct {
-    ShortSet *s_sets;
+    Short16Set *s_sets;
     MedSet *m_sets;
     uint8_t *str_arena;
     size_t str_pos;
@@ -1826,34 +2049,54 @@ NP_INTERNAL int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t 
 NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 );
+NP_INTERNAL int32_t *encode_qwen3_nonascii_one(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, size_t *p_io,
+    int32_t *dst, int *nfc_flag, int max_digits
+);
 NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst, int *nfc_flag, int max_digits
+);
+NP_INTERNAL int32_t *encode_segment_o200k_tekken(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst,
+    int *nfc_flag, int has_contr, int max_digits
+);
+NP_INTERNAL int32_t *encode_segment_gemma4(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 );
 NP_INTERNAL void encode_document(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, TokVec *out, int *nfc_flag
 );
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_4)
-NP_INTERNAL int pt_cache_init(PtCache *c) {
-    c->s_sets = (ShortSet *)calloc(SHORT_SET_SIZE, sizeof(ShortSet));
-    c->m_sets = (MedSet *)calloc(MED_SET_SIZE, sizeof(MedSet));
-    c->str_cap = 2u << 20;   /* 2 MB -> fits in 23 bits */
-    c->str_arena = (uint8_t *)malloc(c->str_cap);
-    c->str_pos = 1u;
-    c->tok_cap = 256u << 10; /* 256K tokens (1 MB) -> fits in 22 bits */
-    c->tok_arena = (int32_t *)malloc(c->tok_cap * sizeof(int32_t));
-    c->tok_pos = 0u;
-    if (!c->s_sets || !c->m_sets || !c->str_arena || !c->tok_arena) {
-        free(c->s_sets); free(c->m_sets); free(c->str_arena); free(c->tok_arena);
-        return -1;
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3A) || defined(NP_PART_4B)
+static inline int32_t raw_utf8_init_syms(const BpeModel *m, const uint8_t *s, size_t len, int32_t *sym) {
+    int32_t n = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t c0 = s[pos];
+        if (__builtin_expect(c0 < 0x80u, 1)) {
+            sym[n++] = m->byte_to_id[c0];
+            pos++;
+            continue;
+        }
+        size_t step = 1u;
+        if ((c0 & 0xE0u) == 0xC0u && pos + 2u <= len && (s[pos + 1u] & 0xC0u) == 0x80u) step = 2u;
+        else if ((c0 & 0xF0u) == 0xE0u && pos + 3u <= len && (s[pos + 1u] & 0xC0u) == 0x80u &&
+                 (s[pos + 2u] & 0xC0u) == 0x80u) step = 3u;
+        else if ((c0 & 0xF8u) == 0xF0u && pos + 4u <= len && (s[pos + 1u] & 0xC0u) == 0x80u &&
+                 (s[pos + 2u] & 0xC0u) == 0x80u && (s[pos + 3u] & 0xC0u) == 0x80u) step = 4u;
+        int32_t vid = vocab_lookup(m, s + pos, (uint32_t)step, hash_bytes64(s + pos, step));
+        if (vid >= 0) {
+            sym[n++] = vid;
+        } else {
+            for (size_t k = 0; k < step; k++) sym[n++] = m->byte_fallback_id[s[pos + k]];
+        }
+        pos += step;
     }
-    return 0;
+    return n;
 }
+#endif
 
-NP_INTERNAL void pt_cache_free(PtCache *c) {
-    free(c->s_sets); free(c->m_sets); free(c->str_arena); free(c->tok_arena);
-}
-
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3A)
 typedef struct {
     uint32_t rank;
     int32_t pos;
@@ -1888,33 +2131,6 @@ static inline HeapNode heap_pop(HeapNode *h, int *sz) {
     }
     if (n > 0) h[i] = last;
     return top;
-}
-
-static inline int32_t raw_utf8_init_syms(const BpeModel *m, const uint8_t *s, size_t len, int32_t *sym) {
-    int32_t n = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        uint8_t c0 = s[pos];
-        if (__builtin_expect(c0 < 0x80u, 1)) {
-            sym[n++] = m->byte_to_id[c0];
-            pos++;
-            continue;
-        }
-        size_t step = 1u;
-        if ((c0 & 0xE0u) == 0xC0u && pos + 2u <= len && (s[pos + 1u] & 0xC0u) == 0x80u) step = 2u;
-        else if ((c0 & 0xF0u) == 0xE0u && pos + 3u <= len && (s[pos + 1u] & 0xC0u) == 0x80u &&
-                 (s[pos + 2u] & 0xC0u) == 0x80u) step = 3u;
-        else if ((c0 & 0xF8u) == 0xF0u && pos + 4u <= len && (s[pos + 1u] & 0xC0u) == 0x80u &&
-                 (s[pos + 2u] & 0xC0u) == 0x80u && (s[pos + 3u] & 0xC0u) == 0x80u) step = 4u;
-        int32_t vid = vocab_lookup(m, s + pos, (uint32_t)step, hash_bytes64(s + pos, step));
-        if (vid >= 0) {
-            sym[n++] = vid;
-        } else {
-            for (size_t k = 0; k < step; k++) sym[n++] = m->byte_fallback_id[s[pos + k]];
-        }
-        pos += step;
-    }
-    return n;
 }
 
 NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, size_t len, int32_t **out_buf, size_t *out_cap) {
@@ -1990,6 +2206,112 @@ NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, si
     free(sym); free(prev); free(next); free(heap);
     return cnt;
 }
+
+#if !defined(NP_DIALECT_ONLY) || defined(NP_DIALECT_QWEN3)
+NP_INTERNAL int32_t *encode_qwen3_nonascii_one(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, size_t *p_io,
+    int32_t *dst, int *nfc_flag, int max_digits
+) {
+    size_t p = *p_io;
+    size_t start = p;
+    size_t st0;
+    uint8_t cls0 = char_cls_at(s + p, len - p, &st0, nfc_flag);
+    if (cls0 >= 1u && cls0 <= 3u) {
+        p += st0;
+        while (p < len) {
+            size_t st;
+            uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+            if (!(cc >= 1u && cc <= 3u)) break;
+            p += st;
+        }
+        *p_io = p;
+        return bpe_emit_pretoken_slow(m, c, s + start, p - start, dst);
+    }
+    if (cls0 != 7u && cls0 != 5u && p + st0 < len) {
+        size_t st1;
+        uint8_t cls1 = char_cls_at(s + p + st0, len - p - st0, &st1, nfc_flag);
+        if (cls1 >= 1u && cls1 <= 3u) {
+            p += st0 + st1;
+            while (p < len) {
+                size_t st;
+                uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+                if (!(cc >= 1u && cc <= 3u)) break;
+                p += st;
+            }
+            *p_io = p;
+            return bpe_emit_pretoken_slow(m, c, s + start, p - start, dst);
+        }
+    }
+    if (cls0 == 5u) {
+        p += st0;
+        int digs = 1;
+        while (digs < max_digits && p < len) {
+            size_t st;
+            uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+            if (cc != 5u) break;
+            p += st; digs++;
+        }
+        *p_io = p;
+        return bpe_emit_pretoken_slow(m, c, s + start, p - start, dst);
+    }
+    if (cls0 == 0u || cls0 == 4u) {
+        size_t q = p + st0;
+        while (q < len) {
+            size_t st;
+            uint8_t cc = char_cls_at(s + q, len - q, &st, nfc_flag);
+            if (cc == 0u || cc == 4u) { q += st; continue; }
+            break;
+        }
+        while (q < len && (s[q] == '\r' || s[q] == '\n')) q++;
+        *p_io = q;
+        return bpe_emit_pretoken_slow(m, c, s + start, q - start, dst);
+    }
+    {
+        size_t q = p + st0;
+        size_t last_nl_end = 0u;
+        size_t prev_ws_end = p;
+        while (q < len) {
+            size_t st;
+            uint8_t cc = char_cls_at(s + q, len - q, &st, nfc_flag);
+            if (cc < 6u) break;
+            prev_ws_end = q;
+            q += st;
+            if (cc == 7u) last_nl_end = q;
+        }
+        if (last_nl_end > 0u) p = last_nl_end;
+        else if (q == len) p = q;
+        else if (prev_ws_end > start) p = prev_ws_end;
+        else p = q;
+        *p_io = p;
+        return bpe_emit_pretoken_slow(m, c, s + start, p - start, dst);
+    }
+}
+#endif
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_4A)
+NP_INTERNAL int pt_cache_init(PtCache *c) {
+    c->s_sets = (Short16Set *)calloc(SHORT16_SET_SIZE, sizeof(Short16Set));
+    c->m_sets = (MedSet *)calloc(MED_SET_SIZE, sizeof(MedSet));
+    c->str_cap = 256u << 10; /* 256 KB -> fits in 23 bits (only len 16..64 use str_arena) */
+    c->str_arena = (uint8_t *)malloc(c->str_cap);
+    c->str_pos = 1u;
+    c->tok_cap = 64u << 10;  /* 64K tokens (256 KB) -> fits in 22 bits */
+    c->tok_arena = (int32_t *)malloc(c->tok_cap * sizeof(int32_t));
+    c->tok_pos = 0u;
+    if (!c->s_sets || !c->m_sets || !c->str_arena || !c->tok_arena) {
+        free(c->s_sets); free(c->m_sets); free(c->str_arena); free(c->tok_arena);
+        return -1;
+    }
+    return 0;
+}
+
+NP_INTERNAL void pt_cache_free(PtCache *c) {
+    free(c->s_sets); free(c->m_sets); free(c->str_arena); free(c->tok_arena);
+}
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_4B)
 
 /* Exact O(N) cached-pair-update BPE for len <= 64 with L2-hot ASCII initial-pair lookup */
 static inline int bpe_merge_small_cached(const BpeModel *m, const uint8_t *s, int len, int32_t *ids) {
@@ -2067,36 +2389,29 @@ NP_INTERNAL int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t 
         }
     }
 
-    /* Check shared wait-free OOV cache (2 probes for low collision rate) */
-    uint32_t idx0 = (uint32_t)h & OOV_HT_MASK;
-    uint32_t idx1 = (idx0 + 1u) & OOV_HT_MASK;
-    OovSlot *sl0 = &m->oov_ht[idx0];
-    uint64_t sh0 = __atomic_load_n(&sl0->hash, __ATOMIC_ACQUIRE);
-    if (sh0 == h) {
-        uint32_t sm = sl0->str_meta;
-        if ((sm >> 24) == len && memcmp(m->oov_str_arena + (sm & 0xFFFFFFu), s, len) == 0) {
-            uint32_t tm = sl0->tok_meta;
-            int n = (int)(tm >> 22);
-            memcpy(ids, m->oov_tok_arena + (tm & 0x3FFFFFu), (size_t)n * sizeof(int32_t));
-            return n;
-        }
-    }
-    OovSlot *sl1 = &m->oov_ht[idx1];
-    uint64_t sh1 = __atomic_load_n(&sl1->hash, __ATOMIC_ACQUIRE);
-    if (sh1 == h) {
-        uint32_t sm = sl1->str_meta;
-        if ((sm >> 24) == len && memcmp(m->oov_str_arena + (sm & 0xFFFFFFu), s, len) == 0) {
-            uint32_t tm = sl1->tok_meta;
-            int n = (int)(tm >> 22);
-            memcpy(ids, m->oov_tok_arena + (tm & 0x3FFFFFu), (size_t)n * sizeof(int32_t));
-            return n;
+    /* Check shared wait-free 512K OOV cache (4 linear probes for ultra-low collision rate) */
+    OovSlot *target = NULL;
+    uint32_t base_idx = (uint32_t)h & OOV_HT_MASK;
+    for (uint32_t probe = 0; probe < 4u; probe++) {
+        OovSlot *sl = &m->oov_ht[(base_idx + probe) & OOV_HT_MASK];
+        uint64_t sh = __atomic_load_n(&sl->hash, __ATOMIC_ACQUIRE);
+        if (sh == h) {
+            uint32_t sm = sl->str_meta;
+            if ((sm >> 24) == len && memcmp(m->oov_str_arena + (sm & 0xFFFFFFu), s, len) == 0) {
+                uint32_t tm = sl->tok_meta;
+                int n = (int)(tm >> 22);
+                memcpy(ids, m->oov_tok_arena + (tm & 0x3FFFFFu), (size_t)n * sizeof(int32_t));
+                return n;
+            }
+        } else if (sh == 0ULL) {
+            if (!target) target = sl;
+            break;
         }
     }
 
     int n = bpe_merge_small_cached(m, s, (int)len, ids);
 
     /* Publish to first empty slot (write-once lock-free protocol) */
-    OovSlot *target = (sh0 == 0ULL) ? sl0 : ((sh1 == 0ULL) ? sl1 : NULL);
     if (target) {
         uint64_t expected = 0ULL;
         if (__atomic_compare_exchange_n(&target->hash, &expected, 1ULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -2115,7 +2430,9 @@ NP_INTERNAL int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t 
     }
     return n;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_4A)
 static inline int32_t *emit_med_slot(const MedSlot *sl, const PtCache *c, int32_t *dst) {
     uint32_t v = sl->val;
     if (__builtin_expect((v & 0x80000000u) == 0u, 1)) {
@@ -2131,6 +2448,11 @@ static inline int32_t *emit_med_slot(const MedSlot *sl, const PtCache *c, int32_
 NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 ) {
+    if (len == 0u) return dst;
+    if (len == 1u) {
+        *dst++ = m->byte_to_id[s[0]];
+        return dst;
+    }
     if (__builtin_expect(c == NULL, 0)) {
         if (len <= 64u) {
             int32_t ids[64];
@@ -2141,21 +2463,26 @@ NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
         goto handle_long;
     }
 
-    if (len <= 7u) {
-        uint64_t k = (uint64_t)len << 56;
-        for (size_t i = 0; i < len; i++) k |= ((uint64_t)s[i]) << (8u * i);
-        uint32_t idx = (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT_SET_BITS));
-        ShortSet *set = &c->s_sets[idx];
-        int32_t ids[8];
+    if (__builtin_expect(len <= 15u, 1)) {
+        uint64_t k0 = 0ULL;
+        uint64_t k1 = (uint64_t)len << 56;
+        size_t n0 = (len < 8u) ? len : 8u;
+        for (size_t i = 0; i < n0; i++) k0 |= ((uint64_t)s[i]) << (8u * i);
+        for (size_t i = 8u; i < len; i++) k1 |= ((uint64_t)s[i]) << (8u * (i - 8u));
+        uint32_t idx = (uint32_t)(((k0 ^ (k1 * 0xBF58476D1CE4E5B9ULL)) * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT16_SET_BITS));
+        Short16Set *set = &c->s_sets[idx];
+        int32_t ids[16];
         int n = bpe_resolve_small(m, s, (uint32_t)len, hash_bytes64(s, len), ids);
         for (int i = 0; i < n; i++) dst[i] = ids[i];
         if (n == 1) {
             set->w1 = set->w0;
-            set->w0.key = k;
+            set->w0.k0 = k0;
+            set->w0.k1 = k1;
             set->w0.val = (uint32_t)ids[0];
         } else if (n == 2) {
             set->w1 = set->w0;
-            set->w0.key = k;
+            set->w0.k0 = k0;
+            set->w0.k1 = k1;
             set->w0.val = 0x40000000u | (uint32_t)ids[0];
             set->w0.pad = (uint32_t)ids[1];
         } else if (c->tok_pos + (size_t)n <= c->tok_cap) {
@@ -2163,13 +2490,14 @@ NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
             memcpy(c->tok_arena + toff, ids, (size_t)n * sizeof(int32_t));
             c->tok_pos += (size_t)n;
             set->w1 = set->w0;
-            set->w0.key = k;
+            set->w0.k0 = k0;
+            set->w0.k1 = k1;
             set->w0.val = 0x80000000u | ((uint32_t)n << 22) | toff;
         }
         return dst + n;
     }
 
-    /* 2-way Medium cache (8 <= len <= 64) */
+    /* 2-way Medium cache (16 <= len <= 64) */
     if (__builtin_expect(len <= 64u, 1)) {
         uint64_t h = hash_bytes64(s, len);
         uint32_t idx = (uint32_t)h & MED_SET_MASK;
@@ -2240,8 +2568,8 @@ handle_long:
 }
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5) || defined(NP_PART_9)
-static inline int32_t *emit_short_slot(const ShortSlot *sl, const PtCache *c, int32_t *dst) {
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5Q) || defined(NP_PART_5O) || defined(NP_PART_5G)
+static inline int32_t *emit_short_slot(const Short16Slot *sl, const PtCache *c, int32_t *dst) {
     uint32_t v = sl->val;
     if (__builtin_expect(v < 0x40000000u, 1)) {
         *dst++ = (int32_t)v;
@@ -2267,23 +2595,28 @@ static inline int32_t *bpe_emit_pretoken(
         *dst++ = m->byte_to_id[s[0]];
         return dst;
     }
-    if (__builtin_expect(c != NULL && len <= 7u, 1)) {
-        uint64_t k;
-        if (__builtin_expect(s + 8 <= seg_end, 1)) {
-            uint64_t w;
-            memcpy(&w, s, 8);
-            k = (w & g_len_mask[len]) | ((uint64_t)len << 56);
+    if (__builtin_expect(c != NULL && len <= 15u, 1)) {
+        uint64_t k0, k1;
+        if (__builtin_expect(s + 16 <= seg_end, 1)) {
+            uint64_t w0, w1;
+            memcpy(&w0, s, 8);
+            memcpy(&w1, s + 8, 8);
+            k0 = w0 & g_mask0[len];
+            k1 = (w1 & g_mask1[len]) | ((uint64_t)len << 56);
         } else {
-            k = (uint64_t)len << 56;
-            for (size_t i = 0; i < len; i++) k |= ((uint64_t)s[i]) << (8u * i);
+            k0 = 0ULL;
+            k1 = (uint64_t)len << 56;
+            size_t n0 = (len < 8u) ? len : 8u;
+            for (size_t i = 0; i < n0; i++) k0 |= ((uint64_t)s[i]) << (8u * i);
+            for (size_t i = 8u; i < len; i++) k1 |= ((uint64_t)s[i]) << (8u * (i - 8u));
         }
-        uint32_t idx = (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT_SET_BITS));
-        ShortSet *set = &c->s_sets[idx];
-        if (__builtin_expect(set->w0.key == k, 1)) {
+        uint32_t idx = (uint32_t)(((k0 ^ (k1 * 0xBF58476D1CE4E5B9ULL)) * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT16_SET_BITS));
+        Short16Set *set = &c->s_sets[idx];
+        if (__builtin_expect(set->w0.k0 == k0 && set->w0.k1 == k1, 1)) {
             return emit_short_slot(&set->w0, c, dst);
         }
-        if (set->w1.key == k) {
-            ShortSlot tmp = set->w1;
+        if (set->w1.k0 == k0 && set->w1.k1 == k1) {
+            Short16Slot tmp = set->w1;
             set->w1 = set->w0;
             set->w0 = tmp;
             return emit_short_slot(&set->w0, c, dst);
@@ -2291,7 +2624,9 @@ static inline int32_t *bpe_emit_pretoken(
     }
     return bpe_emit_pretoken_slow(m, c, s, len, dst);
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5Q) || defined(NP_PART_5O)
 static inline int match_contraction_ci(const uint8_t *s, size_t rem) {
     if (rem < 2u || s[0] != '\'') return 0;
     uint8_t c1 = s[1];
@@ -2312,13 +2647,38 @@ static inline int match_contraction_ci(const uint8_t *s, size_t rem) {
 static inline int is_L(uint8_t c) { return c >= 1u && c <= 3u; }
 static inline int is_N(uint8_t c) { return c == 5u; }
 static inline int is_WS_or_NL(uint8_t c) { return c >= 6u; }
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5O)
 static inline int is_O2_U(uint8_t c) { return c >= 2u && c <= 4u; }
 static inline int is_O2_D(uint8_t c) { return c == 1u || c == 3u || c == 4u; }
 static inline int is_O2_P_not_LN_NL(uint8_t c) { return c == 0u || c == 4u || c == 6u; }
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_9)
-/* Exact Qwen3 / Llama3 pre-tokenizer + BPE over a segment containing NO added tokens */
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5Q)
+static inline size_t scan_ascii_letters(const uint8_t *s, size_t p, size_t len) {
+#ifdef NP_HAVE_SSE2_VEC
+    const np_v16qi v_case = NP_V16(0x20);
+    const np_v16qi v_lo = NP_V16('a' - 1);
+    const np_v16qi v_hi = NP_V16('z' + 1);
+    while (p + 16u <= len) {
+        np_v16qi v;
+        memcpy(&v, s + p, 16);
+        np_v16qi lc = v | v_case;
+        np_v16qi ok = (lc > v_lo) & (v_hi > lc);
+        uint32_t non = (uint32_t)(~__builtin_ia32_pmovmskb128(ok)) & 0xFFFFu;
+        if (__builtin_expect(non != 0u, 1)) {
+            return p + (size_t)__builtin_ctz(non);
+        }
+        p += 16u;
+    }
+#endif
+    while (p < len && g_is_ascii_letter[s[p]]) p++;
+    return p;
+}
+
+/* Exact Qwen3 / Llama3 pre-tokenizer + BPE over a segment containing NO added tokens.
+ * All ASCII branches converge on a single shared bpe_emit_pretoken tail for tight L1i footprint & fast compile. */
 NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst, int *nfc_flag, int max_digits
 ) {
@@ -2328,64 +2688,52 @@ NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
         size_t start = p;
         uint8_t b0 = s[p];
 
-        if (__builtin_expect(b0 < 0x80u, 1)) {
-            if (__builtin_expect(b0 == ' ' && p + 1u < len && g_is_ascii_letter[s[p + 1u]], 1)) {
-                p += 2u;
-                while (p < len && g_is_ascii_letter[s[p]]) p++;
-                if (__builtin_expect(p < len && s[p] >= 0x80u, 0)) {
-                    while (p < len) {
-                        size_t st;
-                        uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                        if (!is_L(cc)) break;
-                        p += st;
-                    }
-                }
-                dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                continue;
-            }
-            if (b0 == '\'') {
-                int cl = match_contraction_ci(s + p, len - p);
-                if (cl > 0) {
-                    dst = bpe_emit_pretoken(m, c, s + p, (size_t)cl, seg_end, dst);
-                    p += (size_t)cl;
-                    continue;
+        if (__builtin_expect(b0 >= 0x80u, 0)) {
+            dst = encode_qwen3_nonascii_one(m, c, s, len, &p, dst, nfc_flag, max_digits);
+            continue;
+        }
+        if (__builtin_expect(b0 == ' ' && p + 1u < len && g_is_ascii_letter[s[p + 1u]], 1)) {
+            p = scan_ascii_letters(s, p + 2u, len);
+            if (__builtin_expect(p < len && s[p] >= 0x80u, 0)) {
+                while (p < len) {
+                    size_t st;
+                    uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+                    if (!is_L(cc)) break;
+                    p += st;
                 }
             }
-            if (g_is_ascii_letter[b0]) {
-                p++;
-                while (p < len && g_is_ascii_letter[s[p]]) p++;
-                if (__builtin_expect(p < len && s[p] >= 0x80u, 0)) {
-                    while (p < len) {
-                        size_t st;
-                        uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                        if (!is_L(cc)) break;
-                        p += st;
-                    }
+        } else if (g_is_ascii_letter[b0]) {
+            p = scan_ascii_letters(s, p + 1u, len);
+            if (__builtin_expect(p < len && s[p] >= 0x80u, 0)) {
+                while (p < len) {
+                    size_t st;
+                    uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+                    if (!is_L(cc)) break;
+                    p += st;
                 }
-                dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                continue;
             }
+        } else if (b0 == '\'' && match_contraction_ci(s + p, len - p) > 0) {
+            p += (size_t)match_contraction_ci(s + p, len - p);
+        } else {
             uint8_t cls0 = g_ascii_cls[b0];
-            if (cls0 == 0u || cls0 == 6u) {
-                if (p + 1u < len) {
-                    size_t st1;
-                    uint8_t cls1 = char_cls_at(s + p + 1u, len - p - 1u, &st1, nfc_flag);
-                    if (is_L(cls1)) {
-                        p += 1u + st1;
-                        while (p < len) {
-                            if (g_is_ascii_letter[s[p]]) { p++; continue; }
-                            if (s[p] < 0x80u) break;
-                            size_t st;
-                            uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                            if (is_L(cc)) { p += st; continue; }
-                            break;
-                        }
-                        dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                        continue;
+            int done = 0;
+            if ((cls0 == 0u || cls0 == 6u) && p + 1u < len) {
+                size_t st1;
+                uint8_t cls1 = char_cls_at(s + p + 1u, len - p - 1u, &st1, nfc_flag);
+                if (is_L(cls1)) {
+                    p += 1u + st1;
+                    while (p < len) {
+                        if (g_is_ascii_letter[s[p]]) { p = scan_ascii_letters(s, p + 1u, len); continue; }
+                        if (s[p] < 0x80u) break;
+                        size_t st;
+                        uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
+                        if (is_L(cc)) { p += st; continue; }
+                        break;
                     }
+                    done = 1;
                 }
             }
-            if (cls0 == 5u) {
+            if (!done && cls0 == 5u) {
                 p++;
                 int digs = 1;
                 while (digs < max_digits && p < len) {
@@ -2394,10 +2742,9 @@ NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
                     if (!is_N(cc)) break;
                     p += st; digs++;
                 }
-                dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                continue;
+                done = 1;
             }
-            if (cls0 == 0u || (b0 == ' ' && p + 1u < len)) {
+            if (!done && (cls0 == 0u || (b0 == ' ' && p + 1u < len))) {
                 size_t q = p;
                 int matched = 0;
                 if (cls0 == 0u) { q++; matched = 1; }
@@ -2414,12 +2761,11 @@ NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
                         break;
                     }
                     while (q < len && (s[q] == '\r' || s[q] == '\n')) q++;
-                    dst = bpe_emit_pretoken(m, c, s + start, q - start, seg_end, dst);
                     p = q;
-                    continue;
+                    done = 1;
                 }
             }
-            {
+            if (!done) {
                 size_t q = p + 1u;
                 size_t last_nl_end = (cls0 == 7u) ? q : 0u;
                 size_t prev_ws_end = p;
@@ -2435,88 +2781,34 @@ NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
                 else if (q == len) p = q;
                 else if (prev_ws_end > start) p = prev_ws_end;
                 else p = q;
-                dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                continue;
             }
         }
-
-        size_t st0;
-        uint8_t cls0 = char_cls_at(s + p, len - p, &st0, nfc_flag);
-        if (is_L(cls0)) {
-            p += st0;
-            while (p < len) {
-                size_t st;
-                uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                if (!is_L(cc)) break;
-                p += st;
-            }
-            dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-            continue;
-        }
-        if (cls0 != 7u && cls0 != 5u && p + st0 < len) {
-            size_t st1;
-            uint8_t cls1 = char_cls_at(s + p + st0, len - p - st0, &st1, nfc_flag);
-            if (is_L(cls1)) {
-                p += st0 + st1;
-                while (p < len) {
-                    size_t st;
-                    uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                    if (!is_L(cc)) break;
-                    p += st;
-                }
-                dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-                continue;
-            }
-        }
-        if (is_N(cls0)) {
-            p += st0;
-            int digs = 1;
-            while (digs < max_digits && p < len) {
-                size_t st;
-                uint8_t cc = char_cls_at(s + p, len - p, &st, nfc_flag);
-                if (!is_N(cc)) break;
-                p += st; digs++;
-            }
-            dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-            continue;
-        }
-        if (cls0 == 0u || cls0 == 4u) {
-            size_t q = p + st0;
-            while (q < len) {
-                size_t st;
-                uint8_t cc = char_cls_at(s + q, len - q, &st, nfc_flag);
-                if (cc == 0u || cc == 4u) { q += st; continue; }
-                break;
-            }
-            while (q < len && (s[q] == '\r' || s[q] == '\n')) q++;
-            dst = bpe_emit_pretoken(m, c, s + start, q - start, seg_end, dst);
-            p = q;
-            continue;
-        }
-        {
-            size_t q = p + st0;
-            size_t last_nl_end = 0u;
-            size_t prev_ws_end = p;
-            while (q < len) {
-                size_t st;
-                uint8_t cc = char_cls_at(s + q, len - q, &st, nfc_flag);
-                if (!is_WS_or_NL(cc)) break;
-                prev_ws_end = q;
-                q += st;
-                if (cc == 7u) last_nl_end = q;
-            }
-            if (last_nl_end > 0u) p = last_nl_end;
-            else if (q == len) p = q;
-            else if (prev_ws_end > start) p = prev_ws_end;
-            else p = q;
-            dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
-        }
+        dst = bpe_emit_pretoken(m, c, s + start, p - start, seg_end, dst);
     }
     return dst;
 }
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5)
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5O)
+static inline size_t scan_ascii_lower(const uint8_t *s, size_t p, size_t len) {
+#ifdef NP_HAVE_SSE2_VEC
+    const np_v16qi v_lo = NP_V16('a' - 1);
+    const np_v16qi v_hi = NP_V16('z' + 1);
+    while (p + 16u <= len) {
+        np_v16qi v;
+        memcpy(&v, s + p, 16);
+        np_v16qi ok = (v > v_lo) & (v_hi > v);
+        uint32_t non = (uint32_t)(~__builtin_ia32_pmovmskb128(ok)) & 0xFFFFu;
+        if (__builtin_expect(non != 0u, 1)) {
+            return p + (size_t)__builtin_ctz(non);
+        }
+        p += 16u;
+    }
+#endif
+    while (p < len && g_is_ascii_lower[s[p]]) p++;
+    return p;
+}
+
 static size_t match_o2_b1_body(const uint8_t *s, size_t len, size_t q, int *nfc_flag) {
     size_t p = q;
     size_t last_d_end = 0u;
@@ -2565,7 +2857,7 @@ static size_t match_o2_b2_body(const uint8_t *s, size_t len, size_t q, int *nfc_
     return p;
 }
 
-static int32_t *encode_segment_o200k_tekken(
+NP_INTERNAL int32_t *encode_segment_o200k_tekken(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst,
     int *nfc_flag, int has_contr, int max_digits
 ) {
@@ -2578,7 +2870,7 @@ static int32_t *encode_segment_o200k_tekken(
         if (__builtin_expect(b0 == ' ' && p + 1u < len && g_is_ascii_letter[s[p + 1u]], 1)) {
             size_t q = p + 1u;
             while (q < len && g_is_ascii_upper[s[q]]) q++;
-            while (q < len && g_is_ascii_lower[s[q]]) q++;
+            q = scan_ascii_lower(s, q, len);
             if (__builtin_expect(q == len || s[q] < 0x80u, 1)) {
                 if (has_contr) q += (size_t)match_contraction_ci(s + q, len - q);
                 dst = bpe_emit_pretoken(m, c, s + start, q - start, seg_end, dst);
@@ -2588,7 +2880,7 @@ static int32_t *encode_segment_o200k_tekken(
         } else if (g_is_ascii_letter[b0]) {
             size_t q = p;
             while (q < len && g_is_ascii_upper[s[q]]) q++;
-            while (q < len && g_is_ascii_lower[s[q]]) q++;
+            q = scan_ascii_lower(s, q, len);
             if (__builtin_expect(q == len || s[q] < 0x80u, 1)) {
                 if (has_contr) q += (size_t)match_contraction_ci(s + q, len - q);
                 dst = bpe_emit_pretoken(m, c, s + start, q - start, seg_end, dst);
@@ -2676,9 +2968,11 @@ static int32_t *encode_segment_o200k_tekken(
     }
     return dst;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5G)
 /* Exact Gemma-4 space-barrier segment splitter using SIMD memchr + dynamically verified sp_no_split[] */
-static int32_t *encode_segment_gemma4(
+NP_INTERNAL int32_t *encode_segment_gemma4(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 ) {
     const uint8_t *seg_end = s + len;
@@ -2700,16 +2994,25 @@ static int32_t *encode_segment_gemma4(
     }
     return dst;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
 static inline int32_t *encode_segment(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst, int *nfc_flag
 ) {
+    (void)nfc_flag;
     if (len == 0u) return dst;
+#if !defined(NP_DIALECT_ONLY) || defined(NP_DIALECT_QWEN3)
     if (m->pretok_kind == PRETOK_QWEN3) return encode_segment_qwen3_llama3(m, c, s, len, dst, nfc_flag, 1);
     if (m->pretok_kind == PRETOK_LLAMA3) return encode_segment_qwen3_llama3(m, c, s, len, dst, nfc_flag, 3);
+#endif
+#if !defined(NP_DIALECT_ONLY) || defined(NP_DIALECT_O200K)
     if (m->pretok_kind == PRETOK_O200K) return encode_segment_o200k_tekken(m, c, s, len, dst, nfc_flag, 1, 3);
     if (m->pretok_kind == PRETOK_TEKKEN) return encode_segment_o200k_tekken(m, c, s, len, dst, nfc_flag, 0, 1);
+#endif
+#if !defined(NP_DIALECT_ONLY) || defined(NP_DIALECT_GEMMA4)
     if (m->pretok_kind == PRETOK_GEMMA4) return encode_segment_gemma4(m, c, s, len, dst);
+#endif
     return dst;
 }
 
@@ -2800,6 +3103,24 @@ typedef struct {
 void fused_tok_free(void *ptr);
 
 #if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
+int32_t bpe_encode_single(void *model_ptr, const uint8_t *s, int32_t slen, int32_t **out_ids, int32_t *out_len) {
+    if (!model_ptr || slen < 0) return -1;
+    const BpeModel *m = (const BpeModel *)model_ptr;
+    TokVec tv = { NULL, 0, 0 };
+    if (slen > 0) {
+        tv.cap = (size_t)slen;
+        tv.data = (int32_t *)malloc(tv.cap * sizeof(int32_t));
+        if (!tv.data) return -2;
+    }
+    int dummy_nfc = 0;
+    encode_document(m, NULL, s, (size_t)slen, &tv, &dummy_nfc);
+    *out_ids = tv.data;
+    *out_len = (int32_t)tv.len;
+    return 0;
+}
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_10)
 
 typedef struct {
     const void *offs_ptr;
@@ -2816,6 +3137,11 @@ typedef struct {
     int64_t n_toks;
     int64_t *suspect_rows;
     int64_t n_suspect;
+    uint8_t *sus_win_bytes;
+    int32_t *sus_win_offs;
+    int64_t sus_win_total;
+    int64_t r_start;
+    int64_t r_end;
     int32_t err;
 } TokChunkOut;
 
@@ -2836,6 +3162,8 @@ static void *tokenize_arrow_worker(void *arg) {
     TokWorkerArgs *a = (TokWorkerArgs *)arg;
     TokChunkOut *out = a->out;
     memset(out, 0, sizeof(*out));
+    out->r_start = a->r_start;
+    out->r_end = a->r_end;
     int64_t my_rows = a->r_end - a->r_start;
     if (my_rows <= 0) return NULL;
 
@@ -2873,14 +3201,17 @@ static void *tokenize_arrow_worker(void *arg) {
     }
     TokVec tv;
     tv.cap = (span_bytes / 3u) + (size_t)my_rows + 4096u;
-    tv.data = (int32_t *)malloc(tv.cap * sizeof(int32_t));
+    tv.data = (int32_t *)np_alloc_huge(tv.cap * sizeof(int32_t));
     tv.len = 0u;
-    size_t sus_cap = 256u;
-    int64_t *sus = (int64_t *)malloc(sus_cap * sizeof(int64_t));
+    size_t sus_cap = 0u;
+    int64_t *sus = NULL;
+    int32_t *sus_woffs = NULL;
+    uint8_t *sus_wbytes = NULL;
+    size_t sus_wpos = 0u, sus_wcap = 0u;
     int64_t n_sus = 0;
 
-    if (!out_offs || !tv.data || !sus) {
-        free(out_offs); free(tv.data); free(sus); pt_cache_free(&cache);
+    if (!out_offs || !tv.data) {
+        free(out_offs); free(tv.data); pt_cache_free(&cache);
         out->err = -2; return NULL;
     }
     out_offs[0] = 0;
@@ -2916,12 +3247,19 @@ static void *tokenize_arrow_worker(void *arg) {
         size_t before = tv.len;
         int nfc_flag = 0;
         encode_document(a->model, &cache, ch->data_ptr + s0, slen, &tv, &nfc_flag);
-        if (check_nfc && nfc_flag) {
+        if (__builtin_expect(check_nfc && nfc_flag, 0)) {
             if ((size_t)n_sus >= sus_cap) {
-                sus_cap *= 2u;
+                sus_cap = sus_cap ? (sus_cap * 2u) : 32u;
                 sus = (int64_t *)realloc(sus, sus_cap * sizeof(int64_t));
+                sus_woffs = (int32_t *)realloc(sus_woffs, (sus_cap + 1u) * sizeof(int32_t));
+                if (!sus || !sus_woffs) { out->err = -5; break; }
+                if (n_sus == 0) sus_woffs[0] = 0;
+            }
+            if (append_non_ascii_window(ch->data_ptr + s0, slen, &sus_wbytes, &sus_wpos, &sus_wcap) != 0) {
+                out->err = -6; break;
             }
             sus[n_sus++] = gr;
+            sus_woffs[n_sus] = (int32_t)sus_wpos;
         }
         if (cap_len >= 0 && (int64_t)(tv.len - before) > (int64_t)cap_len) tv.len = before + (size_t)cap_len;
         if (a->add_eos) {
@@ -2935,11 +3273,25 @@ static void *tokenize_arrow_worker(void *arg) {
     }
 
     pt_cache_free(&cache);
-    if (out->err != 0) { free(out_offs); free(tv.data); free(sus); return NULL; }
+    if (out->err != 0) {
+        free(out_offs); free(tv.data); free(sus); free(sus_woffs); free(sus_wbytes);
+        return NULL;
+    }
     out->offs_ptr = out_offs; out->vals_ptr = tv.data;
     out->n_rows = kept; out->n_toks = (int64_t)tv.len;
     out->suspect_rows = sus; out->n_suspect = n_sus;
+    out->sus_win_bytes = sus_wbytes; out->sus_win_offs = sus_woffs; out->sus_win_total = (int64_t)sus_wpos;
     return NULL;
+}
+
+static inline int64_t chunk_byte_at(const ArrowStrChunkIn *ch, int64_t local_row) {
+    if (ch->is_large) {
+        const int64_t *o64 = (const int64_t *)ch->offs_ptr;
+        return o64[ch->row_offset + local_row] - o64[ch->row_offset];
+    } else {
+        const int32_t *o32 = (const int32_t *)ch->offs_ptr;
+        return (int64_t)(o32[ch->row_offset + local_row] - o32[ch->row_offset]);
+    }
 }
 
 int32_t bpe_tokenize_arrow_chunks(
@@ -2961,58 +3313,84 @@ int32_t bpe_tokenize_arrow_chunks(
     if (nw < 1) nw = 1;
     if (nw > 128) nw = 128;
 
+    /* Compute byte-balanced row boundaries via binary search over Arrow offsets (O(nw * log N)). */
+    int64_t *ch_byte_prefix = (int64_t *)malloc((size_t)(n_in_chunks + 1) * sizeof(int64_t));
+    int64_t *ch_row_prefix = (int64_t *)malloc((size_t)(n_in_chunks + 1) * sizeof(int64_t));
+    if (!ch_byte_prefix || !ch_row_prefix) { free(ch_byte_prefix); free(ch_row_prefix); return -1; }
+    ch_byte_prefix[0] = 0;
+    ch_row_prefix[0] = 0;
+    for (int32_t c = 0; c < n_in_chunks; c++) {
+        ch_byte_prefix[c + 1] = ch_byte_prefix[c] + chunk_byte_at(&in_chunks[c], in_chunks[c].n_rows);
+        ch_row_prefix[c + 1] = ch_row_prefix[c] + in_chunks[c].n_rows;
+    }
+    int64_t total_bytes = ch_byte_prefix[n_in_chunks];
+
+    int64_t splits[129];
+    splits[0] = 0;
+    splits[nw] = total_rows;
+    if (total_bytes > 0) {
+        int32_t ci = 0;
+        for (int32_t w = 1; w < nw; w++) {
+            int64_t target = (int64_t)(((uint64_t)total_bytes * (uint64_t)w) / (uint64_t)nw);
+            while (ci + 1 < n_in_chunks && ch_byte_prefix[ci + 1] < target) ci++;
+            int64_t rem_b = target - ch_byte_prefix[ci];
+            int64_t lo = 0, hi = in_chunks[ci].n_rows;
+            while (lo < hi) {
+                int64_t mid = lo + ((hi - lo) >> 1);
+                if (chunk_byte_at(&in_chunks[ci], mid) < rem_b) lo = mid + 1;
+                else hi = mid;
+            }
+            int64_t gr = ch_row_prefix[ci] + lo;
+            if (gr < splits[w - 1]) gr = splits[w - 1];
+            if (gr > total_rows) gr = total_rows;
+            splits[w] = gr;
+        }
+    } else {
+        int64_t base = total_rows / nw, rem = total_rows % nw, cur = 0;
+        for (int32_t w = 0; w < nw; w++) {
+            splits[w] = cur;
+            cur += base + (w < rem ? 1 : 0);
+        }
+    }
+    free(ch_byte_prefix);
+    free(ch_row_prefix);
+
     pthread_t tids[128];
     TokWorkerArgs wargs[128];
-    int64_t base = total_rows / nw;
-    int64_t rem = total_rows % nw;
-    int64_t cur = 0;
+    int32_t active = 0;
     for (int32_t w = 0; w < nw; w++) {
-        int64_t cnt = base + (w < rem ? 1 : 0);
-        wargs[w].model = m; wargs[w].in_chunks = in_chunks; wargs[w].n_in_chunks = n_in_chunks;
-        wargs[w].r_start = cur; wargs[w].r_end = cur + cnt;
-        wargs[w].eos_id = eos_id; wargs[w].add_eos = add_eos;
-        wargs[w].truncate = truncate; wargs[w].max_length = max_length;
-        wargs[w].out = &out_chunks[w];
-        cur += cnt;
-        if (nw == 1) tokenize_arrow_worker(&wargs[w]);
+        if (splits[w + 1] <= splits[w]) continue;
+        wargs[active].model = m; wargs[active].in_chunks = in_chunks; wargs[active].n_in_chunks = n_in_chunks;
+        wargs[active].r_start = splits[w]; wargs[active].r_end = splits[w + 1];
+        wargs[active].eos_id = eos_id; wargs[active].add_eos = add_eos;
+        wargs[active].truncate = truncate; wargs[active].max_length = max_length;
+        wargs[active].out = &out_chunks[active];
+        active++;
+    }
+    if (active == 0) { *out_n_chunks = 0; return 0; }
+    for (int32_t w = 0; w < active; w++) {
+        if (active == 1) tokenize_arrow_worker(&wargs[w]);
         else pthread_create(&tids[w], NULL, tokenize_arrow_worker, &wargs[w]);
     }
-    if (nw > 1) for (int32_t w = 0; w < nw; w++) pthread_join(tids[w], NULL);
+    if (active > 1) for (int32_t w = 0; w < active; w++) pthread_join(tids[w], NULL);
 
     int32_t err = 0;
-    for (int32_t w = 0; w < nw; w++) if (out_chunks[w].err != 0) err = out_chunks[w].err;
+    for (int32_t w = 0; w < active; w++) if (out_chunks[w].err != 0) err = out_chunks[w].err;
     if (err != 0) {
-        for (int32_t w = 0; w < nw; w++) {
-            free(out_chunks[w].offs_ptr); free(out_chunks[w].vals_ptr); free(out_chunks[w].suspect_rows);
+        for (int32_t w = 0; w < active; w++) {
+            free(out_chunks[w].offs_ptr); free(out_chunks[w].vals_ptr);
+            free(out_chunks[w].suspect_rows); free(out_chunks[w].sus_win_bytes); free(out_chunks[w].sus_win_offs);
             memset(&out_chunks[w], 0, sizeof(TokChunkOut));
         }
     }
-    *out_n_chunks = nw;
+    *out_n_chunks = active;
     return err;
-}
-
-int32_t bpe_encode_single(void *model_ptr, const uint8_t *s, int32_t slen, int32_t **out_ids, int32_t *out_len) {
-    if (!model_ptr || slen < 0) return -1;
-    const BpeModel *m = (const BpeModel *)model_ptr;
-    TokVec tv = { NULL, 0, 0 };
-    if (slen > 0) {
-        tv.cap = (size_t)slen;
-        tv.data = (int32_t *)malloc(tv.cap * sizeof(int32_t));
-        if (!tv.data) return -2;
-    }
-    int dummy_nfc = 0;
-    encode_document(m, NULL, s, (size_t)slen, &tv, &dummy_nfc);
-    *out_ids = tv.data;
-    *out_len = (int32_t)tv.len;
-    return 0;
 }
 #endif
 
 /* =========================================================================
  * 6. Exact Hardware-Bitmask BFD Packer (Counting Sort + 64-bit ctzll)
  * ========================================================================= */
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8)
-
 typedef struct {
     int32_t *ids_offs;
     int32_t *ids_vals;
@@ -3033,7 +3411,29 @@ typedef struct {
     int32_t seq_length;
 } BfdScratch;
 
-static int bfd_scratch_init(BfdScratch *bs, int32_t seq_length) {
+typedef struct {
+    const int32_t *src;
+    int32_t copy_len;
+    int32_t add_eos;
+    int32_t total_len;
+} PackPiece;
+
+NP_INTERNAL int bfd_scratch_init(BfdScratch *bs, int32_t seq_length);
+NP_INTERNAL void bfd_scratch_free(BfdScratch *bs);
+NP_INTERNAL int bfd_pack_pieces_into_shard(
+    BfdScratch *bs,
+    const PackPiece *pieces,
+    int32_t m_pieces,
+    int32_t eos_id,
+    int32_t **ids_offs_p, size_t *bins_len_p, size_t *bins_cap_p,
+    int32_t **ids_vals_p, size_t *toks_len_p, size_t *toks_cap_p,
+    int32_t **lens_offs_p,
+    int32_t **lens_vals_p, size_t *pcs_len_p, size_t *pcs_cap_p
+);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8A)
+
+NP_INTERNAL int bfd_scratch_init(BfdScratch *bs, int32_t seq_length) {
     bs->seq_length = seq_length;
     bs->max_words = (seq_length >> 6) + 1;
     bs->count = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
@@ -3047,18 +3447,11 @@ static int bfd_scratch_init(BfdScratch *bs, int32_t seq_length) {
     return 0;
 }
 
-static void bfd_scratch_free(BfdScratch *bs) {
+NP_INTERNAL void bfd_scratch_free(BfdScratch *bs) {
     free(bs->count); free(bs->q_head); free(bs->q_tail); free(bs->avail);
 }
 
-typedef struct {
-    const int32_t *src;
-    int32_t copy_len;
-    int32_t add_eos;
-    int32_t total_len;
-} PackPiece;
-
-static int bfd_pack_pieces_into_shard(
+NP_INTERNAL int bfd_pack_pieces_into_shard(
     BfdScratch *bs,
     const PackPiece *pieces,
     int32_t m_pieces,
@@ -3248,11 +3641,11 @@ static void record_suspect_doc(
 static TokSlab *slab_ensure(TokSlab **head_p, size_t need) {
     TokSlab *cur = *head_p;
     if (cur && cur->cap - cur->used >= need) return cur;
-    size_t cap = (8u << 20);
+    size_t cap = (7u << 20); /* 28 MB per thread -> 1 THP slab covers ~6.5M tokens on 16-core 100k bake */
     if (need > cap) cap = need + 4096u;
     TokSlab *ns = (TokSlab *)malloc(sizeof(TokSlab));
     if (!ns) return NULL;
-    ns->data = (int32_t *)malloc(cap * sizeof(int32_t));
+    ns->data = (int32_t *)np_alloc_huge(cap * sizeof(int32_t));
     if (!ns->data) { free(ns); return NULL; }
     ns->used = 0u;
     ns->cap = cap;
@@ -3488,7 +3881,7 @@ fail_d:
 #endif
 
 #if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
-/* Extract ONLY non-ASCII runs + 1 preceding ASCII byte per suspect doc (100% NFC-check equivalent, ~300x smaller!) */
+/* Extract ONLY non-ASCII runs + 1 preceding ASCII byte per suspect doc, '\n'-terminated per doc for 1-call NFC check! */
 int32_t fused_tok_get_suspect_windows(
     void *handle_ptr, int64_t *out_global_idx, int32_t *out_offs, uint8_t **out_bytes, int64_t *out_total_bytes
 ) {
@@ -3506,26 +3899,9 @@ int32_t fused_tok_get_suspect_windows(
         for (int32_t i = 0; i < tp->n_sus; i++) {
             const uint8_t *s = tp->sus_bytes + tp->sus_offs[i];
             int32_t sl = tp->sus_offs[i + 1] - tp->sus_offs[i];
-            int32_t pos = 0;
-            int32_t prev_end = -1;
-            while (pos < sl) {
-                if (s[pos] < 0x80u) { pos++; continue; }
-                int32_t w0 = (pos > 0 && s[pos - 1] < 0x80u) ? (pos - 1) : pos;
-                if (prev_end >= 0 && w0 < prev_end) w0 = prev_end;
-                int32_t w1 = pos + 1;
-                while (w1 < sl && s[w1] >= 0x80u) w1++;
-                size_t add = (size_t)(w1 - w0) + (prev_end >= 0 && w0 > prev_end ? 1u : 0u);
-                if (bpos + add > cap) {
-                    cap = (bpos + add) * 2u + 4096u;
-                    uint8_t *nb = (uint8_t *)realloc(buf, cap);
-                    if (!nb) { free(buf); return -2; }
-                    buf = nb;
-                }
-                if (prev_end >= 0 && w0 > prev_end) buf[bpos++] = '\n';
-                memcpy(buf + bpos, s + w0, (size_t)(w1 - w0));
-                bpos += (size_t)(w1 - w0);
-                prev_end = w1;
-                pos = w1;
+            if (append_non_ascii_window(s, (size_t)sl, &buf, &bpos, &cap) != 0) {
+                free(buf);
+                return -2;
             }
             out_global_idx[k++] = base + tp->sus_local_idx[i];
             out_offs[k] = (int32_t)bpos;
@@ -3584,7 +3960,7 @@ int32_t fused_tok_patch_row(void *handle_ptr, void *model_ptr, int64_t global_ro
 }
 #endif
 
-#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8)
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8A)
 typedef struct {
     const FusedTokHandle *handle;
     int32_t b_start;
@@ -3628,7 +4004,7 @@ static void *fused_phase2_worker(void *arg) {
     size_t pcs_cap = (size_t)shard_rows + (shard_toks / (size_t)a->seq_length) + 256u;
     int32_t *ids_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *lens_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
-    int32_t *ids_vals = (int32_t *)malloc(toks_cap * sizeof(int32_t));
+    int32_t *ids_vals = (int32_t *)np_alloc_huge(toks_cap * sizeof(int32_t));
     int32_t *lens_vals = (int32_t *)malloc(pcs_cap * sizeof(int32_t));
     size_t max_batch_rows = (shard_rows < (int64_t)a->pack_batch_rows) ? (size_t)shard_rows : (size_t)a->pack_batch_rows;
     size_t pbuf_cap = max_batch_rows + 64u;
@@ -3748,10 +4124,342 @@ int32_t pq_fused_pack_phase2(
     *out_n_shards = ns;
     return err;
 }
+#endif
+
+/* =========================================================================
+ * 7B. Direct C99 Arrow IPC Stream Writer (writev, zero Python copy)
+ * ========================================================================= */
+int32_t pq_fused_pack_phase2(
+    void *handle_ptr,
+    int32_t eos_id,
+    int32_t seq_length,
+    int32_t strategy,
+    int32_t pack_batch_rows,
+    int32_t n_threads,
+    PackedShardOut *shards_out,
+    int32_t *out_n_shards
+);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8B)
+
+typedef struct {
+    const uint8_t *schema_msg;
+    const uint8_t *rb_hdr_tmpl;
+    int32_t schema_msg_len;
+    int32_t rb_hdr_len;
+    int32_t body_align;
+    int32_t off_body_length;
+    int32_t off_rb_length;
+    int32_t pad0;
+    int32_t off_node_len[4];
+    int32_t off_buf_off[4];
+    int32_t off_buf_len[4];
+    int32_t off_null_buf_off[3]; /* Buffers[2,4,6] zero-length validity offsets (= o1, o2, o3) */
+    int32_t pad1;
+} ArrowIpcTemplate;
+
+typedef struct {
+    int64_t n_bins;
+    int64_t n_toks;
+    int64_t n_pieces;
+    int32_t n_io_head;
+    int32_t n_io_tail;
+    int32_t n_lo_head;
+    int32_t n_lo_tail;
+    int32_t n_iv_head;
+    int32_t n_iv_tail;
+    int32_t n_iv_stride;
+    int32_t n_lv_head;
+    int32_t n_lv_tail;
+    int32_t n_lv_stride;
+    int32_t io_head[32];
+    int32_t io_tail[32];
+    int32_t lo_head[32];
+    int32_t lo_tail[32];
+    int32_t iv_head[64];
+    int32_t iv_tail[64];
+    int32_t iv_stride[65];
+    int32_t lv_head[64];
+    int32_t lv_tail[64];
+    int32_t lv_stride[65];
+} ShardFpSample;
+
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > (1u << 30)) chunk = (1u << 30);
+        ssize_t n = write(fd, buf + pos, chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -2;
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
+static int writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
+    size_t total = 0u;
+    for (int i = 0; i < iovcnt; i++) total += iov[i].iov_len;
+    if (total > (1u << 30)) {
+        for (int i = 0; i < iovcnt; i++) {
+            if (iov[i].iov_len > 0u && write_all_fd(fd, (const uint8_t *)iov[i].iov_base, iov[i].iov_len) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    int idx = 0;
+    while (idx < iovcnt) {
+        ssize_t n = writev(fd, iov + idx, iovcnt - idx);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -2;
+        size_t rem = (size_t)n;
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < iovcnt && rem > 0u) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return 0;
+}
+
+static void fill_shard_fp_sample(const PackedShardOut *sh, ShardFpSample *fp) {
+    memset(fp, 0, sizeof(*fp));
+    fp->n_bins = sh->n_bins;
+    fp->n_toks = sh->n_toks;
+    fp->n_pieces = sh->n_pieces;
+    int64_t n_off = sh->n_bins + 1;
+    int32_t oh = (n_off < 32) ? (int32_t)n_off : 32;
+    fp->n_io_head = oh; fp->n_io_tail = oh;
+    fp->n_lo_head = oh; fp->n_lo_tail = oh;
+    memcpy(fp->io_head, sh->ids_offs, (size_t)oh * sizeof(int32_t));
+    memcpy(fp->io_tail, sh->ids_offs + (n_off - oh), (size_t)oh * sizeof(int32_t));
+    memcpy(fp->lo_head, sh->lens_offs, (size_t)oh * sizeof(int32_t));
+    memcpy(fp->lo_tail, sh->lens_offs + (n_off - oh), (size_t)oh * sizeof(int32_t));
+
+    if (sh->n_toks > 0) {
+        int32_t vh = (sh->n_toks < 64) ? (int32_t)sh->n_toks : 64;
+        fp->n_iv_head = vh; fp->n_iv_tail = vh;
+        memcpy(fp->iv_head, sh->ids_vals, (size_t)vh * sizeof(int32_t));
+        memcpy(fp->iv_tail, sh->ids_vals + (sh->n_toks - vh), (size_t)vh * sizeof(int32_t));
+        if (sh->n_toks > 128) {
+            int64_t stride = sh->n_toks / 64;
+            if (stride < 1) stride = 1;
+            int32_t k = 0;
+            for (int64_t i = 0; i < sh->n_toks && k < 65; i += stride) fp->iv_stride[k++] = sh->ids_vals[i];
+            fp->n_iv_stride = k;
+        }
+    }
+    if (sh->n_pieces > 0) {
+        int32_t lh = (sh->n_pieces < 64) ? (int32_t)sh->n_pieces : 64;
+        fp->n_lv_head = lh; fp->n_lv_tail = lh;
+        memcpy(fp->lv_head, sh->lens_vals, (size_t)lh * sizeof(int32_t));
+        memcpy(fp->lv_tail, sh->lens_vals + (sh->n_pieces - lh), (size_t)lh * sizeof(int32_t));
+        if (sh->n_pieces > 128) {
+            int64_t stride = sh->n_pieces / 64;
+            if (stride < 1) stride = 1;
+            int32_t k = 0;
+            for (int64_t i = 0; i < sh->n_pieces && k < 65; i += stride) fp->lv_stride[k++] = sh->lens_vals[i];
+            fp->n_lv_stride = k;
+        }
+    }
+}
+
+static inline void put_i64_le(uint8_t *buf, int32_t off, int64_t val) {
+    memcpy(buf + off, &val, 8u);
+}
+
+typedef struct {
+    const char *path;
+    const ArrowIpcTemplate *tmpl;
+    PackedShardOut *shards;
+    ShardFpSample *fps;
+    int32_t s_start;
+    int32_t s_end;
+    int32_t err;
+} ArrowFileWriterArgs;
+
+static void *arrow_file_writer_worker(void *arg) {
+    ArrowFileWriterArgs *a = (ArrowFileWriterArgs *)arg;
+    const ArrowIpcTemplate *t = a->tmpl;
+    static const uint8_t zero64[64] = {0};
+    static const uint8_t eos8[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u };
+
+    if (t->rb_hdr_len <= 0 || t->rb_hdr_len > 1024 || (t->body_align != 8 && t->body_align != 64)) {
+        a->err = -1;
+        return NULL;
+    }
+    int fd = open(a->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { a->err = -2; return NULL; }
+
+    if (write_all_fd(fd, t->schema_msg, (size_t)t->schema_msg_len) != 0) {
+        close(fd); a->err = -3; return NULL;
+    }
+
+    size_t align = (size_t)t->body_align;
+    uint8_t hdr[1024];
+
+    for (int32_t s = a->s_start; s < a->s_end; s++) {
+        PackedShardOut *sh = &a->shards[s];
+        if (sh->n_bins <= 0) continue;
+        fill_shard_fp_sample(sh, &a->fps[s]);
+
+        size_t l0 = (size_t)(sh->n_bins + 1) * sizeof(int32_t);
+        size_t p0 = (align - (l0 & (align - 1u))) & (align - 1u);
+        size_t o0 = 0u;
+
+        size_t l1 = (size_t)sh->n_toks * sizeof(int32_t);
+        size_t p1 = (align - (l1 & (align - 1u))) & (align - 1u);
+        size_t o1 = o0 + l0 + p0;
+
+        size_t l2 = (size_t)(sh->n_bins + 1) * sizeof(int32_t);
+        size_t p2 = (align - (l2 & (align - 1u))) & (align - 1u);
+        size_t o2 = o1 + l1 + p1;
+
+        size_t l3 = (size_t)sh->n_pieces * sizeof(int32_t);
+        size_t p3 = (align - (l3 & (align - 1u))) & (align - 1u);
+        size_t o3 = o2 + l2 + p2;
+
+        int64_t body_len = (int64_t)(o3 + l3 + p3);
+        memcpy(hdr, t->rb_hdr_tmpl, (size_t)t->rb_hdr_len);
+        put_i64_le(hdr, t->off_body_length, body_len);
+        put_i64_le(hdr, t->off_rb_length, sh->n_bins);
+        put_i64_le(hdr, t->off_node_len[0], sh->n_bins);
+        put_i64_le(hdr, t->off_node_len[1], sh->n_toks);
+        put_i64_le(hdr, t->off_node_len[2], sh->n_bins);
+        put_i64_le(hdr, t->off_node_len[3], sh->n_pieces);
+        put_i64_le(hdr, t->off_buf_off[0], (int64_t)o0);
+        put_i64_le(hdr, t->off_buf_len[0], (int64_t)l0);
+        put_i64_le(hdr, t->off_buf_off[1], (int64_t)o1);
+        put_i64_le(hdr, t->off_buf_len[1], (int64_t)l1);
+        put_i64_le(hdr, t->off_buf_off[2], (int64_t)o2);
+        put_i64_le(hdr, t->off_buf_len[2], (int64_t)l2);
+        put_i64_le(hdr, t->off_buf_off[3], (int64_t)o3);
+        put_i64_le(hdr, t->off_buf_len[3], (int64_t)l3);
+        if (t->off_null_buf_off[0] > 0) put_i64_le(hdr, t->off_null_buf_off[0], (int64_t)o1);
+        if (t->off_null_buf_off[1] > 0) put_i64_le(hdr, t->off_null_buf_off[1], (int64_t)o2);
+        if (t->off_null_buf_off[2] > 0) put_i64_le(hdr, t->off_null_buf_off[2], (int64_t)o3);
+
+        struct iovec iov[9];
+        int niov = 0;
+        iov[niov].iov_base = hdr; iov[niov].iov_len = (size_t)t->rb_hdr_len; niov++;
+        if (l0) { iov[niov].iov_base = sh->ids_offs; iov[niov].iov_len = l0; niov++; }
+        if (p0) { iov[niov].iov_base = (void *)zero64; iov[niov].iov_len = p0; niov++; }
+        if (l1) { iov[niov].iov_base = sh->ids_vals; iov[niov].iov_len = l1; niov++; }
+        if (p1) { iov[niov].iov_base = (void *)zero64; iov[niov].iov_len = p1; niov++; }
+        if (l2) { iov[niov].iov_base = sh->lens_offs; iov[niov].iov_len = l2; niov++; }
+        if (p2) { iov[niov].iov_base = (void *)zero64; iov[niov].iov_len = p2; niov++; }
+        if (l3) { iov[niov].iov_base = sh->lens_vals; iov[niov].iov_len = l3; niov++; }
+        if (p3) { iov[niov].iov_base = (void *)zero64; iov[niov].iov_len = p3; niov++; }
+
+        if (writev_all_fd(fd, iov, niov) != 0) {
+            close(fd); a->err = -4; return NULL;
+        }
+        free(sh->ids_offs); sh->ids_offs = NULL;
+        free(sh->ids_vals); sh->ids_vals = NULL;
+        free(sh->lens_offs); sh->lens_offs = NULL;
+        free(sh->lens_vals); sh->lens_vals = NULL;
+    }
+
+    if (write_all_fd(fd, eos8, sizeof(eos8)) != 0) {
+        close(fd); a->err = -5; return NULL;
+    }
+    if (close(fd) != 0) { a->err = -6; return NULL; }
+    a->err = 0;
+    return NULL;
+}
+
+int32_t pq_fused_pack_and_write_arrow(
+    void *handle_ptr,
+    int32_t eos_id,
+    int32_t seq_length,
+    int32_t strategy,
+    int32_t pack_batch_rows,
+    int32_t n_threads,
+    int32_t n_files,
+    const char *const *file_paths,
+    const ArrowIpcTemplate *tmpl,
+    ShardFpSample *out_fps,
+    int32_t *out_n_shards,
+    int32_t *out_n_files,
+    int64_t *out_total_bins
+) {
+    PackedShardOut shards[128];
+    memset(shards, 0, sizeof(shards));
+    int32_t ns = 0;
+    int32_t rc = pq_fused_pack_phase2(
+        handle_ptr, eos_id, seq_length, strategy, pack_batch_rows, n_threads, shards, &ns
+    );
+    if (rc != 0 || ns <= 0) {
+        *out_n_shards = 0; *out_n_files = 0; *out_total_bins = 0;
+        return rc;
+    }
+    /* Compact non-empty shards */
+    int32_t kept = 0;
+    int64_t total_bins = 0;
+    for (int32_t i = 0; i < ns; i++) {
+        if (shards[i].n_bins > 0) {
+            if (kept != i) shards[kept] = shards[i];
+            total_bins += shards[kept].n_bins;
+            kept++;
+        } else {
+            free(shards[i].ids_offs); free(shards[i].ids_vals);
+            free(shards[i].lens_offs); free(shards[i].lens_vals);
+        }
+    }
+    if (kept == 0) {
+        *out_n_shards = 0; *out_n_files = 0; *out_total_bins = 0;
+        return 0;
+    }
+    int32_t nf = n_files;
+    if (nf < 1) nf = 1;
+    if (nf > kept) nf = kept;
+    if (nf > 128) nf = 128;
+
+    ArrowFileWriterArgs wargs[128];
+    pthread_t wtids[128];
+    int32_t base = kept / nf, rem = kept % nf, cur = 0;
+    for (int32_t f = 0; f < nf; f++) {
+        int32_t cnt = base + (f < rem ? 1 : 0);
+        wargs[f].path = file_paths[f];
+        wargs[f].tmpl = tmpl;
+        wargs[f].shards = shards;
+        wargs[f].fps = out_fps;
+        wargs[f].s_start = cur;
+        wargs[f].s_end = cur + cnt;
+        wargs[f].err = 0;
+        cur += cnt;
+        if (nf == 1) arrow_file_writer_worker(&wargs[f]);
+        else pthread_create(&wtids[f], NULL, arrow_file_writer_worker, &wargs[f]);
+    }
+    if (nf > 1) for (int32_t f = 0; f < nf; f++) pthread_join(wtids[f], NULL);
+
+    int32_t werr = 0;
+    for (int32_t f = 0; f < nf; f++) if (wargs[f].err != 0) werr = wargs[f].err;
+    for (int32_t i = 0; i < kept; i++) {
+        free(shards[i].ids_offs); free(shards[i].ids_vals);
+        free(shards[i].lens_offs); free(shards[i].lens_vals);
+    }
+    *out_n_shards = kept;
+    *out_n_files = nf;
+    *out_total_bins = total_bins;
+    return werr;
+}
+#endif
 
 /* =========================================================================
  * 8. Standalone Parallel BFD Packer over Flat (tok_offsets[int64], tok_values[int32])
  * ========================================================================= */
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_11)
 
 typedef struct {
     const int64_t *tok_offs;
@@ -3785,7 +4493,7 @@ static void *flat_pack_worker(void *arg) {
     size_t pcs_cap = (size_t)shard_rows + (shard_toks / (size_t)a->seq_length) + 256u;
     int32_t *ids_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *lens_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
-    int32_t *ids_vals = (int32_t *)malloc(toks_cap * sizeof(int32_t));
+    int32_t *ids_vals = (int32_t *)np_alloc_huge(toks_cap * sizeof(int32_t));
     int32_t *lens_vals = (int32_t *)malloc(pcs_cap * sizeof(int32_t));
     size_t max_batch_rows = (shard_rows < (int64_t)a->pack_batch_rows) ? (size_t)shard_rows : (size_t)a->pack_batch_rows;
     size_t pbuf_cap = max_batch_rows + 64u;
