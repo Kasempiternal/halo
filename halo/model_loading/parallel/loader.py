@@ -171,7 +171,12 @@ def _can_auto_freeze_ep1_experts(
         return False
     if pc.has_ep_group or pc.is_pp_mode or pc.is_tp_mode or pc.is_cp_mode:
         return False
-    if pc.experts_fsdp_managed or pc.lowp.enabled or pc.fp32_experts or pc.expert_lora is not None:
+    if (
+        (pc.experts_fsdp_managed and pc.world_size > 1)
+        or pc.lowp.enabled
+        or pc.ep_fp32_experts
+        or pc.expert_lora is not None
+    ):
         return False
     spec = family_specs.find_moe_family_spec_for_config(model_config)
     if not supports_frozen_experts(spec):

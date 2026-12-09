@@ -118,6 +118,7 @@ def _drs_from_dbskew_kernel(
     EXTENT: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
+    MASK_CAUSAL: tl.constexpr = False,
 ):
     """Contract circular-skewed ``db_skew[b, ql, h, slot]`` against ``rp[r, (q - slot) & (EXTENT-1)]`` into ``drs``."""
     first_ql = tl.program_id(0)
@@ -136,6 +137,7 @@ def _drs_from_dbskew_kernel(
     rep = tmp % n_reps
     b = tmp // n_reps
     ql = first_ql + rep * EXTENT
+    q_abs = q_start + ql
 
     db_off = b.to(tl.int64) * sdb_b + h.to(tl.int64) * sdb_h + ql.to(tl.int64) * sdb_q
     rk = tl.arange(0, R)
@@ -143,7 +145,8 @@ def _drs_from_dbskew_kernel(
     for s0 in range(0, EXTENT, BLOCK_S):
         slot = s0 + tl.arange(0, BLOCK_S)
         dist = (q_mod - slot) & (EXTENT - 1)
-        db_tile = tl.load(db_ptr + db_off[:, None] + slot[None, :], mask=row_ok[:, None], other=0.0)
+        lmask = row_ok[:, None] & (dist[None, :] <= q_abs[:, None]) if MASK_CAUSAL else row_ok[:, None]
+        db_tile = tl.load(db_ptr + db_off[:, None] + slot[None, :], mask=lmask, other=0.0)
         rp_t = tl.load(rp_ptr + rk[None, :] * srp_r + dist[:, None])
         acc = tl.dot(db_tile, rp_t, acc)
     drs_off = b.to(tl.int64) * sdrs_b + ql.to(tl.int64) * sdrs_q + h.to(tl.int64) * sdrs_h
@@ -1328,7 +1331,10 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     else:
                         db_view = db_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
                         sdbb, sdbh, sdbq = db_view.stride(0), db_view.stride(2), db_view.stride(1)
-                    if has_first or has_pad or (is_sliding and win_val < extent):
+                    skip_db_zero = use_skew and not (is_sliding and win_val < extent)
+                    if skip_db_zero:
+                        pass
+                    elif has_first or has_pad or (is_sliding and win_val < extent):
                         db_view.zero_()
                     elif q0 < extent:
                         # Only rows q < extent have unvisited columns dist > q (kv < 0).
@@ -1432,6 +1438,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                             EXTENT=extent,
                             BLOCK_S=block_s,
                             BLOCK_ROW=brow,
+                            MASK_CAUSAL=(q0 < extent and not (is_sliding and win_val < extent)),
                             num_warps=4,
                         )
                     elif drs_tmp_flat is not None:

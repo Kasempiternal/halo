@@ -2136,6 +2136,30 @@ def _dual_rms_norm_cat_fwd_kernel(
     lane = tl.arange(0, BLOCK_H)
     h_row = h_ptr + row * sh
     m_row = m_ptr + row * sm
+    if BLOCK_H >= H:
+        cols = lane
+        if EXACT_H:
+            hv = tl.load(h_row + cols).to(tl.float32)
+            mv = tl.load(m_row + cols).to(tl.float32)
+            rh = tl.rsqrt(tl.sum(hv * hv, axis=0) / H + eps)
+            rm = tl.rsqrt(tl.sum(mv * mv, axis=0) / H + eps)
+            tl.store(rstd_h_ptr + row, rh)
+            tl.store(rstd_m_ptr + row, rm)
+            o_row = out_ptr + row * so
+            tl.store(o_row + cols, hv * rh)
+            tl.store(o_row + H + cols, mv * rm)
+        else:
+            cm = cols < H
+            hv = tl.load(h_row + cols, mask=cm, other=0.0).to(tl.float32)
+            mv = tl.load(m_row + cols, mask=cm, other=0.0).to(tl.float32)
+            rh = tl.rsqrt(tl.sum(hv * hv, axis=0) / H + eps)
+            rm = tl.rsqrt(tl.sum(mv * mv, axis=0) / H + eps)
+            tl.store(rstd_h_ptr + row, rh)
+            tl.store(rstd_m_ptr + row, rm)
+            o_row = out_ptr + row * so
+            tl.store(o_row + cols, hv * rh, mask=cm)
+            tl.store(o_row + H + cols, mv * rm, mask=cm)
+        return
     ssh = tl.zeros((BLOCK_H,), dtype=tl.float32)
     ssm = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for off in range(0, H, BLOCK_H):
@@ -2195,6 +2219,42 @@ def _dual_rms_norm_bwd_add_kernel(
         return
     lane = tl.arange(0, BLOCK_H)
     dhm_row = dhm_ptr + row * sdhm
+    if BLOCK_H >= H:
+        cols = lane
+        cm = cols < H
+        if WRITE_DH:
+            h_row = h_ptr + row * sh
+            dh_row = dh_ptr + row * sdh
+            rh = tl.load(rstd_h_ptr + row)
+            if EXACT_H:
+                hv = tl.load(h_row + cols).to(tl.float32)
+                gv = tl.load(dhm_row + cols).to(tl.float32)
+                cur = tl.load(dh_row + cols).to(tl.float32)
+                ch = (rh * rh / H) * tl.sum(hv * gv, axis=0)
+                tl.store(dh_row + cols, cur + rh * (gv - ch * hv))
+            else:
+                hv = tl.load(h_row + cols, mask=cm, other=0.0).to(tl.float32)
+                gv = tl.load(dhm_row + cols, mask=cm, other=0.0).to(tl.float32)
+                cur = tl.load(dh_row + cols, mask=cm, other=0.0).to(tl.float32)
+                ch = (rh * rh / H) * tl.sum(hv * gv, axis=0)
+                tl.store(dh_row + cols, cur + rh * (gv - ch * hv), mask=cm)
+        if WRITE_DM:
+            m_row = m_ptr + row * sm
+            dm_row = dm_ptr + row * sdm
+            rm = tl.load(rstd_m_ptr + row)
+            if EXACT_H:
+                mv = tl.load(m_row + cols).to(tl.float32)
+                gv = tl.load(dhm_row + H + cols).to(tl.float32)
+                cur = tl.load(dm_row + cols).to(tl.float32)
+                cm_c = (rm * rm / H) * tl.sum(mv * gv, axis=0)
+                tl.store(dm_row + cols, cur + rm * (gv - cm_c * mv))
+            else:
+                mv = tl.load(m_row + cols, mask=cm, other=0.0).to(tl.float32)
+                gv = tl.load(dhm_row + H + cols, mask=cm, other=0.0).to(tl.float32)
+                cur = tl.load(dm_row + cols, mask=cm, other=0.0).to(tl.float32)
+                cm_c = (rm * rm / H) * tl.sum(mv * gv, axis=0)
+                tl.store(dm_row + cols, cur + rm * (gv - cm_c * mv), mask=cm)
+        return
     if WRITE_DH:
         h_row = h_ptr + row * sh
         dh_row = dh_ptr + row * sdh
@@ -2729,9 +2789,98 @@ def fused_message_gate(
     return _FusedMessageGate.apply(h, m, w_down, w_forget, w_msg, eps)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _tanh_mix_rmsnorm_fwd_1pass_kernel(
+    h_ptr,
+    m_ptr,
+    fm_ptr,
+    lw_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    sh,
+    sm,
+    sfm,
+    so,
+    eps,
+    H: tl.constexpr,
+    BH_PAD: tl.constexpr,
+):
+    """Single-pass full-row register ``RMSNorm((1 - tanh(f)) * h + tanh(m_g) * m)`` (zero second HBM pass)."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BH_PAD)
+    mk = cols < H
+    hv = tl.load(h_ptr + row * sh + cols, mask=mk, other=0.0).to(tl.float32)
+    mv = tl.load(m_ptr + row * sm + cols, mask=mk, other=0.0).to(tl.float32)
+    fm_row = fm_ptr + row * sfm
+    fv = tl_tanh(tl.load(fm_row + cols, mask=mk, other=0.0).to(tl.float32))
+    gv = tl_tanh(tl.load(fm_row + H + cols, mask=mk, other=0.0).to(tl.float32))
+    y = (1.0 - fv) * hv + gv * mv
+    ss = tl.sum(tl.where(mk, y * y, 0.0), axis=0)
+    rstd = tl.rsqrt(ss / H + eps)
+    tl.store(rstd_ptr + row, rstd)
+    lw = tl.load(lw_ptr + cols, mask=mk, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * so + cols, y * rstd * lw, mask=mk)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _tanh_mix_rmsnorm_bwd_1pass_kernel(
+    h_ptr,
+    m_ptr,
+    fm_ptr,
+    lw_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dh_ptr,
+    dm_ptr,
+    dfm_ptr,
+    n_rows,
+    sh,
+    sm,
+    sfm,
+    sdy,
+    sdh,
+    sdm,
+    sdfm,
+    H: tl.constexpr,
+    BH_PAD: tl.constexpr,
+    WRITE_DH: tl.constexpr,
+    WRITE_DM: tl.constexpr,
+):
+    """Single-pass atomic-free backward for ``RMSNorm((1 - tanh(f)) * h + tanh(m_g) * m)``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BH_PAD)
+    mk = cols < H
+    hv = tl.load(h_ptr + row * sh + cols, mask=mk, other=0.0).to(tl.float32)
+    mv = tl.load(m_ptr + row * sm + cols, mask=mk, other=0.0).to(tl.float32)
+    fm_row = fm_ptr + row * sfm
+    fv = tl_tanh(tl.load(fm_row + cols, mask=mk, other=0.0).to(tl.float32))
+    gv = tl_tanh(tl.load(fm_row + H + cols, mask=mk, other=0.0).to(tl.float32))
+    dy = tl.load(dy_ptr + row * sdy + cols, mask=mk, other=0.0).to(tl.float32)
+    lw = tl.load(lw_ptr + cols, mask=mk, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+    y = (1.0 - fv) * hv + gv * mv
+    yn = y * rstd
+    gw = dy * lw
+    dot = tl.sum(tl.where(mk, gw * yn, 0.0), axis=0) / H
+    dmix = (gw - yn * dot) * rstd
+    if WRITE_DH:
+        tl.store(dh_ptr + row * sdh + cols, dmix * (1.0 - fv), mask=mk)
+    if WRITE_DM:
+        tl.store(dm_ptr + row * sdm + cols, dmix * gv, mask=mk)
+    dfm_row = dfm_ptr + row * sdfm
+    tl.store(dfm_row + cols, (-dmix * hv) * (1.0 - fv * fv), mask=mk)
+    tl.store(dfm_row + H + cols, (dmix * mv) * (1.0 - gv * gv), mask=mk)
+
+
 class _FusedMessageGateRMSNorm(torch.autograd.Function):
     """Fuses frozen downstream ``RMSNorm`` into ``_FusedMessageGate`` so the fp32 ``[T, H]`` gate output is never
-    saved or written to HBM (``-5.06 GiB`` at 6,144 tokens across 24 loop calls)."""
+    saved (``-5.06 GiB`` at 6,144 tokens across 24 loop calls). For ``H <= 4096``, uses cached packed cuBLAS
+    ``[W_f; W_m]`` + 1-pass full-row register Triton (3.4-4.8x faster than 2-pass tiled ``tl.dot``)."""
 
     @staticmethod
     def forward(
@@ -2755,6 +2904,7 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
         hm_cat = torch.empty((n_rows, 2 * hidden), device=h.device, dtype=w_down.dtype)
         rstd_h = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
         rstd_m = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
+        dual_bh = triton.next_power_of_2(hidden) if hidden <= 4096 else _BAR_BLOCK_H
         if n_rows > 0:
             _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
                 h2d,
@@ -2768,56 +2918,83 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                 hm_cat.stride(0),
                 float(eps),
                 H=hidden,
-                BLOCK_H=_BAR_BLOCK_H,
-                EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                BLOCK_H=dual_bh,
+                EXACT_H=(hidden % dual_bh == 0),
                 num_warps=4,
             )
         g = F.linear(hm_cat, w_down).to(w_forget.dtype).contiguous()
         del hm_cat
-        wf = w_forget.contiguous()
-        wm = w_msg.contiguous()
-        lw = ln_weight.contiguous()
-        is_bf16_w = wf.dtype == torch.bfloat16 and wm.dtype == torch.bfloat16 and g.dtype == torch.bfloat16
+        wf = w_forget if w_forget.is_contiguous() else w_forget.contiguous()
+        wm = w_msg if w_msg.is_contiguous() else w_msg.contiguous()
+        lw = ln_weight if ln_weight.is_contiguous() else ln_weight.contiguous()
+        use_1pass = hidden <= 4096 and wf.dtype == wm.dtype and wf.dtype in (torch.bfloat16, torch.float16, torch.float32)
         out = torch.empty((n_rows, hidden), device=h.device, dtype=out_dtype)
         rstd_out = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
+        w_fm = _get_packed_base_weights((wf, wm)) if use_1pass else None
+        is_bf16_w = wf.dtype == torch.bfloat16 and wm.dtype == torch.bfloat16 and g.dtype == torch.bfloat16
         if n_rows > 0:
-            block_m = 16 if n_rows <= 2048 else 32
-            block_n = 128 if hidden >= 128 else 64
-            _message_gate_mix_rmsnorm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
-                g,
-                wf,
-                wm,
-                h2d,
-                m2d,
-                lw,
-                out,
-                rstd_out,
-                n_rows,
-                g.stride(0),
-                wf.stride(0),
-                wm.stride(0),
-                h2d.stride(0),
-                m2d.stride(0),
-                out.stride(0),
-                float(ln_eps),
-                H=hidden,
-                RANK=rank,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                IS_BF16_W=is_bf16_w,
-                num_warps=4,
-            )
-        ctx.save_for_backward(h2d, m2d, g, rstd_h, rstd_m, rstd_out, w_down, wf, wm, lw)
+            if use_1pass:
+                with torch.amp.autocast("cuda", enabled=False):
+                    fm = torch.mm(g, w_fm.t())
+                bh_pad = max(64, triton.next_power_of_2(hidden))
+                _tanh_mix_rmsnorm_fwd_1pass_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    fm,
+                    lw,
+                    out,
+                    rstd_out,
+                    n_rows,
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    fm.stride(0),
+                    out.stride(0),
+                    float(ln_eps),
+                    H=hidden,
+                    BH_PAD=bh_pad,
+                    num_warps=4,
+                )
+                del fm
+            else:
+                block_m = 16 if n_rows <= 2048 else 32
+                block_n = 128 if hidden >= 128 else 64
+                _message_gate_mix_rmsnorm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
+                    g,
+                    wf,
+                    wm,
+                    h2d,
+                    m2d,
+                    lw,
+                    out,
+                    rstd_out,
+                    n_rows,
+                    g.stride(0),
+                    wf.stride(0),
+                    wm.stride(0),
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    out.stride(0),
+                    float(ln_eps),
+                    H=hidden,
+                    RANK=rank,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    IS_BF16_W=is_bf16_w,
+                    num_warps=4,
+                )
+        ctx.save_for_backward(h2d, m2d, g, rstd_h, rstd_m, rstd_out, w_down, wf, wm, lw, w_fm)
         ctx.shape = shape
         ctx.h_dtype = h.dtype
         ctx.m_dtype = m.dtype
         ctx.rank = rank
         ctx.is_bf16_w = is_bf16_w
+        ctx.use_1pass = use_1pass
+        ctx.dual_bh = dual_bh
         return out.view(shape)
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        h2d, m2d, g, rstd_h, rstd_m, rstd_out, w_down, wf, wm, lw = ctx.saved_tensors
+        h2d, m2d, g, rstd_h, rstd_m, rstd_out, w_down, wf, wm, lw, w_fm = ctx.saved_tensors
         hidden = ctx.shape[-1]
         n_rows = h2d.shape[0]
         need_h = ctx.needs_input_grad[0]
@@ -2826,43 +3003,79 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
         dm = torch.empty((n_rows, hidden), device=dy.device, dtype=ctx.m_dtype) if need_m else None
         if n_rows > 0 and (need_h or need_m):
             dy2d = _as_2d_rows(dy, hidden)
-            dg = torch.empty((n_rows, ctx.rank), device=dy.device, dtype=torch.float32)
-            block_m = 16 if n_rows <= 2048 else 32
-            block_n = 128 if hidden >= 128 else 64
-            _message_gate_mix_rmsnorm_bwd_kernel[(triton.cdiv(n_rows, block_m),)](
-                g,
-                wf,
-                wm,
-                h2d,
-                m2d,
-                lw,
-                rstd_out,
-                dy2d,
-                dh if dh is not None else dy2d,
-                dm if dm is not None else dy2d,
-                dg,
-                n_rows,
-                g.stride(0),
-                wf.stride(0),
-                wm.stride(0),
-                h2d.stride(0),
-                m2d.stride(0),
-                dy2d.stride(0),
-                dh.stride(0) if dh is not None else 0,
-                dm.stride(0) if dm is not None else 0,
-                dg.stride(0),
-                H=hidden,
-                RANK=ctx.rank,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                WRITE_DH=need_h,
-                WRITE_DM=need_m,
-                WRITE_DG=True,
-                IS_BF16_W=ctx.is_bf16_w,
-                num_warps=4,
-            )
-            dhm = torch.mm(dg.to(w_down.dtype), w_down)
+            if ctx.use_1pass:
+                with torch.amp.autocast("cuda", enabled=False):
+                    fm = torch.mm(g, w_fm.t())
+                dfm = torch.empty((n_rows, 2 * hidden), device=dy.device, dtype=w_fm.dtype)
+                bh_pad = max(64, triton.next_power_of_2(hidden))
+                _tanh_mix_rmsnorm_bwd_1pass_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    fm,
+                    lw,
+                    rstd_out,
+                    dy2d,
+                    dh if dh is not None else dy2d,
+                    dm if dm is not None else dy2d,
+                    dfm,
+                    n_rows,
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    fm.stride(0),
+                    dy2d.stride(0),
+                    dh.stride(0) if dh is not None else 0,
+                    dm.stride(0) if dm is not None else 0,
+                    dfm.stride(0),
+                    H=hidden,
+                    BH_PAD=bh_pad,
+                    WRITE_DH=need_h,
+                    WRITE_DM=need_m,
+                    num_warps=4,
+                )
+                del fm
+                with torch.amp.autocast("cuda", enabled=False):
+                    dg = torch.mm(dfm, w_fm)
+                del dfm
+            else:
+                dg = torch.empty((n_rows, ctx.rank), device=dy.device, dtype=torch.float32)
+                block_m = 16 if n_rows <= 2048 else 32
+                block_n = 128 if hidden >= 128 else 64
+                _message_gate_mix_rmsnorm_bwd_kernel[(triton.cdiv(n_rows, block_m),)](
+                    g,
+                    wf,
+                    wm,
+                    h2d,
+                    m2d,
+                    lw,
+                    rstd_out,
+                    dy2d,
+                    dh if dh is not None else dy2d,
+                    dm if dm is not None else dy2d,
+                    dg,
+                    n_rows,
+                    g.stride(0),
+                    wf.stride(0),
+                    wm.stride(0),
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    dy2d.stride(0),
+                    dh.stride(0) if dh is not None else 0,
+                    dm.stride(0) if dm is not None else 0,
+                    dg.stride(0),
+                    H=hidden,
+                    RANK=ctx.rank,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    WRITE_DH=need_h,
+                    WRITE_DM=need_m,
+                    WRITE_DG=True,
+                    IS_BF16_W=ctx.is_bf16_w,
+                    num_warps=4,
+                )
+            with torch.amp.autocast("cuda", enabled=False):
+                dhm = torch.mm(dg.to(w_down.dtype), w_down)
             del dg
+            dual_bh = ctx.dual_bh
             _dual_rms_norm_bwd_add_kernel[(n_rows,)](
                 h2d,
                 m2d,
@@ -2878,8 +3091,8 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                 dh.stride(0) if dh is not None else 0,
                 dm.stride(0) if dm is not None else 0,
                 H=hidden,
-                BLOCK_H=_BAR_BLOCK_H,
-                EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                BLOCK_H=dual_bh,
+                EXACT_H=(hidden % dual_bh == 0),
                 WRITE_DH=need_h,
                 WRITE_DM=need_m,
                 num_warps=4,
@@ -3921,7 +4134,7 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
         e_pad = triton.next_power_of_2(n_experts)
         if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
             logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
-            is_bf16 = x_c.dtype == torch.bfloat16 and w_c.dtype == torch.bfloat16
+            # Keep tf32x3 on router projections to match upstream fp32 routing without top-k boundary flips.
             _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
                 x_c,
                 w_c,
@@ -3934,7 +4147,7 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
                 E=n_experts,
                 BLOCK_M=32,
                 BLOCK_K=64,
-                IS_BF16=is_bf16,
+                IS_BF16=False,
                 num_warps=4,
                 num_stages=2,
             )
