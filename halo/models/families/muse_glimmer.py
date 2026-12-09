@@ -646,6 +646,32 @@ def _model_forward(upstream):
     return forward
 
 
+_UNIFORM_VARLEN_KEYS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
+
+
+def _is_uniform_unpacked_cu_seqlens(batch_size: int, seq_len: int, kwargs: dict) -> bool:
+    """True when ``cu_seq_lens_{q,k}`` and ``max_length_{q,k}`` describe ``batch_size`` full unpadded rows of ``seq_len``."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if cu_q is None and cu_k is None and max_q is None and max_k is None:
+        return False
+    if (
+        not isinstance(cu_q, torch.Tensor)
+        or not isinstance(cu_k, torch.Tensor)
+        or cu_q.ndim != 1
+        or cu_k.ndim != 1
+        or cu_q.shape != (batch_size + 1,)
+        or cu_k.shape != (batch_size + 1,)
+        or max_q != seq_len
+        or max_k != seq_len
+    ):
+        return False
+    expected = torch.arange(0, (batch_size + 1) * seq_len, seq_len, device=cu_q.device, dtype=cu_q.dtype)
+    return bool(torch.equal(cu_q, expected) and torch.equal(cu_k, expected))
+
+
 def _can_use_fused_head_ce(
     model: nn.Module,
     hidden_states: torch.Tensor,
@@ -760,7 +786,23 @@ def _for_conditional_generation_forward(upstream):
             if all_ones_mask:
                 eff_attn_mask = None
 
-        cg_extra_kwargs = {k: v for k, v in kwargs.items() if k != "mm_encoder_outputs"}
+        eff_kwargs = kwargs
+        if (
+            eff_attn_mask is None
+            and input_ids is not None
+            and input_ids.ndim == 2
+            and (
+                position_ids is None
+                or position_ids.shape[-1] <= 1
+                or getattr(position_ids, _UNPACKED_ARANGE_ATTR, False)
+                or not bool((position_ids[:, 1:] <= position_ids[:, :-1]).any())
+            )
+            and _is_uniform_unpacked_cu_seqlens(input_ids.shape[0], input_ids.shape[1], kwargs)
+            and not any(kwargs.get(k) is not None for k in _VARLEN_OR_PAGED_KEYS if k not in _UNIFORM_VARLEN_KEYS)
+        ):
+            eff_kwargs = {k: v for k, v in kwargs.items() if k not in _UNIFORM_VARLEN_KEYS}
+
+        cg_extra_kwargs = {k: v for k, v in eff_kwargs.items() if k != "mm_encoder_outputs"}
 
         def _cg_backbone_call(**call_kwargs):
             if defer_norm and lang is not None:
@@ -790,12 +832,12 @@ def _for_conditional_generation_forward(upstream):
                 image_grid_thw=image_grid_thw,
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
-                mm_encoder_outputs=kwargs.get("mm_encoder_outputs"),
+                mm_encoder_outputs=eff_kwargs.get("mm_encoder_outputs"),
                 cache=cache,
                 use_cache=use_cache,
                 defer_norm=defer_norm,
                 all_ones_mask=all_ones_mask,
-                kwargs=kwargs,
+                kwargs=eff_kwargs,
             )
             if graphed_hidden is not None:
                 outputs = muse_glimmer_modeling.MuseGlimmerModelOutputWithPast(last_hidden_state=graphed_hidden)
@@ -814,7 +856,7 @@ def _for_conditional_generation_forward(upstream):
                     cache=cache,
                     inputs_embeds=inputs_embeds,
                     use_cache=use_cache,
-                    **kwargs,
+                    **eff_kwargs,
                 )
                 norm_was_deferred = bool(defer_norm and getattr(lang, "_muse_defer_final_norm", False))
         except Exception:

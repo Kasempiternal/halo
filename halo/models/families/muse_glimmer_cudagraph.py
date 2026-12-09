@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 _CG_STATE_ATTR = "_halo_muse_glimmer_cg_state"
 _UNPACKED_ARANGE_ATTR = "_halo_unpacked_arange"
+_MAX_CG_TOKENS = 16384
 _HARMLESS_CG_KWARGS: dict[str, tuple[object, ...]] = {
     "return_dict": (True, None),
     "output_attentions": (False, None),
@@ -327,6 +328,7 @@ def maybe_run_graphed_muse_glimmer_backbone(
         or input_ids is None
         or not input_ids.is_cuda
         or input_ids.ndim != 2
+        or input_ids.numel() > _MAX_CG_TOKENS
         or (attention_mask is not None and attention_mask.ndim != 2)
         or inputs_embeds is not None
         or pixel_values is not None

@@ -586,6 +586,21 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
     safe, params, has_drop = muse_cg._backbone_is_graph_safe(m_drop)
     assert safe is False and params == [] and has_drop is False
 
+    # Uniform unpacked cu_seq_lens detection accepts exact [0, S, ..., B*S] and rejects packed/padded batches.
+    assert muse_glimmer_family._is_uniform_unpacked_cu_seqlens(
+        1, 1024, {"cu_seq_lens_q": torch.tensor([0, 1024]), "cu_seq_lens_k": torch.tensor([0, 1024]), "max_length_q": 1024, "max_length_k": 1024}
+    )
+    assert muse_glimmer_family._is_uniform_unpacked_cu_seqlens(
+        2, 1024, {"cu_seq_lens_q": torch.tensor([0, 1024, 2048]), "cu_seq_lens_k": torch.tensor([0, 1024, 2048]), "max_length_q": 1024, "max_length_k": 1024}
+    )
+    assert not muse_glimmer_family._is_uniform_unpacked_cu_seqlens(
+        1, 1024, {"cu_seq_lens_q": torch.tensor([0, 400, 1024]), "cu_seq_lens_k": torch.tensor([0, 400, 1024]), "max_length_q": 624, "max_length_k": 624}
+    )
+    assert not muse_glimmer_family._is_uniform_unpacked_cu_seqlens(
+        2, 1024, {"cu_seq_lens_q": torch.tensor([0, 1024, 1800]), "cu_seq_lens_k": torch.tensor([0, 1024, 1800]), "max_length_q": 1024, "max_length_k": 1024}
+    )
+    assert not muse_glimmer_family._is_uniform_unpacked_cu_seqlens(1, 1024, {})
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
