@@ -356,6 +356,29 @@ def test_deterministic_mode_and_cuda_graph_edge_case_guards(monkeypatch):
     ink2_mod._release_cg_state(cg_state)
     assert not cg_state["entries"] and cg_state["pool"] is None
 
+    # Post-capture submodule hook invalidates replay.
+    h_late = m.norm.register_forward_hook(lambda _mod, _inp, out: out)
+    assert not entry.is_valid(m)
+    h_late.remove()
+    assert entry.is_valid(m)
+
+    # Real HF Inkling2LoopTextModel wrapped in PEFT get_peft_model must snapshot cleanly without raising PeftAdapterMixin ValueError.
+    real_base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    real_peft = get_peft_model(
+        real_base,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=r".*self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear"),
+    )
+    text_mod = real_peft.base_model.model.model
+    real_peft_mods = ink2_mod._collect_peft_modules(text_mod)
+    assert real_peft_mods
+    assert all(not isinstance(mod, type(text_mod)) for mod in real_peft_mods)
+    snap0 = ink2_mod._peft_state_snapshot(real_peft_mods)
+    assert len(snap0) == len(real_peft_mods)
+    with real_peft.disable_adapter():
+        snap_disabled = ink2_mod._peft_state_snapshot(real_peft_mods)
+        assert snap_disabled != snap0
+    assert ink2_mod._peft_state_snapshot(real_peft_mods) == snap0
+
 
 def test_message_gate_guard_refuses_peft_wrapped_projections():
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])

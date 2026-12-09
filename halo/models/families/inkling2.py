@@ -1054,7 +1054,7 @@ def _collect_peft_modules(root: nn.Module) -> tuple[nn.Module, ...]:
     return tuple(
         sub
         for sub in root.modules()
-        if hasattr(sub, "active_adapters") or hasattr(sub, "disable_adapters") or hasattr(sub, "merged")
+        if hasattr(sub, "merged") and isinstance(getattr(sub, "disable_adapters", None), bool)
     )
 
 
@@ -1188,6 +1188,12 @@ class _CUDAGraphEntry:
         ):
             return False
         if sum(1 for p in text_model.parameters() if p.requires_grad) != len(self.trainable):
+            return False
+        embed_mod = getattr(text_model, "embed_tokens", None)
+        if any(
+            _has_disallowed_module_hooks(sub, allow_embed_input_grad_hook=(sub is embed_mod))
+            for sub in text_model.modules()
+        ):
             return False
         return _peft_state_snapshot(self.peft_modules) == self.peft_state
 
@@ -1450,7 +1456,8 @@ def _text_model_forward(upstream):
         else:
             valid_kv_2d = None
 
-        any_gc = any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
+        layer_gc_key = tuple(bool(getattr(layer, "gradient_checkpointing", False)) for layer in self.layers)
+        any_gc = any(layer_gc_key)
         emb_hooks = getattr(self.embed_tokens, "_forward_hooks", None)
         has_peft_req_grad_hook = bool(emb_hooks) and any(
             getattr(hk, "__name__", "") in _EMBED_INPUT_GRAD_HOOK_NAMES for hk in emb_hooks.values()
@@ -1508,7 +1515,7 @@ def _text_model_forward(upstream):
             cg_pos_no_restart,
             dtype,
             device,
-            any_gc,
+            layer_gc_key,
             autocast_enabled,
             autocast_dtype,
         )
@@ -1769,6 +1776,7 @@ def _text_model_forward(upstream):
                         orig_grads = [p.grad for p in trainable]
                         h_cap = g_fwd = g_bwd = s_grad_flat = s_grads = None
                         s_ids = s_emb = s_vk = s_pos = s_dh = None
+                        captured_entry: _CUDAGraphEntry | None = None
                         try:
                             # Collect lingering step-1 AccumulateGrad nodes and return default-stream blocks before capture.
                             gc.collect()
@@ -1839,11 +1847,9 @@ def _text_model_forward(upstream):
                                 h_cap.backward(s_dh)
                             s_out = h_cap.detach()
                             h_cap = None
-                            for p, og in zip(trainable, orig_grads, strict=True):
-                                p.grad = og
                             torch.cuda.synchronize(device)
                             peft_modules = _collect_peft_modules(self)
-                            entry = _CUDAGraphEntry(
+                            captured_entry = _CUDAGraphEntry(
                                 cg_key,
                                 pool,
                                 g_fwd,
@@ -1861,33 +1867,31 @@ def _text_model_forward(upstream):
                                 peft_modules=peft_modules,
                                 peft_state=_peft_state_snapshot(peft_modules),
                             )
-                            entries[cg_key] = entry
+                            entries[cg_key] = captured_entry
                             logger.info(
                                 f"Inkling2 CUDAGraph captured ({batch}x{seq_len}, embeds={cg_use_embeds}, "
                                 f"pad={valid_kv_2d is not None}, plain_pos={cg_pos_plain}, slots={len(entries)}, "
                                 f"res={torch.cuda.memory_reserved(device) / (1024**3):.2f} GiB)"
                             )
-                            final_h = _GraphedBackboneFn.apply(
-                                entry, input_ids, inputs_embeds, valid_kv_2d, position_ids, *trainable
-                            )
-                            return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=final_h, cache=None)
                         except (torch.OutOfMemoryError, RuntimeError) as exc:
-                            for p, og in zip(trainable, orig_grads, strict=True):
-                                p.grad = og
                             del h_cap, g_fwd, g_bwd, s_grad_flat, s_grads, s_ids, s_emb, s_vk, s_pos, s_dh
-                            if not entries:
-                                cg_state["pool"] = None
-                                cg_state["pool_tokens"] = None
-                            else:
-                                entries.clear()
-                                cg_state["pool"] = None
-                                cg_state["pool_tokens"] = None
+                            entries.clear()
+                            cg_state["pool"] = None
+                            cg_state["pool_tokens"] = None
                             cg_state["disabled"].add(cg_key)
                             torch.cuda.empty_cache()
                             logger.info(
                                 f"Inkling2 CUDAGraph fallback to eager for {batch}x{seq_len}: "
                                 f"{type(exc).__name__}: {exc}"
                             )
+                        finally:
+                            for p, og in zip(trainable, orig_grads, strict=True):
+                                p.grad = og
+                        if captured_entry is not None:
+                            final_h = _GraphedBackboneFn.apply(
+                                captured_entry, input_ids, inputs_embeds, valid_kv_2d, position_ids, *trainable
+                            )
+                            return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=final_h, cache=None)
                     else:
                         cg_state["disabled"].add(cg_key)
         else:
