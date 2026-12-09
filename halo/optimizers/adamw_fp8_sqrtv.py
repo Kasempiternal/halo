@@ -304,7 +304,7 @@ def fp8_sqrtv_enabled(device: torch.device, override: bool | None = None) -> boo
         return override
     if not is_sm90_or_newer(device):
         return False
-    return env_flag("HALO_ADAMW_FP8_SQRTV", default=True)
+    return env_flag("HALO_ADAMW_FP8_SQRTV", default=False)
 
 
 _FP8_EXCLUDED_SEGMENTS = frozenset({"shared", "head", "router", "gate"})

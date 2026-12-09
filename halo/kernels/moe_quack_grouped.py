@@ -405,7 +405,7 @@ def quack_dense_linear_zero_memset(x: torch.Tensor, weight: torch.Tensor) -> tor
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and weight.ndim == 2
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
     ):
         return F.linear(x, weight)
@@ -452,7 +452,7 @@ def quack_dense_matmul_nn(
         and b.dtype == torch.bfloat16
         and a.ndim == 2
         and b.ndim == 2
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
     ):
         if add_in_place:
@@ -497,7 +497,7 @@ def quack_dense_wgrad_tn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         and b.dtype == torch.bfloat16
         and a.ndim == 2
         and b.ndim == 2
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
     ):
         return torch.matmul(a.transpose(-2, -1), b)
@@ -551,7 +551,7 @@ def quack_dense_linear_autograd(x: torch.Tensor, weight: torch.Tensor) -> torch.
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and weight.ndim == 2
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
         and _load_quack() is not None
     ):
@@ -622,7 +622,7 @@ def quack_fused_qkv_linear(
         and w_q.dtype == torch.bfloat16
         and w_k.dtype == torch.bfloat16
         and (w_v is None or w_v.dtype == torch.bfloat16)
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
         and _load_quack() is not None
     ):
@@ -650,7 +650,7 @@ def can_use_quack_grouped_mm(a: torch.Tensor, b: torch.Tensor, *, transpose_a: b
         and a.dtype == torch.bfloat16
         and b.dtype == torch.bfloat16
         and _shape_wins_on_quack(a, b, transpose_a=transpose_a)
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
         and _load_quack() is not None
     )
@@ -847,7 +847,7 @@ def quack_sonic_gated_available() -> bool:
     """Whether SM90 SonicMoE fused ``gemm_gated``/``gemm_dgated`` is enabled and available on this GPU."""
     return (
         env_flag("HALO_QUACK_SONIC_GATED", False)
-        and env_flag("HALO_QUACK_GROUPED_MM", True)
+        and env_flag("HALO_QUACK_GROUPED_MM", False)
         and not torch.are_deterministic_algorithms_enabled()
         and _load_quack_sonic_modules() is not None
     )
@@ -1280,7 +1280,7 @@ def quack_grouped_mm_with_l2_sq(
 
 def warm_quack_attention_dense_kernels(device: torch.device, dtype: torch.dtype) -> None:
     """Pre-compile the zero-memset SM90 dense GEMM variants used by Gemma-4 Q/K/V/O attention projections."""
-    if device.type != "cuda" or dtype != torch.bfloat16 or not env_flag("HALO_QUACK_GROUPED_MM", True):
+    if device.type != "cuda" or dtype != torch.bfloat16 or not env_flag("HALO_QUACK_GROUPED_MM", False):
         return
     loaded = _load_quack()
     if loaded is None or loaded[5] is None:
@@ -1399,7 +1399,7 @@ def warm_quack_grouped_mm_kernels(
     num_experts: int, hidden: int, width: int, device: torch.device, dtype: torch.dtype
 ) -> None:
     """Pre-compile all pinned Hopper SM90 CuTe DSL grouped and zero-memset Dense MLP GEMM variants at load time."""
-    if device.type != "cuda" or dtype != torch.bfloat16 or not env_flag("HALO_QUACK_GROUPED_MM", True):
+    if device.type != "cuda" or dtype != torch.bfloat16 or not env_flag("HALO_QUACK_GROUPED_MM", False):
         return
     loaded = _load_quack()
     if loaded is None:

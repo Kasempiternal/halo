@@ -206,7 +206,7 @@ class DeepEPDispatcher:
             and ep_config.expert_start_idx is not None
             and ep_config.expert_end_idx is not None
             and ep_config.ep_buffer_backend != "legacy"
-            and env_flag("HALO_EP8_ALLGATHER", True)
+            and env_flag("HALO_EP8_ALLGATHER", False)
         ):
             self.backend = EPAllGatherBackend(self, ep_config)
             return
