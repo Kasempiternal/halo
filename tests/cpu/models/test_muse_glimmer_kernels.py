@@ -568,6 +568,15 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
         muse_cg._uses_non_reentrant_checkpoint(getattr(sub, "_gradient_checkpointing_func", None)) for sub in gc_mods
     )
 
+    # PEFT snapshot handles both PreTrainedModel callable active_adapters() and LoraLayer list attributes.
+    peft_tm = get_peft_model(
+        tm_gc, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=["q_proj", "k_proj"])
+    )
+    peft_mods = muse_cg._collect_peft_modules(peft_tm.base_model.model)
+    assert len(peft_mods) >= 2
+    snap = muse_cg._peft_state_snapshot(peft_mods)
+    assert all(disabled is False and active == ("default",) and merged is False for disabled, active, merged in snap)
+
     m_drop = _FakeModel()
     m_drop.model.language_model.drop = nn.Dropout(0.05)
     m_drop.model.language_model.layers[0].gradient_checkpointing = True

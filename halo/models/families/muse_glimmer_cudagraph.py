@@ -6,8 +6,10 @@ accumulation, ``set_to_none=True``, ``eval()``/``no_grad()``, multi-forward safe
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import os
+import warnings
 import weakref
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -60,19 +62,18 @@ def _collect_peft_modules(lm: nn.Module) -> tuple[nn.Module, ...]:
     return tuple(
         sub
         for sub in lm.modules()
-        if hasattr(sub, "active_adapters") or hasattr(sub, "disable_adapters") or hasattr(sub, "merged")
+        if hasattr(sub, "merged") and isinstance(getattr(sub, "disable_adapters", None), bool)
     )
 
 
 def _peft_state_snapshot(peft_modules: tuple[nn.Module, ...]) -> tuple[tuple[bool, tuple, bool], ...]:
-    return tuple(
-        (
-            bool(getattr(m, "disable_adapters", False)),
-            tuple(getattr(m, "active_adapters", ()) or ()),
-            bool(getattr(m, "merged", False)),
-        )
-        for m in peft_modules
-    )
+    snap: list[tuple[bool, tuple, bool]] = []
+    for m in peft_modules:
+        active = getattr(m, "active_adapters", ())
+        if callable(active):
+            active = active()
+        snap.append((bool(getattr(m, "disable_adapters", False)), tuple(active or ()), bool(getattr(m, "merged", False))))
+    return tuple(snap)
 
 
 def _language_model(model: nn.Module) -> nn.Module | None:
@@ -415,20 +416,31 @@ def maybe_run_graphed_muse_glimmer_backbone(
     bwd_graph = torch.cuda.CUDAGraph()
 
     try:
+        # Clear any dead cyclic autograd graphs from Step 0 before warming AccumulateGrad on capture_stream.
+        gc.collect()
         # Warm up AccumulateGrad nodes & cuBLAS handles on capture_stream before entering capture.
         # Keep preserve_rng_state=True when dropout is present (verified bit-exact with use_reentrant=False).
-        with (
-            torch.cuda.stream(state.capture_stream),
-            nullcontext() if has_dropout else _checkpoint_preserve_rng_false(lm),
-        ):
-            for p, sg in zip(trainable, s_grads, strict=True):
-                p.grad = sg
-            w_out = backbone_call(input_ids=s_input_ids, attention_mask=None, position_ids=s_position_ids)
-            w_h = w_out.last_hidden_state
-            w_dh = torch.zeros_like(w_h)
-            w_h.backward(w_dh)
-            del w_out, w_h, w_dh
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            with (
+                torch.cuda.stream(state.capture_stream),
+                nullcontext() if has_dropout else _checkpoint_preserve_rng_false(lm),
+            ):
+                for p, sg in zip(trainable, s_grads, strict=True):
+                    p.grad = sg
+                w_out = backbone_call(input_ids=s_input_ids, attention_mask=None, position_ids=s_position_ids)
+                w_h = w_out.last_hidden_state
+                w_dh = torch.zeros_like(w_h)
+                w_h.backward(w_dh)
+                del w_out, w_h, w_dh
         torch.cuda.synchronize(device)
+        if any("AccumulateGrad node's stream does not match" in str(w.message) for w in caught):
+            logger.warning(
+                "Muse Glimmer CUDA Graph capture skipped for %s (live default-stream AccumulateGrad); falling back to eager.",
+                key,
+            )
+            state.failed_keys.add(key)
+            return None
 
         with (
             torch.cuda.stream(state.capture_stream),
