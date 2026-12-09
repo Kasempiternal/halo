@@ -5,10 +5,11 @@ accumulation, ``set_to_none=True``, ``eval()``/``no_grad()``, multi-forward safe
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 
 import torch
@@ -25,6 +26,10 @@ _HARMLESS_CG_KWARGS: dict[str, tuple[object, ...]] = {
     "output_attentions": (False, None),
     "output_hidden_states": (False, None),
     "cache_position": (None,),
+    "skip_logits": (True, False, None),
+    "return_token_accuracy": (True, False, None),
+    "use_token_scaling": (False, None),
+    "mm_encoder_outputs": (None,),
 }
 
 
@@ -74,18 +79,32 @@ def _language_model(model: nn.Module) -> nn.Module | None:
     return getattr(inner, "language_model", inner)
 
 
-def _backbone_is_graph_safe(model: nn.Module) -> tuple[bool, list[nn.Parameter]]:
-    """Verify single-GPU, plain-parameter, zero-dropout, hook-free Muse Glimmer text backbone."""
+def _uses_non_reentrant_checkpoint(fn: object) -> bool:
+    """True when a gradient-checkpointing callable explicitly binds ``use_reentrant=False``."""
+    if isinstance(fn, functools.partial):
+        if fn.keywords and fn.keywords.get("use_reentrant") is False:
+            return True
+        return _uses_non_reentrant_checkpoint(fn.func)
+    return False
+
+
+def _backbone_is_graph_safe(model: nn.Module) -> tuple[bool, list[nn.Parameter], bool]:
+    """Verify single-GPU, plain-parameter, hook-free Muse Glimmer text backbone.
+
+    Returns ``(safe, trainable_params, has_dropout)``. When ``has_dropout`` is ``True`` (e.g. LoRA dropout), capture
+    is permitted only when every checkpointed module uses ``use_reentrant=False`` so PyTorch's native Philox RNG
+    offset preservation keeps ``preserve_rng_state=True`` bit-exact across CUDA Graph replays.
+    """
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        return False, []
+        return False, [], False
     lm = _language_model(model)
     if lm is None or not hasattr(lm, "layers"):
-        return False, []
+        return False, [], False
     if _has_disallowed_module_hooks(model.model) or _has_disallowed_module_hooks(lm):
-        return False, []
+        return False, [], False
     cfg = getattr(lm, "config", None)
     if float(getattr(cfg, "attention_dropout", 0.0) or 0.0) > 0.0:
-        return False, []
+        return False, [], False
 
     allowed_embed_mods: set[nn.Module] = set()
     embed_tokens = getattr(lm, "embed_tokens", None)
@@ -98,22 +117,31 @@ def _backbone_is_graph_safe(model: nn.Module) -> tuple[bool, list[nn.Parameter]]
             if isinstance(emb, nn.Module):
                 allowed_embed_mods.add(emb)
 
+    has_dropout = False
+    has_reentrant_gc = False
     for sub in lm.modules():
         if _has_disallowed_module_hooks(sub, allow_embed_input_grad_hook=(sub in allowed_embed_mods)):
-            return False, []
+            return False, [], False
         if isinstance(sub, nn.Dropout) and float(getattr(sub, "p", 0.0)) > 0.0:
-            return False, []
+            has_dropout = True
+        if getattr(sub, "gradient_checkpointing", False):
+            gc_fn = getattr(sub, "_gradient_checkpointing_func", None)
+            if not _uses_non_reentrant_checkpoint(gc_fn):
+                has_reentrant_gc = True
+
+    if has_dropout and has_reentrant_gc:
+        return False, [], False
 
     trainable: list[nn.Parameter] = []
     for p in lm.parameters():
         if not p.requires_grad:
             continue
         if type(p) is not nn.Parameter or not p.is_cuda or _param_has_hooks(p):
-            return False, []
+            return False, [], False
         trainable.append(p)
     if not trainable:
-        return False, []
-    return True, trainable
+        return False, [], False
+    return True, trainable, has_dropout
 
 
 @contextmanager
@@ -346,7 +374,7 @@ def maybe_run_graphed_muse_glimmer_backbone(
         state.warmed_keys.add(key)
         return None
 
-    safe, trainable = _backbone_is_graph_safe(model)
+    safe, trainable, has_dropout = _backbone_is_graph_safe(model)
     if not safe:
         state.release()
         state.failed_keys.add(key)
@@ -376,7 +404,11 @@ def maybe_run_graphed_muse_glimmer_backbone(
 
     try:
         # Warm up AccumulateGrad nodes & cuBLAS handles on capture_stream before entering capture.
-        with torch.cuda.stream(state.capture_stream), _checkpoint_preserve_rng_false(lm):
+        # Keep preserve_rng_state=True when dropout is present (verified bit-exact with use_reentrant=False).
+        with (
+            torch.cuda.stream(state.capture_stream),
+            nullcontext() if has_dropout else _checkpoint_preserve_rng_false(lm),
+        ):
             for p, sg in zip(trainable, s_grads, strict=True):
                 p.grad = sg
             w_out = backbone_call(input_ids=s_input_ids, attention_mask=None, position_ids=s_position_ids)
@@ -386,7 +418,10 @@ def maybe_run_graphed_muse_glimmer_backbone(
             del w_out, w_h, w_dh
         torch.cuda.synchronize(device)
 
-        with torch.cuda.stream(state.capture_stream), _checkpoint_preserve_rng_false(lm):
+        with (
+            torch.cuda.stream(state.capture_stream),
+            nullcontext() if has_dropout else _checkpoint_preserve_rng_false(lm),
+        ):
             for p, sg in zip(trainable, s_grads, strict=True):
                 p.grad = sg
             with torch.cuda.graph(fwd_graph, pool=pool, stream=state.capture_stream):
@@ -396,6 +431,7 @@ def maybe_run_graphed_muse_glimmer_backbone(
             with torch.cuda.graph(bwd_graph, pool=pool, stream=state.capture_stream):
                 torch._foreach_zero_(s_grads)
                 s_hidden.backward(s_d_hidden)
+            s_hidden = s_hidden.detach()
         torch.cuda.synchronize(device)
     except (torch.OutOfMemoryError, RuntimeError) as exc:
         logger.warning("Muse Glimmer CUDA Graph capture skipped for %s (%s); falling back to eager.", key, exc)
@@ -427,9 +463,10 @@ def maybe_run_graphed_muse_glimmer_backbone(
     )
     state.entry = entry
     logger.info(
-        "Captured Muse Glimmer 2-graph backbone CUDA Graph for shape=%s (defer_norm=%s, %d trainable params).",
+        "Captured Muse Glimmer 2-graph backbone CUDA Graph for shape=%s (defer_norm=%s, dropout=%s, %d trainable params).",
         tuple(input_ids.shape),
         defer_norm,
+        has_dropout,
         len(trainable),
     )
     return _GraphedBackboneFn.apply(entry.trainable[0], entry, input_ids, position_ids)

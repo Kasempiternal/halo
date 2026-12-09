@@ -12,6 +12,7 @@ import triton.language as tl
 from halo.kernels.muse_glimmer_cuda import (
     cuda_muse_glimmer_ops_enabled,
     get_muse_glimmer_cuda_ext,
+    is_mask_vec8_aligned,
     is_norm_vec8_bf16_aligned,
     is_vec8_bf16_aligned,
 )
@@ -664,6 +665,25 @@ def _masked_scale_add_kernel(dx_ptr, dxl_ptr, mask_ptr, n_elements, inv_keep, BL
     dxl = tl.load(dxl_ptr + off, mask=in_bounds, other=0.0, eviction_policy="evict_first").to(tl.float32)
     keep = tl.load(mask_ptr + off, mask=in_bounds, other=0, eviction_policy="evict_first") != 0
     tl.store(dx_ptr + off, tl.where(keep, dx + dxl * inv_keep, dx), mask=in_bounds, eviction_policy="evict_first")
+
+
+def _masked_scale_add_inplace(
+    dx: torch.Tensor, dx_lora: torch.Tensor, drop_mask: torch.Tensor, inv_keep: float
+) -> None:
+    ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+    if ext is not None and is_mask_vec8_aligned(dx, dx_lora, drop_mask):
+        ext.masked_scale_add_v8(dx, dx_lora, drop_mask, inv_keep)
+        return
+    n = dx.numel()
+    _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+        dx,
+        dx_lora,
+        drop_mask,
+        n,
+        inv_keep,
+        BLOCK=_ELEMWISE_BLOCK,
+        num_warps=_ELEMWISE_WARPS,
+    )
 
 
 def _rmsnorm_bwd_fused(
@@ -1491,16 +1511,7 @@ class _FusedLoRALinearFunction(torch.autograd.Function):
             dx = torch.mm(do2d, weight)
             if ctx.dropout_p > 0.0:
                 dx_lora = torch.mm(d_mid, lora_a)
-                n = dx.numel()
-                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                    dx,
-                    dx_lora,
-                    drop_mask,
-                    n,
-                    1.0 / (1.0 - ctx.dropout_p),
-                    BLOCK=_ELEMWISE_BLOCK,
-                    num_warps=_ELEMWISE_WARPS,
-                )
+                _masked_scale_add_inplace(dx, dx_lora, drop_mask, 1.0 / (1.0 - ctx.dropout_p))
             else:
                 dx.addmm_(d_mid, lora_a, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
@@ -1565,16 +1576,7 @@ class _FusedSharedLoRA2Function(torch.autograd.Function):
             dx.addmm_(do1_2d, w1, beta=1.0, alpha=1.0)
             if ctx.dropout_p > 0.0:
                 dx_lora = torch.mm(dm_all, a_cat)
-                n = dx.numel()
-                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                    dx,
-                    dx_lora,
-                    drop_mask,
-                    n,
-                    1.0 / (1.0 - ctx.dropout_p),
-                    BLOCK=_ELEMWISE_BLOCK,
-                    num_warps=_ELEMWISE_WARPS,
-                )
+                _masked_scale_add_inplace(dx, dx_lora, drop_mask, 1.0 / (1.0 - ctx.dropout_p))
             else:
                 dx.addmm_(dm_all, a_cat, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
@@ -1650,16 +1652,7 @@ class _FusedSharedLoRA3Function(torch.autograd.Function):
             dx.addmm_(do2_2d, w2, beta=1.0, alpha=1.0)
             if ctx.dropout_p > 0.0:
                 dx_lora = torch.mm(dm_all, a_cat)
-                n = dx.numel()
-                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                    dx,
-                    dx_lora,
-                    drop_mask,
-                    n,
-                    1.0 / (1.0 - ctx.dropout_p),
-                    BLOCK=_ELEMWISE_BLOCK,
-                    num_warps=_ELEMWISE_WARPS,
-                )
+                _masked_scale_add_inplace(dx, dx_lora, drop_mask, 1.0 / (1.0 - ctx.dropout_p))
             else:
                 dx.addmm_(dm_all, a_cat, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
@@ -1738,16 +1731,7 @@ class _FusedSharedLoRA3PlusLinearFunction(torch.autograd.Function):
             dx.addmm_(do3_2d, w3, beta=1.0, alpha=1.0)
             if ctx.dropout_p > 0.0:
                 dx_lora = torch.mm(dm_all, a_cat)
-                n = dx.numel()
-                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                    dx,
-                    dx_lora,
-                    drop_mask,
-                    n,
-                    1.0 / (1.0 - ctx.dropout_p),
-                    BLOCK=_ELEMWISE_BLOCK,
-                    num_warps=_ELEMWISE_WARPS,
-                )
+                _masked_scale_add_inplace(dx, dx_lora, drop_mask, 1.0 / (1.0 - ctx.dropout_p))
             else:
                 dx.addmm_(dm_all, a_cat, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)
@@ -1852,16 +1836,7 @@ class _FusedSharedLoRA4Function(torch.autograd.Function):
             dx.addmm_(do3_2d, w3, beta=1.0, alpha=1.0)
             if ctx.dropout_p > 0.0:
                 dx_lora = torch.mm(dm_all, a_cat)
-                n = dx.numel()
-                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                    dx,
-                    dx_lora,
-                    drop_mask,
-                    n,
-                    1.0 / (1.0 - ctx.dropout_p),
-                    BLOCK=_ELEMWISE_BLOCK,
-                    num_warps=_ELEMWISE_WARPS,
-                )
+                _masked_scale_add_inplace(dx, dx_lora, drop_mask, 1.0 / (1.0 - ctx.dropout_p))
             else:
                 dx.addmm_(dm_all, a_cat, beta=1.0, alpha=1.0)
             dx = dx.view(ctx.shape)

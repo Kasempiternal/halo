@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """CPU contract tests for Muse Glimmer's fused kernels, masked softcapped head loss, compliance, and patch guards."""
 
+import functools
+
 import pytest
 import torch
 import torch.nn as nn
@@ -520,6 +522,40 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
 
     monkeypatch.setenv("HALO_MUSE_GLIMMER_CUDA_GRAPH", "0")
     assert muse_cg.muse_glimmer_cuda_graph_enabled() is False
+
+    # Dropout + non-reentrant checkpointing allowed (preserves RNG); dropout + reentrant checkpointing rejected.
+    assert muse_cg._uses_non_reentrant_checkpoint(functools.partial(lambda fn: fn, use_reentrant=False)) is True
+    assert muse_cg._uses_non_reentrant_checkpoint(functools.partial(lambda fn: fn, use_reentrant=True)) is False
+    assert muse_cg._uses_non_reentrant_checkpoint(lambda fn: fn) is False
+
+    cfg_gc = muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0.0],
+        sliding_window=16,
+    )
+    tm_gc = muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextModel(cfg_gc)
+    tm_gc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    gc_mods = [sub for sub in tm_gc.modules() if getattr(sub, "gradient_checkpointing", False)]
+    assert len(gc_mods) >= 2
+    assert all(
+        muse_cg._uses_non_reentrant_checkpoint(getattr(sub, "_gradient_checkpointing_func", None)) for sub in gc_mods
+    )
+
+    m_drop = _FakeModel()
+    m_drop.model.language_model.drop = nn.Dropout(0.05)
+    m_drop.model.language_model.layers[0].gradient_checkpointing = True
+    m_drop.model.language_model.layers[0]._gradient_checkpointing_func = functools.partial(
+        lambda fn: fn, use_reentrant=True
+    )
+    safe, params, has_drop = muse_cg._backbone_is_graph_safe(m_drop)
+    assert safe is False and params == [] and has_drop is False
 
 
 if __name__ == "__main__":

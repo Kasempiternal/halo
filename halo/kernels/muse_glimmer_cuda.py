@@ -35,6 +35,7 @@ void centered_rmsnorm_res_prenorm_bwd_dx_v8(
     torch::Tensor x, torch::Tensor res_mid, torch::Tensor w_post, torch::Tensor w_pre,
     torch::Tensor dres_skip, torch::Tensor dy, torch::Tensor rstd_post, torch::Tensor rstd_pre,
     torch::Tensor dx, torch::Tensor dres_mid, bool has_dres_skip, bool has_dy, bool write_dx, bool write_dres);
+void masked_scale_add_v8(torch::Tensor dx, torch::Tensor dxl, torch::Tensor mask, double inv_keep);
 """
 
 _CUDA_SRC = r"""
@@ -556,6 +557,36 @@ __global__ void __launch_bounds__(NORM_THREADS, 4) centered_rmsnorm_res_prenorm_
     }
 }
 
+__global__ void __launch_bounds__(256, 4) masked_scale_add_v8_kernel(
+    uint4* __restrict__ dx,
+    const uint4* __restrict__ dxl,
+    const uint64_t* __restrict__ mask,
+    int64_t n_vec,
+    float inv_keep
+) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = idx; i < n_vec; i += stride) {
+        uint64_t mv = __ldcs(&mask[i]);
+        if (mv == 0ULL) continue;
+        uint4 dxv = __ldcs(&dx[i]);
+        uint4 dlv = __ldcs(&dxl[i]);
+        __nv_bfloat162* dxb = reinterpret_cast<__nv_bfloat162*>(&dxv);
+        const __nv_bfloat162* dlb = reinterpret_cast<const __nv_bfloat162*>(&dlv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t m0 = (mv >> (16 * k)) & 0xffU;
+            uint32_t m1 = (mv >> (16 * k + 8)) & 0xffU;
+            float2 dxf = __bfloat1622float2(dxb[k]);
+            float2 dlf = __bfloat1622float2(dlb[k]);
+            float o0 = m0 ? (dxf.x + dlf.x * inv_keep) : dxf.x;
+            float o1 = m1 ? (dxf.y + dlf.y * inv_keep) : dxf.y;
+            dxb[k] = __floats2bfloat162_rn(o0, o1);
+        }
+        __stcs(&dx[i], dxv);
+    }
+}
+
 }  // namespace
 
 void swiglu_fwd_v8(torch::Tensor g, torch::Tensor u, torch::Tensor out) {
@@ -715,6 +746,19 @@ void centered_rmsnorm_res_prenorm_bwd_dx_v8(
         default: break;
     }
 }
+
+void masked_scale_add_v8(torch::Tensor dx, torch::Tensor dxl, torch::Tensor mask, double inv_keep) {
+    int64_t n_vec = dx.numel() >> 3;
+    if (n_vec <= 0) return;
+    int threads = 256;
+    int blocks = static_cast<int>(std::min<int64_t>((n_vec + threads - 1) / threads, 1056));
+    masked_scale_add_v8_kernel<<<blocks, threads, 0, c10::cuda::getCurrentCUDAStream().stream()>>>(
+        reinterpret_cast<uint4*>(dx.data_ptr()),
+        reinterpret_cast<const uint4*>(dxl.data_ptr()),
+        reinterpret_cast<const uint64_t*>(mask.data_ptr()),
+        n_vec,
+        static_cast<float>(inv_keep));
+}
 """
 
 
@@ -742,6 +786,18 @@ def is_norm_vec8_bf16_aligned(n_cols: int, *tensors: torch.Tensor) -> bool:
     return is_vec8_bf16_aligned(*tensors)
 
 
+def is_mask_vec8_aligned(dx: torch.Tensor, dxl: torch.Tensor, mask: torch.Tensor) -> bool:
+    """True when ``dx``/``dxl`` are 16-byte aligned BF16x8 and ``mask`` is 8-byte aligned contiguous uint8."""
+    return (
+        is_vec8_bf16_aligned(dx, dxl)
+        and mask.is_cuda
+        and mask.dtype == torch.uint8
+        and mask.is_contiguous()
+        and mask.numel() == dx.numel()
+        and (mask.data_ptr() & 7) == 0
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def get_muse_glimmer_cuda_ext() -> Any | None:
     """Compile and cache the standalone 128-bit Muse Glimmer CUDA C++ extension once per process on SM90+ GPUs."""
@@ -756,7 +812,7 @@ def get_muse_glimmer_cuda_ext() -> Any | None:
         try:
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             return cpp_ext.load_inline(
-                name="halo_muse_glimmer_cuda_v1",
+                name="halo_muse_glimmer_cuda_v2",
                 cpp_sources=_CPP_SRC,
                 cuda_sources=_CUDA_SRC,
                 functions=[
@@ -768,6 +824,7 @@ def get_muse_glimmer_cuda_ext() -> Any | None:
                     "centered_rmsnorm_bwd_dx_v8",
                     "centered_rmsnorm_res_prenorm_fwd_v8",
                     "centered_rmsnorm_res_prenorm_bwd_dx_v8",
+                    "masked_scale_add_v8",
                 ],
                 extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"],
                 with_cuda=True,
