@@ -285,8 +285,39 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.bfd_pack_flat_shards.restype = ctypes.c_int32
 
 
+_NATIVE_COMPILE_PARTS: tuple[tuple[int, str], ...] = (
+    (1, "-O2"),
+    (2, "-O1"),
+    (3, "-O1"),
+    (4, "-O2"),
+    (5, "-O2"),
+    (6, "-O1"),
+    (7, "-O2"),
+    (8, "-O2"),
+    (9, "-O2"),
+)
+
+
 def _native_env_enabled() -> bool:
     return env_flag("HALO_NATIVE_DATA_PREP", default=True)
+
+
+def _compile_one_part(part_id: int, opt_flag: str, src_path: str, obj_path: str) -> tuple[int, str]:
+    cmd = [
+        "gcc",
+        opt_flag,
+        "-march=native",
+        "-fPIC",
+        "-pipe",
+        "-DNP_SPLIT_BUILD",
+        f"-DNP_PART_{part_id}",
+        "-c",
+        "-o",
+        obj_path,
+        src_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return proc.returncode, proc.stderr
 
 
 def _compile_native_lib() -> ctypes.CDLL | None:
@@ -295,32 +326,61 @@ def _compile_native_lib() -> ctypes.CDLL | None:
     src_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_native_prep.c")
     if not os.path.isfile(src_path):
         return None
-    so_path: str | None = None
     try:
-        with tempfile.NamedTemporaryFile(prefix="halo_native_prep_", suffix=".so", delete=False) as tmp:
-            so_path = tmp.name
-        cmd = ["gcc", "-O2", "-march=native", "-shared", "-fPIC", "-pthread", "-o", so_path, src_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            logger.debug("Skipping native data-prep C99 compile (gcc rc=%d): %s", proc.returncode, proc.stderr[:400])
-            return None
-        lib = ctypes.CDLL(so_path)
-        _bind_prototypes(lib)
-        idx_bytes, page_bytes = load_ucd16_tables()
-        lib.native_init_ucd(idx_bytes, page_bytes, len(page_bytes) // 128)
-        return lib
+        try:
+            avail_cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            avail_cpus = os.cpu_count() or 1
+        workers = max(1, min(len(_NATIVE_COMPILE_PARTS), avail_cpus))
+        with tempfile.TemporaryDirectory(prefix="halo_native_prep_") as build_dir:
+            obj_paths = [os.path.join(build_dir, f"p{pid}.o") for pid, _ in _NATIVE_COMPILE_PARTS]
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(_compile_one_part, pid, opt, src_path, obj)
+                        for (pid, opt), obj in zip(_NATIVE_COMPILE_PARTS, obj_paths, strict=True)
+                    ]
+                    results = [fut.result() for fut in futures]
+            else:
+                results = [
+                    _compile_one_part(pid, opt, src_path, obj)
+                    for (pid, opt), obj in zip(_NATIVE_COMPILE_PARTS, obj_paths, strict=True)
+                ]
+            for rc, err in results:
+                if rc != 0:
+                    logger.debug("Skipping native data-prep C99 compile (gcc rc=%d): %s", rc, err[:400])
+                    return None
+
+            so_path = os.path.join(build_dir, "halo_native_prep.so")
+            lib: ctypes.CDLL | None = None
+            ld_proc = subprocess.run(["ld", "-shared", "-o", so_path, *obj_paths], capture_output=True, text=True, check=False)
+            if ld_proc.returncode == 0:
+                with contextlib.suppress(OSError):
+                    lib = ctypes.CDLL(so_path)
+            if lib is None:
+                gcc_link = subprocess.run(
+                    ["gcc", "-shared", "-pthread", "-o", so_path, *obj_paths],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if gcc_link.returncode != 0:
+                    logger.debug("Skipping native data-prep link (gcc rc=%d): %s", gcc_link.returncode, gcc_link.stderr[:400])
+                    return None
+                lib = ctypes.CDLL(so_path)
+
+            _bind_prototypes(lib)
+            idx_bytes, page_bytes = load_ucd16_tables()
+            lib.native_init_ucd(idx_bytes, page_bytes, len(page_bytes) // 128)
+            return lib
     except (OSError, ValueError, RuntimeError) as exc:
         logger.debug("Native data-prep engine unavailable (%s: %s)", type(exc).__name__, exc)
         return None
-    finally:
-        if so_path:
-            with contextlib.suppress(OSError):
-                os.unlink(so_path)
 
 
 _native_lib_lock = threading.Lock()
-_native_lib_attempted: bool = _native_env_enabled()
-_native_lib: ctypes.CDLL | None = _compile_native_lib() if _native_lib_attempted else None
+_native_lib_attempted: bool = False
+_native_lib: ctypes.CDLL | None = None
 
 
 def get_native_lib() -> ctypes.CDLL | None:
@@ -575,6 +635,38 @@ def try_load_fast_native_tokenizer(
     if not isinstance(tok_cfg, dict) or tok_cfg.get("split_special_tokens", False):
         return None
 
+    special_map: dict[str, Any] = {}
+    stm_path = os.path.join(config.model_name_or_path, "special_tokens_map.json")
+    if os.path.isfile(stm_path):
+        try:
+            with open(stm_path, encoding="utf-8") as handle:
+                loaded_stm = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(loaded_stm, dict):
+            return None
+        special_map = loaded_stm
+
+    def _resolve_special(override: str | None, key: str) -> tuple[bool, str | None]:
+        if override:
+            return True, override
+        raw = tok_cfg.get(key)
+        if raw is None:
+            raw = special_map.get(key)
+        if raw is None:
+            return True, None
+        extracted = _extract_special_token_str(raw)
+        if extracted is None:
+            return False, None
+        return True, extracted
+
+    ok_eos, eos_str = _resolve_special(config.eos_token, "eos_token")
+    ok_pad, pad_raw = _resolve_special(config.pad_token, "pad_token")
+    ok_bos, bos_str = _resolve_special(config.bos_token, "bos_token")
+    if not (ok_eos and ok_pad and ok_bos):
+        return None
+    pad_str = pad_raw or eos_str
+
     native_model = load_native_bpe_model(config.model_name_or_path, num_threads=num_threads)
     if native_model is None:
         return None
@@ -589,18 +681,14 @@ def try_load_fast_native_tokenizer(
             except ValueError:
                 return None
 
-    eos_str = config.eos_token or _extract_special_token_str(tok_cfg.get("eos_token"))
-    pad_str = config.pad_token or _extract_special_token_str(tok_cfg.get("pad_token")) or eos_str
-    bos_str = config.bos_token or _extract_special_token_str(tok_cfg.get("bos_token"))
-
     eos_id = native_model.token_to_id(eos_str) if eos_str else None
     pad_id = native_model.token_to_id(pad_str) if pad_str else None
     bos_id = native_model.token_to_id(bos_str) if bos_str else None
     if eos_str and eos_id is None:
         return None
-    if config.pad_token and pad_id is None:
+    if pad_str and pad_id is None:
         return None
-    if config.bos_token and bos_id is None:
+    if bos_str and bos_id is None:
         return None
 
     return FastNativeTextTokenizer(
@@ -1096,10 +1184,30 @@ def write_packed_arrow_dataset_fast(
         n_files = len(non_empty)
         data_files: list[dict[str, str]] = []
         fp = hashlib.sha256()
+        fp.update(
+            f"{split_name}|{metadata.model_name}|{metadata.tokenizer_vocab_size}|"
+            f"{metadata.max_length}|{metadata.packing_strategy}|"
+            f"{metadata.total_train_examples}|{metadata.total_test_examples}".encode()
+        )
         for idx, batch in enumerate(non_empty):
             fname = f"data-{idx:05d}-of-{n_files:05d}.arrow"
             data_files.append({"filename": fname})
-            fp.update(f"{fname}:{batch.num_rows}".encode())
+            fp.update(f"|{fname}:{batch.num_rows}".encode())
+            for col_idx in range(batch.num_columns):
+                arr = batch.column(col_idx)
+                offs_np = arr.offsets.to_numpy(zero_copy_only=False)
+                vals_np = arr.values.to_numpy(zero_copy_only=False)
+                n_vals = len(vals_np)
+                fp.update(f":{n_vals}".encode())
+                if len(offs_np) > 0:
+                    fp.update(offs_np[:32].tobytes())
+                    fp.update(offs_np[-32:].tobytes())
+                if n_vals > 0:
+                    fp.update(vals_np[:64].tobytes())
+                    fp.update(vals_np[-64:].tobytes())
+                    if n_vals > 128:
+                        stride = max(1, n_vals // 64)
+                        fp.update(vals_np[::stride].tobytes())
             aligned = (
                 batch
                 if batch.schema.metadata == _PACKED_SCHEMA.metadata

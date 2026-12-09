@@ -5,6 +5,8 @@ import json
 import pickle
 import random
 import struct
+import subprocess
+import sys
 
 import numpy as np
 import pyarrow as pa
@@ -12,7 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, load_from_disk
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
 import halo.data.preprocessed.preparation as prep_mod
@@ -23,12 +25,17 @@ from halo.data.preprocessed.batch_text_packing import (
     fast_tokenize_and_pack_text_dataset,
     fast_tokenize_text_dataset,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
+from halo.data.preprocessed.metadata import (
+    PreprocessedDatasetMetadata,
+    PreprocessingConfig,
+    load_preprocessed_metadata,
+)
 from halo.data.preprocessed.native_prep import (
     get_native_lib,
     load_native_bpe_model,
     native_bfd_pack_flat,
     try_load_fast_native_tokenizer,
+    write_packed_arrow_dataset_fast,
 )
 from halo.data.preprocessed.parquet_reader import (
     _decode_plain_slices,
@@ -580,6 +587,133 @@ def test_native_c99_gemma4_space_metaspace_byte_fallback_parity(tmp_path, monkey
     ds_ref = load_from_disk(str(out_ref))["train"]
     assert ds_native["input_ids"] == ds_ref["input_ids"]
     assert ds_native["seq_lengths"] == ds_ref["seq_lengths"]
+
+
+def test_native_prep_import_does_not_compile_eagerly():
+    probe = (
+        "import halo.data.preprocessed.native_prep as np_mod; "
+        "assert not np_mod._native_lib_attempted and np_mod._native_lib is None"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_native_c99_bytelevel_token_to_id_and_special_tokens_map_fallback(tmp_path):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    model_dir = tmp_path / "qwen3_tok_id"
+    hf_tok = _build_synthetic_qwen3_bytelevel_dir(model_dir)
+    native_model = load_native_bpe_model(str(model_dir), num_threads=2)
+    assert native_model is not None
+
+    # ByteLevel alphabet tokens ("Ċ" -> 0x0A, "Ġ" -> 0x20) must map via bytelevel_utf8_to_raw,
+    # whereas raw "\n" / " " are not ByteLevel vocab keys and must return None.
+    assert native_model.token_to_id("\u010a") == hf_tok.convert_tokens_to_ids("\u010a")
+    assert native_model.token_to_id("\u0120") == hf_tok.convert_tokens_to_ids("\u0120")
+    assert native_model.token_to_id("\n") is None
+    assert native_model.token_to_id(" ") is None
+    assert native_model.token_to_id("<|im_end|>") == hf_tok.convert_tokens_to_ids("<|im_end|>")
+
+    cfg_byte_eos = PreprocessingConfig(
+        model_name_or_path=str(model_dir), mode="text", text_field="text", eos_token="\u010a", num_proc=2
+    )
+    fast_byte_eos = try_load_fast_native_tokenizer(cfg_byte_eos, num_threads=2)
+    assert fast_byte_eos is not None
+    assert fast_byte_eos.eos_token_id == hf_tok.convert_tokens_to_ids("\u010a")
+
+    cfg_raw_nl = PreprocessingConfig(
+        model_name_or_path=str(model_dir), mode="text", text_field="text", eos_token="\n", num_proc=2
+    )
+    assert try_load_fast_native_tokenizer(cfg_raw_nl, num_threads=2) is None
+
+    # Remove eos/pad from tokenizer_config.json and supply them via special_tokens_map.json.
+    tok_cfg_path = model_dir / "tokenizer_config.json"
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    tok_cfg.pop("eos_token", None)
+    tok_cfg.pop("pad_token", None)
+    tok_cfg_path.write_text(json.dumps(tok_cfg), encoding="utf-8")
+    (model_dir / "special_tokens_map.json").write_text(
+        json.dumps({"eos_token": {"content": "<|im_end|>"}, "pad_token": "<|im|>"}), encoding="utf-8"
+    )
+    auto_tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    cfg_stm = PreprocessingConfig(model_name_or_path=str(model_dir), mode="text", text_field="text", num_proc=2)
+    fast_stm = try_load_fast_native_tokenizer(cfg_stm, num_threads=2)
+    assert fast_stm is not None
+    assert fast_stm.eos_token == auto_tok.eos_token == "<|im_end|>"
+    assert fast_stm.eos_token_id == auto_tok.eos_token_id
+    assert fast_stm.pad_token == auto_tok.pad_token == "<|im|>"
+    assert fast_stm.pad_token_id == auto_tok.pad_token_id
+
+
+def test_native_c99_bfd_long_context_131k_and_fast_writer_fingerprint_sensitivity(tmp_path, monkeypatch):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    # 1. Long-context (131,072) BFD packing on tiny rows must not over-allocate by bins_cap * seq_length.
+    seq_length = 131_072
+    raw_seqs = [[10 + i, 20 + i, 30 + i] for i in range(10)]
+    offsets = np.cumsum([0] + [len(s) for s in raw_seqs], dtype=np.int64)
+    values = np.array([tok for s in raw_seqs for tok in s], dtype=np.int32)
+    batches = native_bfd_pack_flat(
+        offsets, values, eos_id=7, seq_length=seq_length, strategy="bfd", pack_batch_rows=1000, num_threads=2
+    )
+    assert batches is not None and len(batches) == 1
+    assert batches[0].num_rows == 1
+    assert sum(batches[0].column("seq_lengths").to_pylist()[0]) == 40
+
+    # Also verify fused Parquet phase 2 at max_length=131_072 matches non-native reference cleanly.
+    model_dir = tmp_path / "qwen3_131k"
+    _build_synthetic_qwen3_bytelevel_dir(model_dir)
+    pq_path = tmp_path / "tiny131k.parquet"
+    pq.write_table(pa.table({"text": [f"the abab row {i}" for i in range(10)]}), pq_path, compression="snappy")
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=seq_length,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    out_nat = tmp_path / "out_131k_nat"
+    out_ref = tmp_path / "out_131k_ref"
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_nat)), cfg)
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_ref)), cfg)
+    assert load_from_disk(str(out_nat))["train"]["input_ids"] == load_from_disk(str(out_ref))["train"]["input_ids"]
+
+    # 2. Fast Arrow writer must produce distinct _fingerprint values for same-shape, different-content shards.
+    schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
+    batch_a = pa.RecordBatch.from_arrays(
+        [pa.array([[1, 2, 3]], type=pa.list_(pa.int32())), pa.array([[3]], type=pa.list_(pa.int32()))], schema=schema
+    )
+    batch_b = pa.RecordBatch.from_arrays(
+        [pa.array([[9, 8, 7]], type=pa.list_(pa.int32())), pa.array([[3]], type=pa.list_(pa.int32()))], schema=schema
+    )
+    meta = PreprocessedDatasetMetadata(
+        model_name="synthetic",
+        tokenizer_vocab_size=32,
+        rendered_chat_template=None,
+        eos_token_ids=None,
+        final_turn_closer_ids=None,
+        max_length=16,
+        packed=True,
+        packing_strategy="bfd",
+        train_on_completions_only=False,
+        is_vlm=False,
+        has_pixel_values=False,
+        num_shards=1,
+        total_train_examples=1,
+        total_test_examples=0,
+        config={},
+    )
+    dir_a, dir_b = tmp_path / "fp_a", tmp_path / "fp_b"
+    write_packed_arrow_dataset_fast(str(dir_a), {"train": [batch_a]}, meta, num_threads=1)
+    write_packed_arrow_dataset_fast(str(dir_b), {"train": [batch_b]}, meta, num_threads=1)
+    fp_a = json.loads((dir_a / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
+    fp_b = json.loads((dir_b / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
+    assert fp_a != fp_b
 
 
 if __name__ == "__main__":

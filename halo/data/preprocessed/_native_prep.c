@@ -1,30 +1,55 @@
 /* Native C99 + POSIX pthreads kernels for raw-text Parquet decoding, BPE tokenization, and exact BFD packing. */
 
 #define _GNU_SOURCE
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1) || defined(NP_PART_3) || defined(NP_PART_6) || defined(NP_PART_7) || defined(NP_PART_8)
+#include <pthread.h>
+#endif
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#ifdef NP_SPLIT_BUILD
+#define NP_INTERNAL __attribute__((visibility("hidden")))
+#define NP_DATA_DECL extern __attribute__((visibility("hidden")))
+#define NP_DATA_DEF __attribute__((visibility("hidden")))
+#else
+#define NP_INTERNAL static
+#define NP_DATA_DECL static
+#define NP_DATA_DEF static
+#endif
 
 /* =========================================================================
  * 1. Unicode 16.0 2-level table (4 bits/codepoint: bits 0..2 class, bit 3 NFC suspect)
  *    Classes: 0=P, 1=Ll, 2=Lu/Lt, 3=Lm/Lo, 4=M, 5=N, 6=WS, 7=NL
  * ========================================================================= */
 
-static uint8_t g_ucd_idx[4352];
-static uint8_t *g_ucd_pages = NULL;
-static int g_ucd_ready = 0;
-static uint8_t g_ascii_cls[128];
-static uint8_t g_is_ascii_letter[256];
-static uint8_t g_is_ascii_lower[256];
-static uint8_t g_is_ascii_upper[256];
+#ifdef NP_SPLIT_BUILD
+NP_DATA_DECL uint8_t g_ucd_idx[4352];
+NP_DATA_DECL uint8_t *g_ucd_pages;
+NP_DATA_DECL int g_ucd_ready;
+NP_DATA_DECL uint8_t g_ascii_cls[128];
+NP_DATA_DECL uint8_t g_is_ascii_letter[256];
+NP_DATA_DECL uint8_t g_is_ascii_lower[256];
+NP_DATA_DECL uint8_t g_is_ascii_upper[256];
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
+NP_DATA_DEF uint8_t g_ucd_idx[4352];
+NP_DATA_DEF uint8_t *g_ucd_pages = NULL;
+NP_DATA_DEF int g_ucd_ready = 0;
+NP_DATA_DEF uint8_t g_ascii_cls[128];
+NP_DATA_DEF uint8_t g_is_ascii_letter[256];
+NP_DATA_DEF uint8_t g_is_ascii_lower[256];
+NP_DATA_DEF uint8_t g_is_ascii_upper[256];
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5) || defined(NP_PART_9)
 static const uint64_t g_len_mask[8] = {
     0ULL,
     0xFFULL,
@@ -35,7 +60,9 @@ static const uint64_t g_len_mask[8] = {
     0xFFFFFFFFFFFFULL,
     0xFFFFFFFFFFFFFFULL,
 };
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
 void native_init_ucd(const uint8_t *idx4352, const uint8_t *pages, int n_pages) {
     memcpy(g_ucd_idx, idx4352, 4352);
     size_t sz = (size_t)n_pages * 128u;
@@ -62,6 +89,7 @@ void native_init_ucd(const uint8_t *idx4352, const uint8_t *pages, int n_pages) 
 void native_free(void *ptr) {
     free(ptr);
 }
+#endif
 
 static inline uint8_t ucd_get_raw(uint32_t cp) {
     if (cp >= 0x110000u) return 0;
@@ -136,8 +164,34 @@ static inline void copy_128(uint8_t *dst, const uint8_t *src) {
     memcpy(dst + 8, &v1, 8);
 }
 
+typedef struct {
+    int64_t dpos;
+    int32_t csz;
+    int32_t usz;
+    int32_t ptype;
+    int32_t enc;
+    int32_t n_vals;
+    int32_t codec; /* 0=UNCOMPRESSED, 1=SNAPPY */
+    int32_t is_opt;
+    int32_t rg_idx;
+} PqPageDesc;
+
+typedef struct {
+    uint8_t *raw;
+    uint32_t *offs;
+    uint32_t *lens;
+    int32_t n_vals;
+} PqDict;
+
+NP_INTERNAL int snappy_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len);
+NP_INTERNAL int decode_rle_bitpacked_u32(
+    const uint8_t *buf, size_t len, int bit_width, int32_t count, uint32_t *out, uint32_t max_valid
+);
+NP_INTERNAL int decode_dict_page(const uint8_t *file_data, const PqPageDesc *pg, PqDict *dict);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
 /* Scratch buffer MUST have at least expected_len + 32 bytes allocated! */
-static int snappy_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len) {
+NP_INTERNAL int snappy_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len) {
     const uint8_t *ip = src;
     const uint8_t *ip_end = src + src_len;
     uint64_t ulen = 0;
@@ -221,7 +275,7 @@ static int snappy_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *ds
     return (op == op_end) ? 0 : -9;
 }
 
-static int decode_rle_bitpacked_u32(
+NP_INTERNAL int decode_rle_bitpacked_u32(
     const uint8_t *buf, size_t len, int bit_width, int32_t count, uint32_t *out, uint32_t max_valid
 ) {
     if (bit_width < 0 || bit_width > 32) return -1;
@@ -280,26 +334,7 @@ static int decode_rle_bitpacked_u32(
     return 0;
 }
 
-typedef struct {
-    int64_t dpos;
-    int32_t csz;
-    int32_t usz;
-    int32_t ptype;
-    int32_t enc;
-    int32_t n_vals;
-    int32_t codec; /* 0=UNCOMPRESSED, 1=SNAPPY */
-    int32_t is_opt;
-    int32_t rg_idx;
-} PqPageDesc;
-
-typedef struct {
-    uint8_t *raw;
-    uint32_t *offs;
-    uint32_t *lens;
-    int32_t n_vals;
-} PqDict;
-
-static int decode_dict_page(const uint8_t *file_data, const PqPageDesc *pg, PqDict *dict) {
+NP_INTERNAL int decode_dict_page(const uint8_t *file_data, const PqPageDesc *pg, PqDict *dict) {
     uint8_t *raw = (uint8_t *)malloc((size_t)pg->usz + 32u);
     if (!raw) return -1;
     if (pg->codec == 0) {
@@ -568,6 +603,7 @@ fail_dicts:
     free(dicts);
     return -99;
 }
+#endif
 
 /* =========================================================================
  * 3. Fast C99 Parallel BPE Model Loader & Exact Tokenizer Engine
@@ -685,10 +721,100 @@ typedef struct {
     int32_t single_added_fb; /* >=0 if all added tokens share 1 first byte, else -1 */
 } BpeModel;
 
+typedef struct {
+    uint64_t hash;
+    uint32_t off;
+    uint32_t len;
+    uint32_t id;
+} ParsedVocabItem;
+
+typedef struct {
+    const uint8_t *start;
+    const uint8_t *end;
+    uint8_t *arena;
+    size_t arena_len;
+    size_t arena_base;
+    ParsedVocabItem *items;
+    size_t n_items;
+    int32_t max_id;
+    BpeModel *model;
+    int32_t err;
+} VocabParseSlice;
+
+typedef struct {
+    const uint8_t *start;
+    const uint8_t *end;
+    int32_t is_pair_array;
+    uint32_t count;
+    uint32_t rank_base;
+    BpeModel *model;
+    int32_t err;
+} MergeSlice;
+
+typedef struct {
+    const char *name;
+    size_t nlen;
+    const uint8_t *s;
+    const uint8_t *e;
+} JsonFieldSlot;
+
+static inline int32_t vocab_lookup(const BpeModel *m, const uint8_t *raw, uint32_t len, uint64_t h) {
+    if (len > 255u) return -1;
+    uint32_t mask = m->vocab_mask;
+    uint32_t idx = (uint32_t)h & mask;
+    while (1) {
+        const VocabSlot *s = &m->vocab_ht[idx];
+        uint64_t sh = s->hash;
+        if (sh == 0ULL) return -1;
+        if (sh == h) {
+            uint32_t ol = s->off_len;
+            if ((ol >> 24) == len && memcmp(m->vocab_arena + (ol & 0xFFFFFFu), raw, len) == 0) {
+                return (int32_t)s->id;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static inline uint64_t merge_lookup(const BpeModel *m, uint32_t id_a, uint32_t id_b) {
+    uint64_t key = ((uint64_t)id_a << 32) | (uint64_t)id_b;
+    uint32_t mask = m->merge_mask;
+    uint32_t idx = (uint32_t)hash_u64(key) & mask;
+    while (1) {
+        const MergeSlot *s = &m->merge_ht[idx];
+        uint64_t sk = s->key;
+        if (sk == UINT64_MAX) return UINT64_MAX;
+        if (sk == key) return s->val;
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static inline const uint8_t *skip_ws(const uint8_t *p, const uint8_t *end) {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+    return p;
+}
+
+NP_INTERNAL void init_u2b(void);
+NP_INTERNAL int json_parse_string(const uint8_t **pp, const uint8_t *end, uint8_t *dst, size_t max_dst);
+NP_INTERNAL int bytelevel_utf8_to_raw(const uint8_t *utf8, int len, uint8_t *raw_out, size_t max_out);
+NP_INTERNAL const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end);
+NP_INTERNAL int json_find_key(
+    const uint8_t *obj_start, const uint8_t *obj_end, const char *key,
+    const uint8_t **out_s, const uint8_t **out_e
+);
+NP_INTERNAL int json_scan_fields(
+    const uint8_t *obj_s, const uint8_t *obj_e, JsonFieldSlot *slots, int n_slots, int lazy_key_idx
+);
+NP_INTERNAL void *vocab_parse_worker(void *arg);
+NP_INTERNAL void *vocab_insert_worker(void *arg);
+NP_INTERNAL void *merge_count_worker(void *arg);
+NP_INTERNAL void *merge_insert_worker(void *arg);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_2)
 static int16_t g_u2b[512];
 static int g_u2b_ready = 0;
 
-static void init_u2b(void) {
+NP_INTERNAL void init_u2b(void) {
     if (g_u2b_ready) return;
     for (int i = 0; i < 512; i++) g_u2b[i] = -1;
     int n = 0;
@@ -730,7 +856,7 @@ static inline int utf8_encode_cp(uint32_t cp, uint8_t *dst) {
     return 4;
 }
 
-static int json_parse_string(const uint8_t **pp, const uint8_t *end, uint8_t *dst, size_t max_dst) {
+NP_INTERNAL int json_parse_string(const uint8_t **pp, const uint8_t *end, uint8_t *dst, size_t max_dst) {
     const uint8_t *p = *pp;
     size_t out = 0;
     while (p < end) {
@@ -774,7 +900,7 @@ static int json_parse_string(const uint8_t **pp, const uint8_t *end, uint8_t *ds
     return -1;
 }
 
-static int bytelevel_utf8_to_raw(const uint8_t *utf8, int len, uint8_t *raw_out, size_t max_out) {
+NP_INTERNAL int bytelevel_utf8_to_raw(const uint8_t *utf8, int len, uint8_t *raw_out, size_t max_out) {
     int pos = 0;
     size_t out = 0;
     while (pos < len) {
@@ -788,12 +914,7 @@ static int bytelevel_utf8_to_raw(const uint8_t *utf8, int len, uint8_t *raw_out,
     return (int)out;
 }
 
-static inline const uint8_t *skip_ws(const uint8_t *p, const uint8_t *end) {
-    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
-    return p;
-}
-
-static const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end) {
+NP_INTERNAL const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end) {
     p = skip_ws(p, end);
     if (p >= end) return end;
     uint8_t c = *p;
@@ -827,7 +948,7 @@ static const uint8_t *skip_json_value(const uint8_t *p, const uint8_t *end) {
     return p;
 }
 
-static int json_find_key(
+NP_INTERNAL int json_find_key(
     const uint8_t *obj_start, const uint8_t *obj_end, const char *key,
     const uint8_t **out_s, const uint8_t **out_e
 ) {
@@ -858,58 +979,50 @@ static int json_find_key(
     return 0;
 }
 
-static inline int32_t vocab_lookup(const BpeModel *m, const uint8_t *raw, uint32_t len, uint64_t h) {
-    if (len > 255u) return -1;
-    uint32_t mask = m->vocab_mask;
-    uint32_t idx = (uint32_t)h & mask;
-    while (1) {
-        const VocabSlot *s = &m->vocab_ht[idx];
-        uint64_t sh = s->hash;
-        if (sh == 0ULL) return -1;
-        if (sh == h) {
-            uint32_t ol = s->off_len;
-            if ((ol >> 24) == len && memcmp(m->vocab_arena + (ol & 0xFFFFFFu), raw, len) == 0) {
-                return (int32_t)s->id;
+NP_INTERNAL int json_scan_fields(
+    const uint8_t *obj_s, const uint8_t *obj_e, JsonFieldSlot *slots, int n_slots, int lazy_key_idx
+) {
+    const uint8_t *p = skip_ws(obj_s, obj_e);
+    if (p >= obj_e || *p != '{') return -1;
+    p++;
+    uint8_t kbuf[256];
+    int found = 0;
+    while (p < obj_e) {
+        p = skip_ws(p, obj_e);
+        if (p >= obj_e || *p == '}') return 0;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return -1;
+        p++;
+        int n = json_parse_string(&p, obj_e, kbuf, sizeof(kbuf));
+        if (n < 0) return -1;
+        p = skip_ws(p, obj_e);
+        if (p >= obj_e || *p != ':') return -1;
+        p = skip_ws(p + 1, obj_e);
+        const uint8_t *vs = p;
+        int match_i = -1;
+        for (int i = 0; i < n_slots; i++) {
+            if ((size_t)n == slots[i].nlen && memcmp(kbuf, slots[i].name, slots[i].nlen) == 0) {
+                match_i = i;
+                break;
             }
         }
-        idx = (idx + 1u) & mask;
+        if (match_i == lazy_key_idx && found == n_slots - 1 && slots[match_i].s == NULL) {
+            slots[match_i].s = vs;
+            slots[match_i].e = obj_e;
+            return 0;
+        }
+        const uint8_t *ve = skip_json_value(p, obj_e);
+        if (match_i >= 0) {
+            if (slots[match_i].s == NULL) found++;
+            slots[match_i].s = vs;
+            slots[match_i].e = ve;
+        }
+        p = ve;
     }
+    return 0;
 }
 
-static inline uint64_t merge_lookup(const BpeModel *m, uint32_t id_a, uint32_t id_b) {
-    uint64_t key = ((uint64_t)id_a << 32) | (uint64_t)id_b;
-    uint32_t mask = m->merge_mask;
-    uint32_t idx = (uint32_t)hash_u64(key) & mask;
-    while (1) {
-        const MergeSlot *s = &m->merge_ht[idx];
-        uint64_t sk = s->key;
-        if (sk == UINT64_MAX) return UINT64_MAX;
-        if (sk == key) return s->val;
-        idx = (idx + 1u) & mask;
-    }
-}
-
-typedef struct {
-    uint64_t hash;
-    uint32_t off;
-    uint32_t len;
-    uint32_t id;
-} ParsedVocabItem;
-
-typedef struct {
-    const uint8_t *start;
-    const uint8_t *end;
-    uint8_t *arena;
-    size_t arena_len;
-    size_t arena_base;
-    ParsedVocabItem *items;
-    size_t n_items;
-    int32_t max_id;
-    BpeModel *model;
-    int32_t err;
-} VocabParseSlice;
-
-static void *vocab_parse_worker(void *arg) {
+NP_INTERNAL void *vocab_parse_worker(void *arg) {
     VocabParseSlice *s = (VocabParseSlice *)arg;
     size_t span = (size_t)(s->end - s->start);
     size_t arena_cap = span + 1024u;
@@ -973,7 +1086,7 @@ static void *vocab_parse_worker(void *arg) {
     return NULL;
 }
 
-static void *vocab_insert_worker(void *arg) {
+NP_INTERNAL void *vocab_insert_worker(void *arg) {
     VocabParseSlice *s = (VocabParseSlice *)arg;
     BpeModel *m = s->model;
     if (s->arena_len > 0) memcpy(m->vocab_arena + s->arena_base, s->arena, s->arena_len);
@@ -998,17 +1111,7 @@ static void *vocab_insert_worker(void *arg) {
     return NULL;
 }
 
-typedef struct {
-    const uint8_t *start;
-    const uint8_t *end;
-    int32_t is_pair_array;
-    uint32_t count;
-    uint32_t rank_base;
-    BpeModel *model;
-    int32_t err;
-} MergeSlice;
-
-static void *merge_count_worker(void *arg) {
+NP_INTERNAL void *merge_count_worker(void *arg) {
     MergeSlice *s = (MergeSlice *)arg;
     const uint8_t *p = s->start;
     const uint8_t *end = s->end;
@@ -1047,7 +1150,7 @@ static inline int has_metaspace_from(const uint8_t *s, int len, int start) {
     return 0;
 }
 
-static void *merge_insert_worker(void *arg) {
+NP_INTERNAL void *merge_insert_worker(void *arg) {
     MergeSlice *s = (MergeSlice *)arg;
     BpeModel *m = s->model;
     const uint8_t *p = s->start;
@@ -1154,7 +1257,9 @@ static void *merge_insert_worker(void *arg) {
     }
     return NULL;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_3)
 static const char *REGEX_QWEN3 =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char *REGEX_LLAMA3 =
@@ -1256,60 +1361,6 @@ static uint32_t next_pow2_u32(uint64_t v) {
     uint64_t p = 64;
     while (p < v) p <<= 1;
     return (uint32_t)p;
-}
-
-typedef struct {
-    const char *name;
-    size_t nlen;
-    const uint8_t *s;
-    const uint8_t *e;
-} JsonFieldSlot;
-
-/* Scan a JSON object in ONE single pass, populating any matching keys without redundant rescans.
- * If stop_on_last_key >= 0 and all other slots are already filled when that key's value begins,
- * records its start..obj_e without walking the entire giant sub-object twice. */
-static int json_scan_fields(
-    const uint8_t *obj_s, const uint8_t *obj_e, JsonFieldSlot *slots, int n_slots, int lazy_key_idx
-) {
-    const uint8_t *p = skip_ws(obj_s, obj_e);
-    if (p >= obj_e || *p != '{') return -1;
-    p++;
-    uint8_t kbuf[256];
-    int found = 0;
-    while (p < obj_e) {
-        p = skip_ws(p, obj_e);
-        if (p >= obj_e || *p == '}') return 0;
-        if (*p == ',') { p++; continue; }
-        if (*p != '"') return -1;
-        p++;
-        int n = json_parse_string(&p, obj_e, kbuf, sizeof(kbuf));
-        if (n < 0) return -1;
-        p = skip_ws(p, obj_e);
-        if (p >= obj_e || *p != ':') return -1;
-        p = skip_ws(p + 1, obj_e);
-        const uint8_t *vs = p;
-        int match_i = -1;
-        for (int i = 0; i < n_slots; i++) {
-            if ((size_t)n == slots[i].nlen && memcmp(kbuf, slots[i].name, slots[i].nlen) == 0) {
-                match_i = i;
-                break;
-            }
-        }
-        if (match_i == lazy_key_idx && found == n_slots - 1 && slots[match_i].s == NULL) {
-            /* All other requested keys already found: hand the tail directly to inner scanner! */
-            slots[match_i].s = vs;
-            slots[match_i].e = obj_e;
-            return 0;
-        }
-        const uint8_t *ve = skip_json_value(p, obj_e);
-        if (match_i >= 0) {
-            if (slots[match_i].s == NULL) found++;
-            slots[match_i].s = vs;
-            slots[match_i].e = ve;
-        }
-        p = ve;
-    }
-    return 0;
 }
 
 void *bpe_load_json(
@@ -1692,9 +1743,17 @@ int32_t bpe_token_to_id(void *ptr, const char *tok_utf8, int32_t tok_len) {
             }
         }
     }
+    if (!m->is_raw_utf8) {
+        uint8_t rbuf[512];
+        int rlen = bytelevel_utf8_to_raw((const uint8_t *)tok_utf8, tok_len, rbuf, sizeof(rbuf));
+        if (rlen <= 0) return -1;
+        uint64_t h = hash_bytes64(rbuf, (size_t)rlen);
+        return vocab_lookup(m, rbuf, (uint32_t)rlen, h);
+    }
     uint64_t h = hash_bytes64((const uint8_t *)tok_utf8, (size_t)tok_len);
     return vocab_lookup(m, (const uint8_t *)tok_utf8, (uint32_t)tok_len, h);
 }
+#endif
 
 /* =========================================================================
  * 4. 2-Way L2 Short Cache (Inline 1 & 2 Tokens) + 2-Way Medium Cache
@@ -1744,7 +1803,38 @@ typedef struct {
     size_t tok_cap;
 } PtCache;
 
-static int pt_cache_init(PtCache *c) {
+typedef struct {
+    int32_t *data;
+    size_t len;
+    size_t cap;
+} TokVec;
+
+static inline int tokvec_ensure(TokVec *v, size_t extra) {
+    if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;
+    size_t ncap = (v->cap ? v->cap * 2u : 4096u);
+    while (ncap < v->len + extra) ncap *= 2u;
+    int32_t *nd = (int32_t *)realloc(v->data, ncap * sizeof(int32_t));
+    if (!nd) return -1;
+    v->data = nd; v->cap = ncap;
+    return 0;
+}
+
+NP_INTERNAL int pt_cache_init(PtCache *c);
+NP_INTERNAL void pt_cache_free(PtCache *c);
+NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, size_t len, int32_t **out_buf, size_t *out_cap);
+NP_INTERNAL int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t len, uint64_t h, int32_t *ids);
+NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
+);
+NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst, int *nfc_flag, int max_digits
+);
+NP_INTERNAL void encode_document(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, TokVec *out, int *nfc_flag
+);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_4)
+NP_INTERNAL int pt_cache_init(PtCache *c) {
     c->s_sets = (ShortSet *)calloc(SHORT_SET_SIZE, sizeof(ShortSet));
     c->m_sets = (MedSet *)calloc(MED_SET_SIZE, sizeof(MedSet));
     c->str_cap = 2u << 20;   /* 2 MB -> fits in 23 bits */
@@ -1760,7 +1850,7 @@ static int pt_cache_init(PtCache *c) {
     return 0;
 }
 
-static void pt_cache_free(PtCache *c) {
+NP_INTERNAL void pt_cache_free(PtCache *c) {
     free(c->s_sets); free(c->m_sets); free(c->str_arena); free(c->tok_arena);
 }
 
@@ -1827,7 +1917,7 @@ static inline int32_t raw_utf8_init_syms(const BpeModel *m, const uint8_t *s, si
     return n;
 }
 
-static int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, size_t len, int32_t **out_buf, size_t *out_cap) {
+NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, size_t len, int32_t **out_buf, size_t *out_cap) {
     int32_t max_n = (int32_t)len;
     int32_t *sym = (int32_t *)malloc((size_t)max_n * sizeof(int32_t));
     int32_t *prev = (int32_t *)malloc((size_t)max_n * sizeof(int32_t));
@@ -1956,7 +2046,7 @@ static inline int bpe_merge_small_cached(const BpeModel *m, const uint8_t *s, in
 }
 
 /* Resolve pre-token len 2..64 via lazy-verified vocab_ht + wait-free shared OOV cache + exact BPE */
-static inline int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t len, uint64_t h, int32_t *ids) {
+NP_INTERNAL int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_t len, uint64_t h, int32_t *ids) {
     if (!m->is_raw_utf8) {
         int32_t vid = vocab_lookup(m, s, len, h);
         if (vid >= 0) {
@@ -2026,39 +2116,6 @@ static inline int bpe_resolve_small(const BpeModel *m, const uint8_t *s, uint32_
     return n;
 }
 
-typedef struct {
-    int32_t *data;
-    size_t len;
-    size_t cap;
-} TokVec;
-
-static inline int tokvec_ensure(TokVec *v, size_t extra) {
-    if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;
-    size_t ncap = (v->cap ? v->cap * 2u : 4096u);
-    while (ncap < v->len + extra) ncap *= 2u;
-    int32_t *nd = (int32_t *)realloc(v->data, ncap * sizeof(int32_t));
-    if (!nd) return -1;
-    v->data = nd; v->cap = ncap;
-    return 0;
-}
-
-static inline int32_t *emit_short_slot(const ShortSlot *sl, const PtCache *c, int32_t *dst) {
-    uint32_t v = sl->val;
-    if (__builtin_expect(v < 0x40000000u, 1)) {
-        *dst++ = (int32_t)v;
-        return dst;
-    }
-    if (__builtin_expect((v & 0x80000000u) == 0u, 1)) {
-        dst[0] = (int32_t)(v & 0x3FFFFFFFu);
-        dst[1] = (int32_t)sl->pad;
-        return dst + 2;
-    }
-    uint32_t tcnt = (v >> 22) & 0x1FFu;
-    uint32_t toff = v & 0x3FFFFFu;
-    memcpy(dst, c->tok_arena + toff, (size_t)tcnt * sizeof(int32_t));
-    return dst + tcnt;
-}
-
 static inline int32_t *emit_med_slot(const MedSlot *sl, const PtCache *c, int32_t *dst) {
     uint32_t v = sl->val;
     if (__builtin_expect((v & 0x80000000u) == 0u, 1)) {
@@ -2071,15 +2128,9 @@ static inline int32_t *emit_med_slot(const MedSlot *sl, const PtCache *c, int32_
     return dst + tcnt;
 }
 
-/* Precondition: dst has at least `len` writable int32 slots (guaranteed by ByteLevel invariant!). */
-static inline int32_t *bpe_emit_pretoken(
-    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, const uint8_t *seg_end, int32_t *dst
+NP_INTERNAL int32_t *bpe_emit_pretoken_slow(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 ) {
-    if (len == 0u) return dst;
-    if (len == 1u) {
-        *dst++ = m->byte_to_id[s[0]];
-        return dst;
-    }
     if (__builtin_expect(c == NULL, 0)) {
         if (len <= 64u) {
             int32_t ids[64];
@@ -2090,28 +2141,11 @@ static inline int32_t *bpe_emit_pretoken(
         goto handle_long;
     }
 
-    /* Ultra-fast 2-way L2-resident short cache for len <= 7 with branchless key load */
-    if (__builtin_expect(len <= 7u, 1)) {
-        uint64_t k;
-        if (__builtin_expect(s + 8 <= seg_end, 1)) {
-            uint64_t w;
-            memcpy(&w, s, 8);
-            k = (w & g_len_mask[len]) | ((uint64_t)len << 56);
-        } else {
-            k = (uint64_t)len << 56;
-            for (size_t i = 0; i < len; i++) k |= ((uint64_t)s[i]) << (8u * i);
-        }
+    if (len <= 7u) {
+        uint64_t k = (uint64_t)len << 56;
+        for (size_t i = 0; i < len; i++) k |= ((uint64_t)s[i]) << (8u * i);
         uint32_t idx = (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT_SET_BITS));
         ShortSet *set = &c->s_sets[idx];
-        if (__builtin_expect(set->w0.key == k, 1)) {
-            return emit_short_slot(&set->w0, c, dst);
-        }
-        if (set->w1.key == k) {
-            ShortSlot tmp = set->w1;
-            set->w1 = set->w0;
-            set->w0 = tmp;
-            return emit_short_slot(&set->w0, c, dst);
-        }
         int32_t ids[8];
         int n = bpe_resolve_small(m, s, (uint32_t)len, hash_bytes64(s, len), ids);
         for (int i = 0; i < n; i++) dst[i] = ids[i];
@@ -2204,6 +2238,59 @@ handle_long:
     free(tmp);
     return dst;
 }
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5) || defined(NP_PART_9)
+static inline int32_t *emit_short_slot(const ShortSlot *sl, const PtCache *c, int32_t *dst) {
+    uint32_t v = sl->val;
+    if (__builtin_expect(v < 0x40000000u, 1)) {
+        *dst++ = (int32_t)v;
+        return dst;
+    }
+    if (__builtin_expect((v & 0x80000000u) == 0u, 1)) {
+        dst[0] = (int32_t)(v & 0x3FFFFFFFu);
+        dst[1] = (int32_t)sl->pad;
+        return dst + 2;
+    }
+    uint32_t tcnt = (v >> 22) & 0x1FFu;
+    uint32_t toff = v & 0x3FFFFFu;
+    memcpy(dst, c->tok_arena + toff, (size_t)tcnt * sizeof(int32_t));
+    return dst + tcnt;
+}
+
+/* Precondition: dst has at least `len` writable int32 slots (guaranteed by ByteLevel/raw-UTF8 invariant). */
+static inline int32_t *bpe_emit_pretoken(
+    const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, const uint8_t *seg_end, int32_t *dst
+) {
+    if (len == 0u) return dst;
+    if (len == 1u) {
+        *dst++ = m->byte_to_id[s[0]];
+        return dst;
+    }
+    if (__builtin_expect(c != NULL && len <= 7u, 1)) {
+        uint64_t k;
+        if (__builtin_expect(s + 8 <= seg_end, 1)) {
+            uint64_t w;
+            memcpy(&w, s, 8);
+            k = (w & g_len_mask[len]) | ((uint64_t)len << 56);
+        } else {
+            k = (uint64_t)len << 56;
+            for (size_t i = 0; i < len; i++) k |= ((uint64_t)s[i]) << (8u * i);
+        }
+        uint32_t idx = (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> (64 - SHORT_SET_BITS));
+        ShortSet *set = &c->s_sets[idx];
+        if (__builtin_expect(set->w0.key == k, 1)) {
+            return emit_short_slot(&set->w0, c, dst);
+        }
+        if (set->w1.key == k) {
+            ShortSlot tmp = set->w1;
+            set->w1 = set->w0;
+            set->w0 = tmp;
+            return emit_short_slot(&set->w0, c, dst);
+        }
+    }
+    return bpe_emit_pretoken_slow(m, c, s, len, dst);
+}
 
 static inline int match_contraction_ci(const uint8_t *s, size_t rem) {
     if (rem < 2u || s[0] != '\'') return 0;
@@ -2228,9 +2315,11 @@ static inline int is_WS_or_NL(uint8_t c) { return c >= 6u; }
 static inline int is_O2_U(uint8_t c) { return c >= 2u && c <= 4u; }
 static inline int is_O2_D(uint8_t c) { return c == 1u || c == 3u || c == 4u; }
 static inline int is_O2_P_not_LN_NL(uint8_t c) { return c == 0u || c == 4u || c == 6u; }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_9)
 /* Exact Qwen3 / Llama3 pre-tokenizer + BPE over a segment containing NO added tokens */
-static int32_t *encode_segment_qwen3_llama3(
+NP_INTERNAL int32_t *encode_segment_qwen3_llama3(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst, int *nfc_flag, int max_digits
 ) {
     const uint8_t *seg_end = s + len;
@@ -2425,7 +2514,9 @@ static int32_t *encode_segment_qwen3_llama3(
     }
     return dst;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_5)
 static size_t match_o2_b1_body(const uint8_t *s, size_t len, size_t q, int *nfc_flag) {
     size_t p = q;
     size_t last_d_end = 0u;
@@ -2623,7 +2714,7 @@ static inline int32_t *encode_segment(
 }
 
 /* Precondition: out has at least `len` writable int32 slots (ByteLevel invariant: <= 1 tok/byte). */
-static void encode_document(
+NP_INTERNAL void encode_document(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, TokVec *out, int *nfc_flag
 ) {
     if (len == 0u) return;
@@ -2670,10 +2761,45 @@ static void encode_document(
     if (seg_start < len) dst = encode_segment(m, c, s + seg_start, len - seg_start, dst, nfc_flag);
     out->len = (size_t)(dst - out->data);
 }
+#endif
 
 /* =========================================================================
  * 5. Entry Point B: Tokenize Arrow String Chunks -> Arrow (input_ids) Chunks
  * ========================================================================= */
+
+typedef struct TokSlab {
+    int32_t *data;
+    size_t used;
+    size_t cap;
+    struct TokSlab *next;
+} TokSlab;
+
+typedef struct {
+    int32_t *tok_offs;
+    int32_t *tok_vals;
+    int32_t n_valid;
+    int32_t n_orig;
+    int32_t err;
+    int32_t owns_tok_vals;
+    /* Suspect full docs for exact NFC verification / patching */
+    int32_t *sus_local_idx;
+    uint8_t *sus_bytes;
+    int32_t *sus_offs;
+    int32_t n_sus;
+} TokPage;
+
+typedef struct {
+    TokPage *pages;
+    int32_t n_data_pages;
+    int64_t total_valid;
+    int64_t total_orig;
+    int64_t *page_valid_prefix;
+    TokSlab *slabs;
+} FusedTokHandle;
+
+void fused_tok_free(void *ptr);
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
 
 typedef struct {
     const void *offs_ptr;
@@ -2880,10 +3006,12 @@ int32_t bpe_encode_single(void *model_ptr, const uint8_t *s, int32_t slen, int32
     *out_len = (int32_t)tv.len;
     return 0;
 }
+#endif
 
 /* =========================================================================
  * 6. Exact Hardware-Bitmask BFD Packer (Counting Sort + 64-bit ctzll)
  * ========================================================================= */
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8)
 
 typedef struct {
     int32_t *ids_offs;
@@ -3054,41 +3182,13 @@ static int bfd_pack_pieces_into_shard(
     free(order); free(bin_next); free(item_head); free(item_tail); free(item_next);
     return 0;
 }
+#endif
 
 /* =========================================================================
  * 7. Entry Point A: FUSED Parquet -> L3-Hot Tokenize -> 16-Shard BFD Pack
  * ========================================================================= */
 
-typedef struct TokSlab {
-    int32_t *data;
-    size_t used;
-    size_t cap;
-    struct TokSlab *next;
-} TokSlab;
-
-typedef struct {
-    int32_t *tok_offs;
-    int32_t *tok_vals;
-    int32_t n_valid;
-    int32_t n_orig;
-    int32_t err;
-    int32_t owns_tok_vals;
-    /* Suspect full docs for exact NFC verification / patching */
-    int32_t *sus_local_idx;
-    uint8_t *sus_bytes;
-    int32_t *sus_offs;
-    int32_t n_sus;
-} TokPage;
-
-typedef struct {
-    TokPage *pages;
-    int32_t n_data_pages;
-    int64_t total_valid;
-    int64_t total_orig;
-    int64_t *page_valid_prefix;
-    TokSlab *slabs;
-} FusedTokHandle;
-
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
 void fused_tok_free(void *ptr) {
     if (!ptr) return;
     FusedTokHandle *h = (FusedTokHandle *)ptr;
@@ -3106,6 +3206,9 @@ void fused_tok_free(void *ptr) {
     }
     free(h->pages); free(h->page_valid_prefix); free(h);
 }
+#endif
+
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_7)
 
 typedef struct {
     const uint8_t *file_data;
@@ -3382,7 +3485,9 @@ fail_d:
     free(dicts);
     return NULL;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_6)
 /* Extract ONLY non-ASCII runs + 1 preceding ASCII byte per suspect doc (100% NFC-check equivalent, ~300x smaller!) */
 int32_t fused_tok_get_suspect_windows(
     void *handle_ptr, int64_t *out_global_idx, int32_t *out_offs, uint8_t **out_bytes, int64_t *out_total_bytes
@@ -3448,35 +3553,6 @@ int32_t fused_tok_get_suspect_doc(void *handle_ptr, int64_t sus_k, const uint8_t
     return -1;
 }
 
-int32_t fused_tok_get_suspects(
-    void *handle_ptr, int64_t *out_global_idx, int32_t *out_offs, uint8_t **out_bytes, int64_t *out_total_bytes
-) {
-    FusedTokHandle *h = (FusedTokHandle *)handle_ptr;
-    size_t total_b = 0;
-    for (int32_t p = 0; p < h->n_data_pages; p++) {
-        if (h->pages[p].n_sus > 0) total_b += (size_t)h->pages[p].sus_offs[h->pages[p].n_sus];
-    }
-    uint8_t *buf = (uint8_t *)malloc(total_b + 1u);
-    if (!buf) return -1;
-    out_offs[0] = 0;
-    int64_t k = 0;
-    size_t bpos = 0;
-    for (int32_t p = 0; p < h->n_data_pages; p++) {
-        TokPage *tp = &h->pages[p];
-        int64_t base = h->page_valid_prefix[p];
-        for (int32_t i = 0; i < tp->n_sus; i++) {
-            int32_t s0 = tp->sus_offs[i], s1 = tp->sus_offs[i + 1];
-            int32_t sl = s1 - s0;
-            memcpy(buf + bpos, tp->sus_bytes + s0, (size_t)sl);
-            bpos += (size_t)sl;
-            out_global_idx[k++] = base + tp->sus_local_idx[i];
-            out_offs[k] = (int32_t)bpos;
-        }
-    }
-    *out_bytes = buf; *out_total_bytes = (int64_t)bpos;
-    return 0;
-}
-
 int32_t fused_tok_patch_row(void *handle_ptr, void *model_ptr, int64_t global_row, const uint8_t *nfc_utf8, int32_t len) {
     FusedTokHandle *h = (FusedTokHandle *)handle_ptr;
     int32_t lo = 0, hi = h->n_data_pages - 1;
@@ -3506,7 +3582,9 @@ int32_t fused_tok_patch_row(void *handle_ptr, void *model_ptr, int64_t global_ro
     for (int32_t i = lr + 1; i <= tp->n_valid; i++) tp->tok_offs[i] += delta;
     return 0;
 }
+#endif
 
+#if !defined(NP_SPLIT_BUILD) || defined(NP_PART_8)
 typedef struct {
     const FusedTokHandle *handle;
     int32_t b_start;
@@ -3527,14 +3605,33 @@ static void *fused_phase2_worker(void *arg) {
     BfdScratch bs;
     if (bfd_scratch_init(&bs, a->seq_length) != 0) { out->err = -1; return NULL; }
 
-    size_t bins_cap = (size_t)(a->b_end - a->b_start) * 300u + 256u;
-    size_t toks_cap = bins_cap * (size_t)a->seq_length;
-    size_t pcs_cap = (size_t)(a->b_end - a->b_start) * (size_t)a->pack_batch_rows + 256u;
+    int64_t shard_r_start = (int64_t)a->b_start * (int64_t)a->pack_batch_rows;
+    int64_t shard_r_end = (int64_t)a->b_end * (int64_t)a->pack_batch_rows;
+    if (shard_r_end > h->total_valid) shard_r_end = h->total_valid;
+    int64_t shard_rows = (shard_r_end > shard_r_start) ? (shard_r_end - shard_r_start) : 0;
+    size_t shard_toks = 0u;
+    int32_t pi_scan = 0;
+    while (pi_scan + 1 < h->n_data_pages && h->page_valid_prefix[pi_scan + 1] <= shard_r_start) pi_scan++;
+    for (int64_t r = shard_r_start; r < shard_r_end; r++) {
+        while (r >= h->page_valid_prefix[pi_scan + 1]) pi_scan++;
+        const TokPage *tp = &h->pages[pi_scan];
+        int32_t lr = (int32_t)(r - h->page_valid_prefix[pi_scan]);
+        int32_t rl = tp->tok_offs[lr + 1] - tp->tok_offs[lr];
+        if (a->strategy == 0) {
+            shard_toks += (size_t)((rl >= a->seq_length) ? a->seq_length : (rl + 1));
+        } else {
+            shard_toks += (size_t)(rl + 1);
+        }
+    }
+    size_t toks_cap = shard_toks + 256u;
+    size_t bins_cap = (shard_toks / (size_t)a->seq_length) + (size_t)(a->b_end - a->b_start) * 2u + 256u;
+    size_t pcs_cap = (size_t)shard_rows + (shard_toks / (size_t)a->seq_length) + 256u;
     int32_t *ids_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *lens_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *ids_vals = (int32_t *)malloc(toks_cap * sizeof(int32_t));
     int32_t *lens_vals = (int32_t *)malloc(pcs_cap * sizeof(int32_t));
-    size_t pbuf_cap = (size_t)a->pack_batch_rows * 2u + 64u;
+    size_t max_batch_rows = (shard_rows < (int64_t)a->pack_batch_rows) ? (size_t)shard_rows : (size_t)a->pack_batch_rows;
+    size_t pbuf_cap = max_batch_rows + 64u;
     PackPiece *pbuf = (PackPiece *)malloc(pbuf_cap * sizeof(PackPiece));
     if (!ids_offs || !lens_offs || !ids_vals || !lens_vals || !pbuf) {
         free(ids_offs); free(lens_offs); free(ids_vals); free(lens_vals); free(pbuf);
@@ -3676,14 +3773,22 @@ static void *flat_pack_worker(void *arg) {
     BfdScratch bs;
     if (bfd_scratch_init(&bs, a->seq_length) != 0) { out->err = -1; return NULL; }
 
-    size_t bins_cap = (size_t)(a->b_end - a->b_start) * 300u + 256u;
-    size_t toks_cap = bins_cap * (size_t)a->seq_length;
-    size_t pcs_cap = (size_t)(a->b_end - a->b_start) * (size_t)a->pack_batch_rows + 256u;
+    int64_t shard_r_start = (int64_t)a->b_start * (int64_t)a->pack_batch_rows;
+    int64_t shard_r_end = (int64_t)a->b_end * (int64_t)a->pack_batch_rows;
+    if (shard_r_end > a->n_rows) shard_r_end = a->n_rows;
+    int64_t shard_rows = (shard_r_end > shard_r_start) ? (shard_r_end - shard_r_start) : 0;
+    size_t shard_toks = (shard_rows > 0)
+        ? (size_t)(a->tok_offs[shard_r_end] - a->tok_offs[shard_r_start]) + (size_t)shard_rows
+        : 0u;
+    size_t toks_cap = shard_toks + 256u;
+    size_t bins_cap = (shard_toks / (size_t)a->seq_length) + (size_t)(a->b_end - a->b_start) * 2u + 256u;
+    size_t pcs_cap = (size_t)shard_rows + (shard_toks / (size_t)a->seq_length) + 256u;
     int32_t *ids_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *lens_offs = (int32_t *)malloc(bins_cap * sizeof(int32_t));
     int32_t *ids_vals = (int32_t *)malloc(toks_cap * sizeof(int32_t));
     int32_t *lens_vals = (int32_t *)malloc(pcs_cap * sizeof(int32_t));
-    size_t pbuf_cap = (size_t)a->pack_batch_rows * 2u + 64u;
+    size_t max_batch_rows = (shard_rows < (int64_t)a->pack_batch_rows) ? (size_t)shard_rows : (size_t)a->pack_batch_rows;
+    size_t pbuf_cap = max_batch_rows + 64u;
     PackPiece *pbuf = (PackPiece *)malloc(pbuf_cap * sizeof(PackPiece));
     if (!ids_offs || !lens_offs || !ids_vals || !lens_vals || !pbuf) {
         free(ids_offs); free(lens_offs); free(ids_vals); free(lens_vals); free(pbuf);
@@ -3793,3 +3898,4 @@ int32_t bfd_pack_flat_shards(
     *out_n_shards = ns;
     return err;
 }
+#endif
