@@ -760,6 +760,8 @@ def _for_conditional_generation_forward(upstream):
             if all_ones_mask:
                 eff_attn_mask = None
 
+        cg_extra_kwargs = {k: v for k, v in kwargs.items() if k != "mm_encoder_outputs"}
+
         def _cg_backbone_call(**call_kwargs):
             if defer_norm and lang is not None:
                 lang._muse_defer_final_norm = True
@@ -773,7 +775,7 @@ def _for_conditional_generation_forward(upstream):
                 inputs_embeds=None,
                 use_cache=False,
                 **call_kwargs,
-                **kwargs,
+                **cg_extra_kwargs,
             )
 
         try:

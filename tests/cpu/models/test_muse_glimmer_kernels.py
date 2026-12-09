@@ -501,11 +501,11 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
     )
     assert st.entry is None
 
-    # Disallowed forward hook on layer rejected; make_inputs_require_grad on embed_tokens allowed.
-    def make_inputs_require_grad(_mod, _inp, out):
+    # Disallowed forward hook on layer rejected; make_inputs_require_grads on embed_tokens allowed.
+    def make_inputs_require_grads(_mod, _inp, out):
         return out
 
-    h_emb = m.model.language_model.embed_tokens.register_forward_hook(make_inputs_require_grad)
+    h_emb = m.model.language_model.embed_tokens.register_forward_hook(make_inputs_require_grads)
     assert not muse_cg._has_disallowed_module_hooks(
         m.model.language_model.embed_tokens, allow_embed_input_grad_hook=True
     )
@@ -524,9 +524,29 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
     assert muse_cg.muse_glimmer_cuda_graph_enabled() is False
 
     # Dropout + non-reentrant checkpointing allowed (preserves RNG); dropout + reentrant checkpointing rejected.
-    assert muse_cg._uses_non_reentrant_checkpoint(functools.partial(lambda fn: fn, use_reentrant=False)) is True
+    base_nr = functools.partial(lambda fn: fn, use_reentrant=False)
+
+    @functools.wraps(base_nr)
+    def _wrapped_nr(fn):
+        return base_nr(fn)
+
+    assert muse_cg._uses_non_reentrant_checkpoint(base_nr) is True
+    assert muse_cg._uses_non_reentrant_checkpoint(_wrapped_nr) is True
     assert muse_cg._uses_non_reentrant_checkpoint(functools.partial(lambda fn: fn, use_reentrant=True)) is False
     assert muse_cg._uses_non_reentrant_checkpoint(lambda fn: fn) is False
+
+    # Passing mm_encoder_outputs=None in kwargs must not raise duplicate-kwarg TypeError in _cg_backbone_call.
+    assert "mm_encoder_outputs" in muse_cg._HARMLESS_CG_KWARGS
+    seen_cg_kw: dict[str, object] = {}
+
+    def _dummy_model(**kw):
+        seen_cg_kw.update(kw)
+        return kw
+
+    extra = {"mm_encoder_outputs": None, "return_dict": True}
+    cg_extra = {k: v for k, v in extra.items() if k != "mm_encoder_outputs"}
+    _dummy_model(mm_encoder_outputs=None, **cg_extra)
+    assert seen_cg_kw == {"mm_encoder_outputs": None, "return_dict": True}
 
     cfg_gc = muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextConfig(
         vocab_size=64,

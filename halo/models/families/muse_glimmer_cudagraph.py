@@ -46,7 +46,10 @@ def _has_disallowed_module_hooks(module: nn.Module | None, *, allow_embed_input_
         return False
     if not allow_embed_input_grad_hook:
         return True
-    return any(getattr(hook, "__name__", "") != "make_inputs_require_grad" for hook in module._forward_hooks.values())
+    return any(
+        getattr(hook, "__name__", "") not in {"make_inputs_require_grad", "make_inputs_require_grads"}
+        for hook in module._forward_hooks.values()
+    )
 
 
 def _param_has_hooks(param: nn.Parameter) -> bool:
@@ -79,12 +82,21 @@ def _language_model(model: nn.Module) -> nn.Module | None:
     return getattr(inner, "language_model", inner)
 
 
-def _uses_non_reentrant_checkpoint(fn: object) -> bool:
-    """True when a gradient-checkpointing callable explicitly binds ``use_reentrant=False``."""
+def _uses_non_reentrant_checkpoint(fn: object, _seen: set[int] | None = None) -> bool:
+    """True when a gradient-checkpointing callable (including ``__wrapped__`` wrappers) binds ``use_reentrant=False``."""
+    if fn is None:
+        return False
+    seen = set() if _seen is None else _seen
+    if id(fn) in seen:
+        return False
+    seen.add(id(fn))
     if isinstance(fn, functools.partial):
         if fn.keywords and fn.keywords.get("use_reentrant") is False:
             return True
-        return _uses_non_reentrant_checkpoint(fn.func)
+        return _uses_non_reentrant_checkpoint(fn.func, seen)
+    wrapped = getattr(fn, "__wrapped__", None)
+    if wrapped is not None:
+        return _uses_non_reentrant_checkpoint(wrapped, seen)
     return False
 
 
