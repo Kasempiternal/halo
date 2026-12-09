@@ -570,16 +570,19 @@ def get_native_lib(profile: str = "full") -> ctypes.CDLL | None:
                 if profile == "full":
                     _native_lib = compiled
                     _native_lib_attempted = True
-    return _native_lib_cache[profile]
+        return _native_lib_cache[profile]
 
 
 def get_native_lib_with_symbol(symbol: str, fallback_profile: str = "full") -> ctypes.CDLL | None:
     """Reuse any already-compiled native profile exposing ``symbol`` before compiling ``fallback_profile``."""
     if not _native_env_enabled():
         return None
-    if _native_lib_attempted and _native_lib is not None and hasattr(_native_lib, symbol):
-        return _native_lib
-    for cached in _native_lib_cache.values():
+    with _native_lib_lock:
+        full_lib = _native_lib if _native_lib_attempted else None
+        cached_libs = tuple(_native_lib_cache.values())
+    if full_lib is not None and hasattr(full_lib, symbol):
+        return full_lib
+    for cached in cached_libs:
         if cached is not None and hasattr(cached, symbol):
             return cached
     return get_native_lib(fallback_profile)
