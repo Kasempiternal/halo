@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import weakref
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from halo.distributed.expert_parallel.families.gemma4_cudagraph import (
     register_gemma4_cudagraph_runner,
 )
 from halo.distributed.expert_parallel.families.gemma4_dualpipe import Gemma4DualPipeFFNFunction
+from halo.kernels import gemma4_d512_attn, masked_softcap_ce, moe_quack_grouped
 from halo.kernels import grad_norm as gn_mod
 from halo.kernels.fused_causal_softmax import fused_causal_matmul_global_attention
 from halo.kernels.fused_glu import GluCombine
@@ -625,6 +627,21 @@ def test_grad_norm_weakref_eviction_and_chunk_cat_zero_dim_guard():
 
     empty_grad = torch.empty((0, 4), dtype=torch.bfloat16)
     assert fsdp_mod._get_or_build_chunk_cat_plan(SimpleNamespace(device=torch.device("cpu")), [empty_grad], 2) is None
+
+
+def test_w30_gemma4_defaults_and_quack_vscale_pin(monkeypatch):
+    monkeypatch.delenv("HALO_D512_SM90_MIN_SEQ", raising=False)
+    assert gemma4_d512_attn.sm90_d512_min_seq() == 8192
+
+    monkeypatch.delenv("HALO_QUACK_SONIC_GATED", raising=False)
+    monkeypatch.setattr(moe_quack_grouped, "_load_quack_sonic_modules", lambda: (object(), object(), object()))
+    assert moe_quack_grouped.quack_sonic_gated_available() is False
+    monkeypatch.setenv("HALO_QUACK_SONIC_GATED", "1")
+    assert moe_quack_grouped.quack_sonic_gated_available() is True
+
+    # Ensure _load_quack_ce_runtime pins vscale_epi's per-row scale as ColVecLoad so m == n chunks never fail.
+    src = inspect.getsource(masked_softcap_ce._load_quack_ce_runtime)
+    assert 'ops={"v": epi_ops.ColVecLoad("v")}' in src
 
 
 if __name__ == "__main__":

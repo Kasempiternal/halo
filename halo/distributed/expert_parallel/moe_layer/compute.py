@@ -118,7 +118,7 @@ class EPExpertComputeMixin:
         """Whether Hopper SM90 SonicMoE fused ``gemm_gated``/``gemm_dgated`` should store ``gate_up_proj``
         in contiguous interleaved ``[E, H, 2M]`` layout (``[g0, u0, g1, u1, ...]`` along dim -1)."""
         if not (
-            env_flag("HALO_QUACK_SONIC_GATED", True)
+            env_flag("HALO_QUACK_SONIC_GATED", False)
             and env_flag("HALO_FUSED_GROUPED_MOE", True)
             and env_flag("HALO_QUACK_GROUPED_MM", True)
             and self._use_grouped_mm

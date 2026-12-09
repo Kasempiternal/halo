@@ -479,6 +479,12 @@ def _load_quack_ce_runtime() -> dict[str, Any] | None:
                             stat = combine(stat, s_stats[r, g, w])
                         m_out[row0 + r, g0 + g] = stat
 
+    # Explicitly pin per-row scale `v` as ColVecLoad so square chunks (m == n, e.g. n_rows == hidden_size == 2816)
+    # never trip QuACK's ambiguous row/col operand inference.
+    @epi_frontend.gemm_epilogue(ops={"v": epi_ops.ColVecLoad("v")})
+    def _vscale_epi(acc, v):
+        return {"D": acc * v}
+
     return {
         "cutlass": cutlass_mod,
         "cute": cute,
@@ -490,7 +496,7 @@ def _load_quack_ce_runtime() -> dict[str, Any] | None:
         "identity_epi": epi_library.identity_epi,
         "dx_scale": quack_lce._lce_dx_scale,
         "dw_scale": quack_lce._lce_dw_scale,
-        "vscale_epi": quack_lce._lce_vscale_epi,
+        "vscale_epi": _vscale_epi,
         "glue_strip": quack_lce._lce_glue_strip,
         "transform_a_operand": op_host.transform_a_operand,
     }
@@ -1719,7 +1725,11 @@ class _Gemma4MaskedSoftcapCE(torch.autograd.Function):
                             has_inv_denom_ptr,
                         )
                     else:
-                        use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
+                        use_mufu_ce = (
+                            device.type == "cuda"
+                            and torch.cuda.get_device_capability(device)[0] >= 9
+                            and not torch.are_deterministic_algorithms_enabled()
+                        )
                         _softcap_ce_inplace_kernel[(rows_valid,)](
                             logits_c,
                             tc,

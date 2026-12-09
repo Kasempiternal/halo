@@ -847,7 +847,7 @@ def _load_quack_sonic_modules() -> tuple[Any, Any, Any] | None:
 def quack_sonic_gated_available() -> bool:
     """Whether SM90 SonicMoE fused ``gemm_gated``/``gemm_dgated`` is enabled and available on this GPU."""
     return (
-        env_flag("HALO_QUACK_SONIC_GATED", True)
+        env_flag("HALO_QUACK_SONIC_GATED", False)
         and env_flag("HALO_QUACK_GROUPED_MM", True)
         and not torch.are_deterministic_algorithms_enabled()
         and _load_quack_sonic_modules() is not None

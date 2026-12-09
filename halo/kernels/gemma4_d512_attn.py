@@ -2640,7 +2640,7 @@ def get_gemma4_d512_ext() -> Any | None:
 
 def sm90_d512_min_seq() -> int:
     """Minimum sequence length for routing global D=512 attention to the SM90a WGMMA+TMA kernel."""
-    return env_non_negative_int("HALO_D512_SM90_MIN_SEQ", 2048)
+    return env_non_negative_int("HALO_D512_SM90_MIN_SEQ", 8192)
 
 
 def can_use_gemma4_d512_sm90(

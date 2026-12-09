@@ -754,7 +754,7 @@ def _matmul_global_attention(
     group = heads // kv_heads
     causal = attention_mask is None and is_causal and q_len > 1
     if causal and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
-        sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "full").strip().lower()
+        sm_mode = (env_str("HALO_FUSED_GLOBAL_SOFTMAX") or "bwd").strip().lower()
         if sm_mode == "bwd":
             return fused_causal_matmul_global_attention(query, key, value, scaling, save_fp32=True, exact_fwd=True)
         if sm_mode in ("bf16", "full_bf16"):
