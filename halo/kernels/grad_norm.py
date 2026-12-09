@@ -235,7 +235,7 @@ def _acquire_staging_slot(device: torch.device) -> list[Any]:
             pool.append(pool.pop(idx))
             return slot
     if len(pool) < _MAX_STAGING_SLOTS:
-        slot = [None, torch.empty(3 * _TABLE_SIZE, dtype=torch.int64, pin_memory=True)]
+        slot = [None, torch.empty(3 * _TABLE_SIZE, dtype=torch.int64, pin_memory=device.type == "cuda")]
         pool.append(slot)
         return slot
     oldest = pool.pop(0)
