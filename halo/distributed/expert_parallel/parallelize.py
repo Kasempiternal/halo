@@ -6,7 +6,6 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
-from halo.distributed.expert_parallel.families.nemotron_h import register_nemotron_selective_checkpointing
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.grad_sync import coalesce_ep_layer_grad_hooks
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
@@ -66,7 +65,6 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
     else:
         # Registered here so every EP-patch entry point gets it. Idempotent.
         register_forward_generation_hook(model)
-        register_nemotron_selective_checkpointing(model, ep_config=ep_config)
         coalesce_ep_layer_grad_hooks(model, layers_per_bucket=5)
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 

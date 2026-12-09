@@ -5,6 +5,12 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.kernels.moe_quack_grouped import (
+    can_use_quack_grouped_mm,
+    compute_expert_desc_permute,
+    quack_grouped_mm,
+)
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -22,8 +28,33 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    cu = (
+        F.pad(offs, (1, 0))
+        if (
+            offs is not None
+            and (
+                (needs_a and can_use_quack_grouped_mm(grad_output, mat_b.transpose(-2, -1)))
+                or (needs_b and can_use_quack_grouped_mm(mat_a, grad_output, transpose_a=True))
+            )
+        )
+        else None
+    )
+    if needs_a:
+        mat_bt = mat_b.transpose(-2, -1)
+        if cu is not None and can_use_quack_grouped_mm(grad_output, mat_bt):
+            grad_a = quack_grouped_mm(grad_output, mat_bt, offs, cu_seqlens=cu)
+        else:
+            grad_a = F.grouped_mm(grad_output, mat_bt, offs=offs)
+    else:
+        grad_a = None
+    if needs_b:
+        if cu is not None and can_use_quack_grouped_mm(mat_a, grad_output, transpose_a=True):
+            perm = compute_expert_desc_permute(cu)
+            grad_b = quack_grouped_mm(mat_a, grad_output, offs, transpose_a=True, cu_seqlens=cu, batch_idx_permute=perm)
+        else:
+            grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
+    else:
+        grad_b = None
     return grad_a, grad_b
 
 
@@ -36,6 +67,8 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
+        if offs is not None and can_use_quack_grouped_mm(mat_a, mat_b):
+            return quack_grouped_mm(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

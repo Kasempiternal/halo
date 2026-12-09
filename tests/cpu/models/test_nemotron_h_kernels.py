@@ -18,14 +18,7 @@ from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher, _wire_ready
-from halo.distributed.expert_parallel.families.nemotron_h import (
-    EPNemotronHMoELayer,
-    _is_nemotron_block,
-    _local_param_bytes,
-    _selective_gc_pre_hook,
-    plan_nemotron_selective_checkpointing,
-    register_nemotron_selective_checkpointing,
-)
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin, coalesce_ep_layer_grad_hooks
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
 from halo.entrypoints.model_setup import default_offline_grpo_attn_implementation
@@ -122,52 +115,6 @@ def test_nemotron_patches_are_idempotent_on_norm_and_mlp():
     assert nemotron_modeling.NemotronHMLP.forward is mlp_fwd
 
 
-def test_selective_checkpointing_plan_prioritizes_moe_and_respects_budget():
-    kinds = ["mamba", "moe", "mamba", "moe", "attention", "moe"] * 8 + ["mamba", "moe", "mamba", "moe"]
-    hbm = 80 << 30
-    static_sft = 40 << 30
-
-    # Small sequence (1k): plenty of headroom -> uncheckpoints all blocks.
-    u_1k = plan_nemotron_selective_checkpointing(kinds, 1024, static_sft, hbm)
-    assert len(u_1k) == len(kinds)
-
-    # Medium sequence (8k): partial headroom -> prioritizes MoE blocks first (later layers first).
-    u_8k = plan_nemotron_selective_checkpointing(kinds, 8192, static_sft, hbm)
-    assert 0 < len(u_8k) < len(kinds)
-    assert all(kinds[i] in ("moe", "attention") for i in u_8k)
-
-    # Large max-batch (49152 tokens): zero headroom -> keeps all layers checkpointed (no OOM).
-    u_max = plan_nemotron_selective_checkpointing(kinds, 49152, static_sft, hbm)
-    assert len(u_max) == 0
-
-
-def test_is_nemotron_block_matches_fsdp_subclass_and_local_param_bytes():
-    class NemotronHBlock(nn.Module):
-        pass
-
-    class FSDPNemotronHBlock(NemotronHBlock):
-        pass
-
-    assert _is_nemotron_block(NemotronHBlock()) is True
-    assert _is_nemotron_block(FSDPNemotronHBlock()) is True
-    assert _is_nemotron_block(nn.Linear(4, 4)) is False
-
-    plain = nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16))
-    assert _local_param_bytes(plain) == 8 * 4 * 2
-
-    class _FakeDTensor:
-        def __init__(self):
-            self._local_tensor = torch.zeros(4, dtype=torch.bfloat16)
-
-        def numel(self):
-            return 32
-
-        def element_size(self):
-            return 2
-
-    assert _local_param_bytes(_FakeDTensor()) == 4 * 2
-
-
 def test_pad_hidden_width_cpu_zero_pads_tail():
     x = torch.randn(5, 13, dtype=torch.bfloat16)
     y = pad_hidden_width(x, 16)
@@ -175,24 +122,6 @@ def test_pad_hidden_width_cpu_zero_pads_tail():
     assert torch.equal(y[:, :13], x)
     assert torch.all(y[:, 13:] == 0)
     assert pad_hidden_width(x, 13) is x
-
-
-def test_register_selective_checkpointing_hooks_backbone():
-    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
-    model = NemotronHForCausalLM(cfg).cpu()
-    ep_cfg = single_process_ep_config(cfg.n_routed_experts)
-    for layer in model.model.layers:
-        if type(layer.mixer).__name__ == "NemotronHMoE":
-            layer.mixer = EPNemotronHMoELayer(layer.mixer, ep_cfg).cpu()
-
-    register_nemotron_selective_checkpointing(model)
-    assert _selective_gc_pre_hook in model.model._forward_pre_hooks.values()
-    assert _selective_gc_pre_hook not in model._forward_pre_hooks.values()
-    assert model.model._nemotron_root_ref() is model
-    # Idempotent second registration.
-    n_hooks = len(model.model._forward_pre_hooks)
-    register_nemotron_selective_checkpointing(model)
-    assert len(model.model._forward_pre_hooks) == n_hooks
 
 
 def test_offline_grpo_packed_scoring_matches_padded_on_nemotron_h():
@@ -651,33 +580,6 @@ def test_packed_token_align_gated_off_under_balancing_and_routing_replay():
     assert scorer._effective_packed_token_align(model) == 1
     del model.router.balancing_biases
     assert scorer._effective_packed_token_align(model) == 256
-
-
-def test_selective_gc_respects_gradient_checkpointing_disable():
-    class NemotronHBlock(nn.Module):
-        block_type = "attention"
-
-        def __init__(self):
-            super().__init__()
-            self.w = nn.Parameter(torch.zeros(2))
-            self.gradient_checkpointing = True
-
-    class _Backbone(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.gradient_checkpointing = True
-            self.b0 = NemotronHBlock()
-
-    backbone = _Backbone()
-    backbone.train()
-    # Populate cache while enabled (CPU param triggers safe fallback leaving b0.gradient_checkpointing=True).
-    _selective_gc_pre_hook(backbone, (), {"input_ids": torch.zeros(1, 8, dtype=torch.long)})
-    assert backbone._nemotron_gc_cache is not None
-    # Simulate model.gradient_checkpointing_disable().
-    backbone.gradient_checkpointing = False
-    _selective_gc_pre_hook(backbone, (), {"input_ids": torch.zeros(1, 8, dtype=torch.long)})
-    assert backbone.b0.gradient_checkpointing is False
-    assert backbone._nemotron_gc_cache is None
 
 
 def test_reattach_and_coalesce_ep_layer_grad_hooks_idempotent():
