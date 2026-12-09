@@ -35,6 +35,12 @@ from halo.kernels.inkling2_attention import (
     inkling2_triton_relative_attention_compact,
     warm_inkling2_triton_attention,
 )
+from halo.kernels.sm90_inkling2_fused import (
+    begin_hoisted_message_pass,
+    can_hoist_message_pass,
+    run_zerom_message_gate_qkv,
+    run_zerom_message_gate_single,
+)
 from halo.kernels.softcap_cross_entropy import fused_masked_softcap_ce, warm_softcap_ce_kernel
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import RecomputeScope, patch_layer_forward, scoped_checkpoint_func
@@ -824,13 +830,17 @@ def _run_attn_sublayer(
     attn_mask: torch.Tensor | None,
     conv_mask: torch.Tensor | None,
     position_ids: torch.Tensor,
+    msg_pass: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     dtype = hidden_states.dtype
     block_residual = hidden_states
     is_full = layer.attention_type == "full_attention"
     has_msg = msg_mod is not None and prev_hidden is not None
+    use_hoisted = msg_pass is not None and has_msg and dtype == torch.bfloat16
 
-    if has_msg:
+    if use_hoisted:
+        q_msg = k_msg = v_msg = mlp_msg = None
+    elif has_msg:
         # Runs INSIDE checkpoint frame: keeps only (prev_blocks, prev_hidden) shared across all loop layers.
         q_layer = msg_mod.query[loop_layer_idx]
         if can_fuse_block_attn_res(len(prev_blocks), q_layer.shape[0], prev_hidden, prev_blocks):
@@ -844,12 +854,18 @@ def _run_attn_sublayer(
     else:
         q_msg = k_msg = v_msg = mlp_msg = None
 
+    g_base = loop_layer_idx * 4
     if is_full:
         if layer.attention_input is None:
             qh = kh = vh = hidden_states
         else:
             qh, kh, vh = _block_attention_residual_forward(layer.attention_input, blocks, hidden_states)
-        if has_msg:
+        if use_hoisted:
+            ptok, pstate = msg_pass
+            q_ln = run_zerom_message_gate_single(layer.q_message_gate, qh, layer.q_input_layernorm, ptok, pstate, g_base)
+            k_ln = run_zerom_message_gate_single(layer.k_message_gate, kh, layer.k_input_layernorm, ptok, pstate, g_base + 1)
+            v_ln = run_zerom_message_gate_single(layer.v_message_gate, vh, layer.v_input_layernorm, ptok, pstate, g_base + 2)
+        elif has_msg:
             q_ln = _message_gate_rms_norm_forward(layer.q_message_gate, qh, q_msg, layer.q_input_layernorm, dtype)
             k_ln = _message_gate_rms_norm_forward(layer.k_message_gate, kh, k_msg, layer.k_input_layernorm, dtype)
             v_ln = _message_gate_rms_norm_forward(layer.v_message_gate, vh, v_msg, layer.v_input_layernorm, dtype)
@@ -864,7 +880,10 @@ def _run_attn_sublayer(
             else _block_attention_residual_forward(layer.attention_input, blocks, hidden_states)[0]
         )
         ln = layer.input_layernorm
-        if has_msg:
+        if use_hoisted:
+            ptok, pstate = msg_pass
+            q_ln, k_ln, v_ln = run_zerom_message_gate_qkv(layer, h, ln, ptok, pstate, g_base)
+        elif has_msg:
             q_ln = _message_gate_rms_norm_forward(layer.q_message_gate, h, q_msg, ln, dtype)
             k_ln = _message_gate_rms_norm_forward(layer.k_message_gate, h, k_msg, ln, dtype)
             v_ln = _message_gate_rms_norm_forward(layer.v_message_gate, h, v_msg, ln, dtype)
@@ -912,10 +931,15 @@ def _run_mlp_sublayer(
     *,
     ckpt_mlp: bool = False,
     preserve_rng_state: bool = True,
+    msg_pass: tuple | None = None,
+    loop_layer_idx: int = 0,
 ) -> torch.Tensor:
     h = _block_attention_residual_forward(layer.mlp_input, mlp_blocks, residual)[0]
     pln = layer.post_attention_layernorm
-    if mlp_msg is not None:
+    if msg_pass is not None and out_dtype == torch.bfloat16:
+        ptok, pstate = msg_pass
+        mlp_in = run_zerom_message_gate_single(layer.mlp_message_gate, h, pln, ptok, pstate, loop_layer_idx * 4 + 3)
+    elif mlp_msg is not None:
         mlp_in = _message_gate_rms_norm_forward(layer.mlp_message_gate, h, mlp_msg, pln, out_dtype)
     else:
         mlp_in = fused_rms_norm(h, pln.weight, pln.variance_epsilon, out_dtype=out_dtype)
@@ -1549,6 +1573,7 @@ def _text_model_forward(upstream):
                 prev_blocks: tuple[torch.Tensor, ...] = (),
                 prev_hidden: torch.Tensor | None = None,
                 loop_layer_idx: int = 0,
+                msg_pass: tuple | None = None,
             ) -> torch.Tensor:
                 nonlocal call_idx, prev_offload_box
                 mode = plan[call_idx]
@@ -1561,19 +1586,24 @@ def _text_model_forward(upstream):
 
                 if mode == "none":
                     residual, mlp_msg = _run_attn_sublayer(
-                        layer, h_in, cur_blocks, msg_mod, loop_layer_idx, prev_blocks, prev_hidden, amask, conv_m, pos
+                        layer, h_in, cur_blocks, msg_mod, loop_layer_idx, prev_blocks, prev_hidden,
+                        amask, conv_m, pos, msg_pass=msg_pass,
                     )
                     mlp_blocks = (*cur_blocks, h_in) if layer.is_block_boundary else cur_blocks
-                    return _run_mlp_sublayer(layer, residual, mlp_blocks, mlp_msg, conv_m, pos, dtype)
+                    return _run_mlp_sublayer(
+                        layer, residual, mlp_blocks, mlp_msg, conv_m, pos, dtype,
+                        msg_pass=msg_pass, loop_layer_idx=loop_layer_idx,
+                    )
 
                 if mode == "moe_only":
                     residual, mlp_msg = _run_attn_sublayer(
-                        layer, h_in, cur_blocks, msg_mod, loop_layer_idx, prev_blocks, prev_hidden, amask, conv_m, pos
+                        layer, h_in, cur_blocks, msg_mod, loop_layer_idx, prev_blocks, prev_hidden,
+                        amask, conv_m, pos, msg_pass=msg_pass,
                     )
                     mlp_blocks = (*cur_blocks, h_in) if layer.is_block_boundary else cur_blocks
                     return _run_mlp_sublayer(
                         layer, residual, mlp_blocks, mlp_msg, conv_m, pos, dtype, ckpt_mlp=True,
-                        preserve_rng_state=preserve_rng,
+                        preserve_rng_state=preserve_rng, msg_pass=msg_pass, loop_layer_idx=loop_layer_idx,
                     )
 
                 if mode == "attn_only":
@@ -1638,12 +1668,26 @@ def _text_model_forward(upstream):
                     blocks = (*blocks, hidden_states)
                 hidden_states = new_h
 
+            core_layers = self.layers[loop_start:loop_end]
+            n_core = len(core_layers)
             for _loop_idx in range(1, num_passes):
                 prev_blocks = blocks[num_pre_blocks + 1 :]
                 prev_hidden = hidden_states
                 hidden_states, blocks = pre_loop_h, pre_loop_blocks
-                for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
-                    new_h = _exec_layer(layer, hidden_states, blocks, prev_blocks, prev_hidden, loop_layer_idx)
+                pass_modes = plan[call_idx : call_idx + n_core]
+                msg_pass = (
+                    begin_hoisted_message_pass(self.message_input, core_layers, prev_blocks, prev_hidden)
+                    if (
+                        dtype == torch.bfloat16
+                        and all(m in ("none", "moe_only") for m in pass_modes)
+                        and can_hoist_message_pass(self.message_input, core_layers, prev_blocks, prev_hidden)
+                    )
+                    else None
+                )
+                for loop_layer_idx, layer in enumerate(core_layers):
+                    new_h = _exec_layer(
+                        layer, hidden_states, blocks, prev_blocks, prev_hidden, loop_layer_idx, msg_pass=msg_pass
+                    )
                     if layer.is_block_boundary:
                         blocks = (*blocks, hidden_states)
                     hidden_states = new_h

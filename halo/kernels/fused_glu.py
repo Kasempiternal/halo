@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.sm90_inkling2_fused import get_fused_ext as _get_ink2_fused_ext
 
 logger = logging.getLogger(__name__)
 
@@ -403,6 +404,50 @@ def glu_backward_adjoint(
         return
     write_dgu = dgate is not None and dup is not None
     write_dw = dw is not None
+    if (
+        combine.activation == _SOFTCAPPED_SILU
+        and width == 1152
+        and gate.is_cuda
+        and gate.dtype == torch.bfloat16
+        and up.dtype == torch.bfloat16
+        and u_grad.dtype == torch.bfloat16
+        and weights.dtype == torch.bfloat16
+        and gate.stride(-1) == 1
+        and up.stride(-1) == 1
+        and (gate.data_ptr() & 7) == 0
+        and (up.data_ptr() & 7) == 0
+        and (gate.stride(0) & 3) == 0
+        and (up.stride(0) & 3) == 0
+        and (
+            not write_dgu
+            or (
+                dgate.dtype == torch.bfloat16
+                and dup.dtype == torch.bfloat16
+                and dgate.stride(-1) == 1
+                and dup.stride(-1) == 1
+                and (dgate.data_ptr() & 7) == 0
+                and (dup.data_ptr() & 7) == 0
+                and (dgate.stride(0) & 3) == 0
+                and (dup.stride(0) & 3) == 0
+            )
+        )
+        and (not write_dw or dw.dtype == torch.float32)
+    ):
+        ext = _get_ink2_fused_ext()
+        if ext is not None:
+            ext.softcapped_silu_bwd_adjoint_1152(
+                gate,
+                up,
+                u_grad.contiguous().view(n_rows, width),
+                weights.contiguous(),
+                dgate if write_dgu else None,
+                dup if write_dgu else None,
+                dw if write_dw else None,
+                float(combine.alpha),
+                float(combine.limit),
+                True,
+            )
+            return
     block_m = 512 if width > 512 else 256
     _glu_bwd_adjoint_kernel[(n_rows,)](
         gate,
@@ -445,6 +490,22 @@ def _kernel_args(combine: GluCombine) -> dict:
 
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
+    if (
+        combine.activation == _SOFTCAPPED_SILU
+        and (width & 7) == 0
+        and gate.is_cuda
+        and gate.dtype == torch.bfloat16
+        and up.dtype == torch.bfloat16
+        and gate.stride(-1) == 1
+        and up.stride(-1) == 1
+        and (gate.data_ptr() & 15) == 0
+        and (up.data_ptr() & 15) == 0
+        and (gate.stride(0) & 7) == 0
+        and (up.stride(0) & 7) == 0
+    ):
+        ext = _get_ink2_fused_ext()
+        if ext is not None:
+            return ext.softcapped_silu_fwd(gate, up, float(combine.alpha), float(combine.limit))
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)

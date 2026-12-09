@@ -13,6 +13,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh as tl_tanh
 
+from halo.kernels.sm90_inkling2_fused import can_use_cuda_bar_2304
+from halo.kernels.sm90_inkling2_fused import get_fused_ext as _get_ink2_fused_ext
+
 _BAR_BLOCK_H = 256
 _MAX_TUPLE_BLOCKS = 4
 _packed_base_w_cache: dict[tuple[int, ...], tuple[tuple[weakref.ref[torch.Tensor], ...], tuple[int, ...], tuple[int, ...], torch.Tensor]] = {}
@@ -819,11 +822,30 @@ class _FusedBlockAttnResTuple(torch.autograd.Function):
         hidden = orig_shape[-1]
         n_blocks = len(blocks)
         q_orig_shape = query.shape
-        q2d = query.float().contiguous().view(-1, hidden)
-        n_queries = q2d.shape[0]
         p2d = _as_2d_rows(partial, hidden)
         n_rows = p2d.shape[0]
         b2d = tuple(_as_2d_rows(b, hidden) for b in blocks)
+        q_raw_2d = query.reshape(-1, hidden)
+        if not q_raw_2d.is_contiguous():
+            q_raw_2d = q_raw_2d.contiguous()
+        xs_all = (*b2d, p2d)
+        if hidden == 2304 and n_rows > 0 and can_use_cuda_bar_2304(xs_all, q_raw_2d):
+            ext = _get_ink2_fused_ext()
+            if ext is not None:
+                outs, rstd, weights = ext.block_attn_res_fwd_2304(
+                    list(xs_all), q_raw_2d, float(eps), hidden**-0.5
+                )
+                ctx.save_for_backward(p2d, q_raw_2d, rstd, weights, *b2d)
+                ctx.orig_shape = orig_shape
+                ctx.q_orig_shape = q_orig_shape
+                ctx.q_dtype = query.dtype
+                ctx.n_blocks = n_blocks
+                ctx.n_queries = q_raw_2d.shape[0]
+                ctx.used_cuda_bar = True
+                return tuple(o.view(orig_shape) for o in outs)
+
+        q2d = q_raw_2d.float()
+        n_queries = q2d.shape[0]
         dummy = b2d[0] if n_blocks > 0 else p2d
         b_pad = [b2d[i] if i < n_blocks else dummy for i in range(_MAX_TUPLE_BLOCKS)]
 
@@ -873,6 +895,7 @@ class _FusedBlockAttnResTuple(torch.autograd.Function):
         ctx.q_dtype = query.dtype
         ctx.n_blocks = n_blocks
         ctx.n_queries = n_queries
+        ctx.used_cuda_bar = False
         return tuple(o.view(orig_shape) for o in outs)
 
     @staticmethod
@@ -902,6 +925,19 @@ class _FusedBlockAttnResTuple(torch.autograd.Function):
         ]
         any_do = any(d is not None for d in dos)
         if n_rows > 0 and any_do and (need_p or need_q or any(need_b)):
+            if getattr(ctx, "used_cuda_bar", False) and not need_q:
+                ext = _get_ink2_fused_ext()
+                if ext is not None:
+                    dos_c = [d if (d is None or (d.is_contiguous() and (d.data_ptr() & 15) == 0)) else d.contiguous() for d in dos]
+                    ext.block_attn_res_bwd_2304(
+                        [*b2d, p2d], q2d, dos_c, rstd, weights, [*grad_b, grad_p], hidden**-0.5
+                    )
+                    return (
+                        grad_p.view(orig_shape) if grad_p is not None else None,
+                        None,
+                        None,
+                        *(g.view(orig_shape) if g is not None else None for g in grad_b),
+                    )
             first_do = next(d for d in dos if d is not None)
             do_ptrs = [dos[i] if (i < n_queries and dos[i] is not None) else first_do for i in range(4)]
             has_do = [i < n_queries and dos[i] is not None for i in range(4)]
@@ -2936,24 +2972,40 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
             if use_1pass:
                 with torch.amp.autocast("cuda", enabled=False):
                     fm = torch.mm(g, w_fm.t())
-                bh_pad = max(64, triton.next_power_of_2(hidden))
-                _tanh_mix_rmsnorm_fwd_1pass_kernel[(n_rows,)](
-                    h2d,
-                    m2d,
-                    fm,
-                    lw,
-                    out,
-                    rstd_out,
-                    n_rows,
-                    h2d.stride(0),
-                    m2d.stride(0),
-                    fm.stride(0),
-                    out.stride(0),
-                    float(ln_eps),
-                    H=hidden,
-                    BH_PAD=bh_pad,
-                    num_warps=4,
-                )
+                used_cuda_mix = False
+                if (
+                    hidden == 2304
+                    and out_dtype == torch.bfloat16
+                    and fm.dtype == torch.bfloat16
+                    and lw.dtype == torch.bfloat16
+                    and h2d.dtype in (torch.bfloat16, torch.float32)
+                    and m2d.dtype in (torch.bfloat16, torch.float32)
+                    and (h2d.data_ptr() & 15) == 0
+                    and (m2d.data_ptr() & 15) == 0
+                ):
+                    ext = _get_ink2_fused_ext()
+                    if ext is not None:
+                        out, rstd_out = ext.tanh_mix_rmsnorm_fwd_2304(h2d, m2d, fm, lw, float(ln_eps))
+                        used_cuda_mix = True
+                if not used_cuda_mix:
+                    bh_pad = max(64, triton.next_power_of_2(hidden))
+                    _tanh_mix_rmsnorm_fwd_1pass_kernel[(n_rows,)](
+                        h2d,
+                        m2d,
+                        fm,
+                        lw,
+                        out,
+                        rstd_out,
+                        n_rows,
+                        h2d.stride(0),
+                        m2d.stride(0),
+                        fm.stride(0),
+                        out.stride(0),
+                        float(ln_eps),
+                        H=hidden,
+                        BH_PAD=bh_pad,
+                        num_warps=4,
+                    )
                 del fm
             else:
                 block_m = 16 if n_rows <= 2048 else 32
@@ -3007,31 +3059,48 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                 with torch.amp.autocast("cuda", enabled=False):
                     fm = torch.mm(g, w_fm.t())
                 dfm = torch.empty((n_rows, 2 * hidden), device=dy.device, dtype=w_fm.dtype)
-                bh_pad = max(64, triton.next_power_of_2(hidden))
-                _tanh_mix_rmsnorm_bwd_1pass_kernel[(n_rows,)](
-                    h2d,
-                    m2d,
-                    fm,
-                    lw,
-                    rstd_out,
-                    dy2d,
-                    dh if dh is not None else dy2d,
-                    dm if dm is not None else dy2d,
-                    dfm,
-                    n_rows,
-                    h2d.stride(0),
-                    m2d.stride(0),
-                    fm.stride(0),
-                    dy2d.stride(0),
-                    dh.stride(0) if dh is not None else 0,
-                    dm.stride(0) if dm is not None else 0,
-                    dfm.stride(0),
-                    H=hidden,
-                    BH_PAD=bh_pad,
-                    WRITE_DH=need_h,
-                    WRITE_DM=need_m,
-                    num_warps=4,
-                )
+                used_cuda_mix = False
+                if (
+                    hidden == 2304
+                    and dy2d.dtype == torch.bfloat16
+                    and fm.dtype == torch.bfloat16
+                    and lw.dtype == torch.bfloat16
+                    and h2d.dtype in (torch.bfloat16, torch.float32)
+                    and m2d.dtype in (torch.bfloat16, torch.float32)
+                    and (h2d.data_ptr() & 15) == 0
+                    and (m2d.data_ptr() & 15) == 0
+                    and (dy2d.data_ptr() & 15) == 0
+                ):
+                    ext = _get_ink2_fused_ext()
+                    if ext is not None:
+                        ext.tanh_mix_rmsnorm_bwd_2304(h2d, m2d, fm, lw, rstd_out, dy2d, dh, dm, dfm)
+                        used_cuda_mix = True
+                if not used_cuda_mix:
+                    bh_pad = max(64, triton.next_power_of_2(hidden))
+                    _tanh_mix_rmsnorm_bwd_1pass_kernel[(n_rows,)](
+                        h2d,
+                        m2d,
+                        fm,
+                        lw,
+                        rstd_out,
+                        dy2d,
+                        dh if dh is not None else dy2d,
+                        dm if dm is not None else dy2d,
+                        dfm,
+                        n_rows,
+                        h2d.stride(0),
+                        m2d.stride(0),
+                        fm.stride(0),
+                        dy2d.stride(0),
+                        dh.stride(0) if dh is not None else 0,
+                        dm.stride(0) if dm is not None else 0,
+                        dfm.stride(0),
+                        H=hidden,
+                        BH_PAD=bh_pad,
+                        WRITE_DH=need_h,
+                        WRITE_DM=need_m,
+                        num_warps=4,
+                    )
                 del fm
                 with torch.amp.autocast("cuda", enabled=False):
                     dg = torch.mm(dfm, w_fm)

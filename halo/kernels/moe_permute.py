@@ -3,11 +3,14 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.sm90_inkling2_fused import get_fused_ext as _get_ink2_fused_ext
 
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
@@ -115,8 +118,21 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    block_h = 256 if (hidden % 256 == 0 and hidden % _BLOCK_H != 0) else _BLOCK_H
-    grid = (n_out, triton.cdiv(hidden, block_h))
+    if (
+        hidden == 2304
+        and top_k == 8
+        and src.dtype == torch.bfloat16
+        and inv_map.dtype == torch.int64
+        and (weight is None or weight.dtype == torch.bfloat16)
+        and (src.data_ptr() & 15) == 0
+        and os.environ.get("HALO_CUDA_GATHER_REDUCE", "0") == "1"
+    ):
+        ext = _get_ink2_fused_ext()
+        if ext is not None:
+            return ext.gather_reduce_2304_k8(
+                src, inv_map.contiguous(), weight.contiguous() if weight is not None else None
+            )
+    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -126,7 +142,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=block_h,
+        BLOCK_H=_BLOCK_H,
     )
     return out
 
@@ -203,7 +219,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=256 if (hidden % 256 == 0 and hidden % _BLOCK_H != 0) else _BLOCK_H,
+                BLOCK_H=_BLOCK_H,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

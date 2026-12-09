@@ -1400,6 +1400,53 @@ void sm90_fa3_bwd_dq_drs_kernel(
   }
 }
 
+// 4. Fast vectorized uint4 bwd_prep kernel (HEAD_DIM=128: 16 threads x 8 bf16 = 1 row, 16 rows/CTA)
+template <bool WRITE_DSINK>
+__global__ __launch_bounds__(256)
+void sm90_fa3_bwd_prep_kernel(
+    const __nv_bfloat16* __restrict__ Out,
+    const __nv_bfloat16* __restrict__ dO,
+    const float* __restrict__ LSE,
+    const __nv_bfloat16* __restrict__ Sinks,
+    float* __restrict__ Delta,
+    __nv_bfloat16* __restrict__ dSinks,
+    int B, int S, int H,
+    int64_t ss_b, int64_t ss_h, int64_t ss_s,
+    int64_t sds_b, int64_t sds_h, int64_t sds_s)
+{
+  const int row_id = blockIdx.x * 16 + (threadIdx.x >> 4);
+  const int lane16 = threadIdx.x & 15;
+  const int total_rows = B * S * H;
+  if (row_id >= total_rows) return;
+  const int h = row_id % H;
+  const int bs = row_id / H;
+  const int s = bs % S;
+  const int b = bs / S;
+  const int64_t base128 = int64_t(row_id) * 128 + lane16 * 8;
+  uint4 vo = *reinterpret_cast<const uint4*>(Out + base128);
+  uint4 vd = *reinterpret_cast<const uint4*>(dO + base128);
+  float acc = 0.0f;
+  auto accum2 = [&](uint32_t a, uint32_t b2) {
+    float a0 = __uint_as_float(a << 16), a1 = __uint_as_float(a & 0xFFFF0000u);
+    float b0 = __uint_as_float(b2 << 16), b1 = __uint_as_float(b2 & 0xFFFF0000u);
+    acc = fmaf(a0, b0, fmaf(a1, b1, acc));
+  };
+  accum2(vo.x, vd.x); accum2(vo.y, vd.y); accum2(vo.z, vd.z); accum2(vo.w, vd.w);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+  if (lane16 == 0) {
+    const int64_t l_idx = (int64_t(b) * H + h) * S + s;
+    Delta[l_idx] = acc;
+    if constexpr (WRITE_DSINK) {
+      float sk = __bfloat162float(Sinks[int64_t(b) * ss_b + int64_t(h) * ss_h + int64_t(s) * ss_s]);
+      float ps = fast_exp2(sk * kLog2e - LSE[l_idx]);
+      dSinks[int64_t(b) * sds_b + int64_t(h) * sds_h + int64_t(s) * sds_s] = __float2bfloat16(-ps * acc);
+    }
+  }
+}
+
 // === HOST ===
 static inline void encode_tma_kv(CUtensorMap* out, const void* ptr, int total_rows) {
   cuuint64_t gdim[2] = {128u, cuuint64_t(total_rows)};
@@ -1613,10 +1660,41 @@ void fa3_bwd_dq_drs(
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "fa3_bwd_dq_drs failed: ", cudaGetErrorString(cudaGetLastError()));
 }
 
+void fa3_bwd_prep(
+    torch::Tensor Out, torch::Tensor dO, torch::Tensor LSE, torch::Tensor Sinks,
+    torch::Tensor Delta, c10::optional<torch::Tensor> dSinks, bool sinks_is_bsh) {
+  const int B = Out.size(0), S = Out.size(1), H = Out.size(2);
+  const int total = B * S * H;
+  if (total == 0) return;
+  auto st = c10::cuda::getCurrentCUDAStream(Out.device().index()).stream();
+  int64_t ssb = Sinks.stride(0);
+  int64_t ssh = sinks_is_bsh ? Sinks.stride(2) : Sinks.stride(1);
+  int64_t sss = sinks_is_bsh ? Sinks.stride(1) : Sinks.stride(2);
+  int grid = (total + 15) >> 4;
+  auto* op = reinterpret_cast<const __nv_bfloat16*>(Out.data_ptr());
+  auto* dop = reinterpret_cast<const __nv_bfloat16*>(dO.data_ptr());
+  auto* lp = LSE.data_ptr<float>();
+  auto* sp = reinterpret_cast<const __nv_bfloat16*>(Sinks.data_ptr());
+  auto* dp = Delta.data_ptr<float>();
+  if (dSinks.has_value()) {
+    int64_t sdsb = dSinks->stride(0);
+    int64_t sdsh = sinks_is_bsh ? dSinks->stride(2) : dSinks->stride(1);
+    int64_t sdss = sinks_is_bsh ? dSinks->stride(1) : dSinks->stride(2);
+    sm90_fa3_bwd_prep_kernel<true><<<grid, 256, 0, st>>>(
+        op, dop, lp, sp, dp, reinterpret_cast<__nv_bfloat16*>(dSinks->data_ptr()),
+        B, S, H, ssb, ssh, sss, sdsb, sdsh, sdss);
+  } else {
+    sm90_fa3_bwd_prep_kernel<false><<<grid, 256, 0, st>>>(
+        op, dop, lp, sp, dp, nullptr, B, S, H, ssb, ssh, sss, 0, 0, 0);
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "fa3_bwd_prep failed: ", cudaGetErrorString(cudaGetLastError()));
+}
+
 } // namespace halo_sm90_fa3
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fa3_fwd", &halo_sm90_fa3::fa3_fwd, "SM90a FA3 relative-bias forward");
+  m.def("fa3_bwd_prep", &halo_sm90_fa3::fa3_bwd_prep, "SM90a FA3 vectorized bwd delta/dsinks prep");
   m.def("fa3_bwd_dkv", &halo_sm90_fa3::fa3_bwd_dkv, "SM90a FA3 relative-bias bwd dK/dV");
   m.def("fa3_bwd_dq_drs", &halo_sm90_fa3::fa3_bwd_dq_drs, "SM90a FA3 relative-bias bwd dQ/dRS");
 }

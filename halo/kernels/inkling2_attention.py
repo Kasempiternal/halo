@@ -1246,6 +1246,38 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
 
         delta = torch.empty((batch, num_heads, seq_len), device=q_c.device, dtype=torch.float32)
         dsinks_3d = torch.empty_like(sinks_3d) if need_sink else sinks_3d
+        if ctx.use_fa3:
+            fa3_ext = get_fa3_ext()
+            fa3_ext.fa3_bwd_prep(out, do_c, lse, sinks_3d, delta, dsinks_3d if need_sink else None, ctx.sinks_is_bsh)
+            extent_fa3 = ctx.extent
+            dk = torch.empty_like(k_c) if (need_k or need_v) else None
+            dv = torch.empty_like(v_c) if (need_k or need_v) else None
+            if need_k or need_v:
+                fa3_ext.fa3_bwd_dkv(
+                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, de_c, vk_c, dk, dv,
+                    ctx.scaling, extent_fa3, win_val, is_sliding,
+                )
+            dq = torch.empty_like(q_c) if (need_q or need_rs) else None
+            drs = torch.empty_like(rs_c) if need_rs else None
+            if need_q or need_rs:
+                fa3_ext.fa3_bwd_dq_drs(
+                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, vk_c, dq, drs,
+                    ctx.scaling, extent_fa3, win_val, is_sliding,
+                )
+            return (
+                dq if need_q else None,
+                dk if need_k else None,
+                dv if need_v else None,
+                drs,
+                None,
+                dsinks_3d.view(ctx.sinks_shape) if need_sink else None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
         sdsb, sdsh, sdss = (
             (dsinks_3d.stride(0), dsinks_3d.stride(2), dsinks_3d.stride(1))
             if ctx.sinks_is_bsh
@@ -1281,37 +1313,6 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
             BLOCK_M=64,
             num_warps=4,
         )
-
-        if ctx.use_fa3:
-            fa3_ext = get_fa3_ext()
-            extent_fa3 = ctx.extent
-            dk = torch.empty_like(k_c) if (need_k or need_v) else None
-            dv = torch.empty_like(v_c) if (need_k or need_v) else None
-            if need_k or need_v:
-                fa3_ext.fa3_bwd_dkv(
-                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, de_c, vk_c, dk, dv,
-                    ctx.scaling, extent_fa3, win_val, is_sliding,
-                )
-            dq = torch.empty_like(q_c) if (need_q or need_rs) else None
-            drs = torch.empty_like(rs_c) if need_rs else None
-            if need_q or need_rs:
-                fa3_ext.fa3_bwd_dq_drs(
-                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, vk_c, dq, drs,
-                    ctx.scaling, extent_fa3, win_val, is_sliding,
-                )
-            return (
-                dq if need_q else None,
-                dk if need_k else None,
-                dv if need_v else None,
-                drs,
-                None,
-                dsinks_3d.view(ctx.sinks_shape) if need_sink else None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
 
         q_chunk = ctx.q_chunk
         multi_chunk = q_chunk < seq_len
