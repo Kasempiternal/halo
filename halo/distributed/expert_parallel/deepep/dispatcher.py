@@ -19,6 +19,8 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.ep_allgather import EPAllGatherBackend, clear_ep_ag_len_cache
+from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -99,7 +101,9 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        topk_idx = topk_idx.contiguous().to(
+            torch.long if isinstance(dispatcher.backend, EPAllGatherBackend) else deep_ep().topk_idx_t
+        )
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
@@ -195,6 +199,16 @@ class DeepEPDispatcher:
         if self._noop:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
+            return
+        if (
+            not self.spans_domains
+            and self.dispatch_group is not None
+            and ep_config.expert_start_idx is not None
+            and ep_config.expert_end_idx is not None
+            and ep_config.ep_buffer_backend != "legacy"
+            and env_flag("HALO_EP8_ALLGATHER", True)
+        ):
+            self.backend = EPAllGatherBackend(self, ep_config)
             return
         if not deep_ep_available():
             raise ImportError(
@@ -319,5 +333,6 @@ def destroy_all_dispatchers() -> None:
     for dispatcher in list(_live_dispatchers.values()):
         dispatcher.destroy(free_buffer=False)
     free_all_ep_buffers()
+    clear_ep_ag_len_cache()
     # The capacity entries hold their EP groups, which would pin every communicator past teardown.
     capacity_scope.clear()
