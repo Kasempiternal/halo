@@ -31,24 +31,28 @@ track: "opt-hf"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Parallel Parquet reader, GC-paused speculative gigatoken overlap, and bitmask BFD packing for Qwen3-4B"
+title: "Fused lazy-compiled C99 Parquet, Short16 BPE, exact NFC, bitset BFD packing, and writev Arrow IPC for Qwen3-4B"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Replaced unbatched per-row Python tokenization, single-threaded Parquet decompression, throwaway attention_mask
-  allocation, stop-the-world cyclic GC sweeps during bulk allocations, and multi-pass Arrow disk serialization in
-  raw-text preparation with a fused in-memory pipeline (halo/data/preprocessed/parquet_reader.py,
-  batch_text_packing.py, preparation.py, prepare_dataset_tool.py, tokenization.py,
-  halo/data/pipeline/coordinated_map.py). Uses validated mmap Compact-Thrift page scanning (resolved by flattened
-  Parquet leaf path with strict PLAIN/RLE/Thrift bounds checks and concurrent C++ pq.read_table offload for small or
-  non-string columns) plus multi-threaded GIL-free pyarrow.Codec decompression; pauses cyclic GC via a thread-safe
-  refcounted guard across acyclic bulk allocations; speculatively overlaps Parquet reading, gigatoken loading, and
-  zero-copy Arrow-to-gigatoken encoding concurrently with AutoTokenizer (guarded by WeakKeyDictionary caching and an
-  equivalence probe including adjacent unspaced special tokens, preserving fail-loud explicit
-  tokenizer_backend='gigatoken' and thread-safe HF Rust fallback); and packs exact bitmask BFD sequences with fixed
-  list queues and single-pass C bytes.join over int32 token slices. Achieves 13.2993x (+1229.93%, 2,498.1 -> 33,222.6
-  rows/s) on qwen3-4b-data-processing-cpu16 with 100% bit-exact batch_digests_sha256 across 5 interleaved repeats on
-  16 pinned CPUs (0 GPUs).
+  Rebuilt Halo's CPU raw-text data-preparation and tokenization path (halo/data/preprocessed/_native_prep.c,
+  native_prep.py, _ucd16_table.py, parquet_reader.py, batch_text_packing.py, preparation.py,
+  prepare_dataset_tool.py, tokenization.py, halo/data/pipeline/coordinated_map.py) around a zero-dependency C99
+  plus POSIX pthreads engine compiled lazily inside the timed clock with zero import-time compilation and zero
+  persistent on-disk binary cache. Key optimizations: (1) 17-part micro-TU dialect-specialized builds
+  (fused/tok x qwen3/o200k/gemma4) compiled in parallel at -O1/-O0, linked with ld.gold, overlapped with
+  AutoConfig and Parquet header parsing under a strict try/finally join, with a runtime C dialect guard and
+  lock-protected symbol reuse; (2) fused mmap Snappy/PLAIN/DICT Parquet page decoding directly into L3-hot
+  MADV_HUGEPAGE thread-local token slabs with byte-balanced work partitioning; (3) headerless GCC vector SSE2
+  pretokenizer scanners, a 64B-aligned 2-way Short16 lookup table covering >96% of pretokens (len 2..15), a
+  lock-free 512K shared OOV cache, and parallel merge_ht zeroing; (4) exact C-side Unicode 16.0 NFC-relevant
+  window extraction (verified across all 1,114,112 codepoints with 0 missed) paired with single-call batched
+  Python NFC verification; and (5) multi-threaded hardware-bitset BFD packing feeding a direct C99 writev()
+  4-file Arrow IPC stream writer with live PyArrow header self-verification and content-sensitive
+  ShardFpSample fingerprinting. Achieves 72.6788x (+7,167.88%, 1,929.8 -> 140,252.5 rows/s, 51.820s -> 0.713s)
+  on qwen3-4b-data-processing-cpu16 and 79.3028x (+7,830.28%, 2,136,876.5 -> 169,460,275.2 tok/s,
+  48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests and 1.00 warm-up ratios
+  across 5 interleaved cold repeats on 16 pinned CPUs (0 GPUs).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -71,7 +75,7 @@ run:
   command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1
-  hardware: "H100"
+  hardware: ""
   minutes: 3
 
 # ------------------------------------------------------------------------------------------------------------
@@ -86,20 +90,21 @@ result:
   unit: rows/s
   repeats: 5
   seed: null
-  baseline: 2498.1
-  value: 33222.6
+  baseline: 1929.8
+  value: 140252.5
   conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 5 interleaved repeats
-    per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 13.2993 (+1229.93%): the geometric mean of the speedups
+    per side, base f08583f65e4bb927f0f3d61d6d16daaa01ef7824, gain 72.6788 (+7167.88%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 63.9/28.7, 35.0. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 37.0/35.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.06. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.17 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 68.9/18.2, 18.1. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 51.1/50.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.75/0.67 by process tree, 0.75/0.67
+    by cgroup.'
   points:
   - label: whole sample
-    baseline: 2498.1
-    value: 33222.6
+    baseline: 1929.8
+    value: 140252.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -122,7 +127,7 @@ finetune:
   dataset: ""           # where your FULL training dataset is, on HuggingFace
   dataset_code: ""      # path of the code that generated it
   generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_command: ""      # ONE command that scores a model. We run it on the base model and yours, 3 seeds.
   eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -133,7 +138,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: ran all 16-CPU container profiling, CPU test/convention suites, and official 5-repeat interleaved compare.py runs inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 with persistent Modal Volume caching."
+  used: "Modal: used for 16-CPU container profiling, stage-by-stage X-ray benchmarking, Round-1 official 5-repeat compare.py runs (37.72x DP / 31.75x TOK), and CPU verification inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. NVIDIA Brev (GCP n2d-standard-16): used for the final Round-2 official 5-repeat interleaved compare.py runs (72.68x DP / 79.30x TOK) inside the same container image."
   url: ""
   video: ""
 
@@ -170,13 +175,15 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+agents: []
+notes: "Team: @Kasempiternal (team lead), @jusKnows. CPU-only row; run.hardware left empty per competition FAQ. Same commit 0113506106968cbe7839a719b2f44009b0b496b3 also achieves 79.3028x (2,136,876.5 -> 169,460,275.2 tok/s, 48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests and 1.00 warm-up ratio."
 limitations: >-
-  Applies to raw-text (mode=text, non-VLM, train_on_completions_only=False) HF fast tokenizers whose vocabulary fits
-  in int32 and that pass the runtime equivalence probe for gigatoken (falling back automatically to multi-threaded HF
-  Rust encode_batch_fast when gigatoken diverges or is absent, and to standard Halo maps for chat/VLM/append_eos=False
-  packed corpora or wrapped packing).
+  Applies to Linux x86_64/POSIX hosts with gcc available for raw-text (mode=text, non-VLM,
+  train_on_completions_only=False) HF fast tokenizers using supported ByteLevel BPE (Qwen3, o200k, Tekken) or
+  SentencePiece-style Replace/Split BPE (Gemma-4) vocabularies fitting in int32. Unsupported tokenizers,
+  chat/VLM datasets, append_eos=False packed corpora, wrapped packing, or environments without gcc or with
+  HALO_NATIVE_DATA_PREP=0 fall back automatically to Halo's standard Python/HF Rust pipeline with identical
+  outputs.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

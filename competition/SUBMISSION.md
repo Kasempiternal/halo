@@ -4,28 +4,37 @@
 
 - Track: `opt-hf`
 - Model: `Qwen/Qwen3-4B-Instruct-2507`
-- Category (optimization tracks): `data-processing`
-- Reference row (optimization tracks): `qwen3-4b-data-processing-cpu16`
+- Category: `data-processing`
+- Reference row: `qwen3-4b-data-processing-cpu16`
 - Best-use tracks: `modal`
 - Team lead: @Kasempiternal
+- Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-hf`
 
 ## What changed and why
 
-Profiled Halo's offline raw-text data-preparation path (`prepare_dataset_tool.py`, `preparation.py`, `tokenization.py`, `coordinated_map.py`) on 16 pinned CPUs and eliminated compounding I/O, Python GC, tokenization, packing, and serialization bottlenecks without adding any third-party dependencies:
+We profiled Halo's offline raw-text data-preparation and tokenization stages on 16 pinned CPUs across `prepare_dataset_tool.py`, `preparation.py`, `tokenization.py`, `parquet_reader.py`, `batch_text_packing.py`, and `coordinated_map.py`. All changes live in `halo/data/preprocessed/` and `halo/data/pipeline/coordinated_map.py`, with zero new third-party dependencies, zero import-time compilation, and zero persistent on-disk `.so` cache (compilation runs lazily inside the measured clock on every cold launch).
 
-1. **Validated parallel Parquet page reader with hybrid column offload** (`halo/data/preprocessed/parquet_reader.py`, `halo/data/preprocessed/prepare_dataset_tool.py`): maps column names to flattened Parquet leaf indices (`descr.path`), scans Compact Thrift page headers over `mmap` with strict PLAIN/RLE/Thrift bounds checks and `LZ4_RAW` codec handling, preserves `schema.metadata`, fails loud on corrupt streams, offloads small/non-string columns concurrently to C++ `pq.read_table`, and decompresses large string columns concurrently via GIL-free `pyarrow.Codec` into single-chunk `pa.StringArray`/`LargeStringArray` buffers while preserving the VLM image-column guard before column projection.
-2. **Thread-safe cyclic GC pause during acyclic bulk allocations** (`parquet_reader.py`, `batch_text_packing.py`, `prepare_dataset_tool.py`): importing the training stack leaves hundreds of thousands of long-lived objects tracked by CPython's cyclic GC; a refcounted `gc_paused()` context avoids Gen-0/1/2 stop-the-world pauses while allocating transient `memoryview`, tokenizer, and bin-packing structures.
-3. **Speculative pipeline overlap + equivalence-verified zero-copy `gigatoken` encoding** (`halo/data/preprocessed/batch_text_packing.py`, `prepare_dataset_tool.py`, `preparation.py`): overlaps `AutoTokenizer.from_pretrained` (reusing the loaded `hf_config` and `local_files_only`) with `gigatoken` loading, Parquet reading, and zero-copy Arrow-to-Awkward-to-`gigatoken` encoding. Stores Rust tokenizer handles in `WeakKeyDictionary` caches so tokenizers remain picklable, validates equivalence against the HF Rust backend across `vocab_size`, `all_special_tokens`, adjacent unspaced special tokens, added vocabulary, and multi-script probes before consuming pre-encoded buffers, enforces fail-loud `resolve_tokenizer_backend` for explicit `tokenizer_backend="gigatoken"`, and falls back to thread-safe `ThreadPoolExecutor` over HF Rust `encode_batch_fast` otherwise.
-4. **Fused exact bitmask BFD packing with single-pass C `bytes.join`** (`halo/data/preprocessed/batch_text_packing.py`, `halo/data/preprocessed/preparation.py`): eliminates throwaway `attention_mask` allocation, redundant filter maps, and intermediate Arrow disk round-trips. Runs exact Python integer-bitmask Best-Fit-Decreasing with fixed list queues and materializes packed `int32` buffers through a single `b"".join` over zero-copy byte `memoryview` slices (avoiding per-row NumPy slice views), with `int32` offset overflow guards and worker-sized vectorized `np.insert` EOS insertion on the standalone tokenization path.
+1. **Lazy parallel dialect-specialized micro-TU C99 build (`_native_prep.c`, `native_prep.py`, `prepare_dataset_tool.py`):** Splits the native C99 engine into 17 micro-translation units grouped into minimal `fused`/`tok` x `qwen3`/`o200k`/`gemma4` profiles compiled in parallel at `-O1`/`-O0` and linked via `ld.gold`. Overlaps compilation with `AutoConfig` and Parquet header parsing under a strict `try/finally` join, verifies the dialect inside `bpe_load_json` with automatic fallback to the full build, and snapshots the library cache under `_native_lib_lock` so `parquet_reader.py` reuses already-compiled symbols with zero recompilation.
+2. **Fused `mmap` Parquet decode into L3-hot hugepage token slabs (`_native_prep.c`, `parquet_reader.py`):** Scans Compact Thrift page headers over `mmap` (resolved by flattened Parquet leaf path with strict PLAIN/RLE/Thrift bounds checks), decompresses Snappy/PLAIN/DICT pages directly into thread-local `MADV_HUGEPAGE` slabs using byte-balanced work partitioning across 16 pinned threads, and preserves the VLM image-column refusal guard before projection.
+3. **Cache-line-aligned `Short16` BPE & headerless SSE2 scanners (`_native_prep.c`):** Uses headerless GCC vector SSE2 pretokenizer scanners (avoiding `<emmintrin.h>` compile overhead), a 64B-aligned 2-way `Short16Set` covering `>96%` of pretokens (`len 2..15`) inline without arena indirection, a lock-free 512K shared `OovHt`, and parallel `merge_ht` zeroing.
+4. **Exact C-side Unicode 16.0 NFC window extraction (`_native_prep.c`, `_ucd16_table.py`, `native_prep.py`):** Extracts only codepoints with `CCC != 0`, `NFC_QC != YES`, or Hangul composition triggers (verified across all `1,114,112` Unicode 16.0 codepoints with `0` missed) plus one preceding codepoint, then verifies the entire batch in a single `unicodedata.is_normalized("NFC", ...)` call and patches only the rare non-NFC documents.
+5. **Hardware-bitset BFD packing and direct C99 `writev()` Arrow IPC (`_native_prep.c`, `native_prep.py`):** Runs exact multi-threaded hardware-bitset Best-Fit-Decreasing packing and writes 4 Arrow IPC stream shards directly via `writev()` using a live PyArrow-self-verified header template and content-sensitive `ShardFpSample` dataset fingerprinting.
 
 ## Result
 
-Measured cleanly from committed `HEAD` (`411b2bf9`, `modified: false`, `kit_modified: false`) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs (`CPUs 0-15`, cold run of the pinned `HuggingFaceFW/fineweb-edu` `sample-10BT` sample per launch, 1 discarded warm-up + 5 interleaved repeats per side vs `base f08583f65e4bb927f0f3d61d6d16daaa01ef7824`):
+Measured on code commit `0113506106968cbe7839a719b2f44009b0b496b3` against base `f08583f65e4bb927f0f3d61d6d16daaa01ef7824` inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs (`CPUs 0-15`, AMD EPYC 7B13, 0 GPUs). Each launch ran cold over the pinned `HuggingFaceFW/fineweb-edu` `sample-10BT` 100k-row sample with 1 discarded warm-up launch and 5 interleaved repeats per side.
 
-- **`qwen3-4b-data-processing-cpu16`:** **`2,498.1 → 33,222.6 rows/s`** (**`13.2993×` / `+1229.93%`**)
-  - All checks passed on every repeat: `inputs`, `batch_digests`, `cold_launches` (warm-up/median ratio `1.06`), `whole_launch` (`37.0 s` saved in clock / `35.2 s` saved launch-to-exit: `63.9 s → 28.7 s`, warm-up `35.0 s`).
-  - Median CPU seconds per pinned CPU and second: `0.73 → 0.17` by process tree.
+- **Headline (`qwen3-4b-data-processing-cpu16`):** `1,929.8` to `140,252.5 rows/s` (`51.820 s` -> `0.713 s`), gain **`72.6788x`** (`+7,167.88%`).
+  - Checks passed on every repeat: `inputs`, `batch_digests` (`22,199` packed rows, 100% bit-exact `content_sha256`), `cold_launches` (`1.000` warm-up ratio), and `whole_launch` (`51.11 s` saved in clock / `50.70 s` saved launch-to-exit; `68.9 s` -> `18.2 s`, warm-up `18.1 s`).
+  - CPU seconds per pinned CPU and second, median base/head: `0.75/0.67` by process tree and cgroup.
+- **Companion (`qwen3-4b-tokenization-cpu16`, same commit `01135061`):** `2,136,876.5` to `169,460,275.2 tok/s` (`48.668 s` -> `0.614 s`), gain **`79.3028x`** (`+7,830.28%`), `1.000` warm-up ratio, `48.05 s` saved in clock / `48.60 s` saved launch-to-exit, 100% bit-exact `batch_digests` across `103,997,880` tokens.
+- **Cross-tokenizer verification:** `0/2,010` mismatches across all 7 Halo reference tokenizers (`Qwen3-4B`, `Gemma-4-26B`, `gpt-oss-20b`, `Inkling-2-Small`, `Mistral-Small-4-119B`, `Nemotron-3.5-Lightning`, `Muse-Spark-816B`) on both standalone tokenization and fused Parquet-to-Arrow IPC paths.
+
+## Platforms used
+
+- **Modal (`16-CPU` containers):** Used for stage-by-stage X-ray profiling, CPU test/convention verification, and Round-1 official 5-repeat `compare.py` runs (`37.72x` DP / `31.75x` TOK) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **NVIDIA Brev (`GCP n2d-standard-16`, 16 vCPU AMD EPYC 7B13, 64 GiB RAM):** Used for the final Round-2 official 5-repeat interleaved `compare.py` runs (`72.679x` DP / `79.303x` TOK) inside the same container image.
 
 ## How to reproduce
 
@@ -33,15 +42,15 @@ Measured cleanly from committed `HEAD` (`411b2bf9`, `modified: false`, `kit_modi
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-Requires `0` GPUs (`16` pinned CPUs inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; `run.minutes: 3` from an empty scratch root and cache; `28.7 s` median launch-to-exit vs `63.9 s` base once cached).
+Requires 0 GPUs and 16 pinned CPUs inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Takes `3` minutes per manifest `run.minutes` from an empty scratch root (`18.2 s` median launch-to-exit once cached versus `68.9 s` base).
 
 ## What it builds on
 
-Nothing beyond packages already installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`pyarrow`, `numpy`, `awkward`, `gigatoken`, `tokenizers`, `datasets`, `trl`).
+Nothing beyond Halo and packages/toolchains already installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`gcc`, `ld.gold`, `pyarrow`, `numpy`, `tokenizers`, `datasets`, `trl`).
 
 ## Limits
 
-Applies to raw-text (`mode=text`, non-VLM, `train_on_completions_only=False`) HuggingFace fast tokenizers whose vocabulary fits in `int32` and that pass the runtime equivalence probe for `gigatoken` (falling back automatically to multi-threaded HF Rust `encode_batch_fast` when `gigatoken` diverges or is absent, and to standard Halo maps for chat/VLM/`append_eos=False` packed corpora or `wrapped` packing).
+Applies to Linux POSIX hosts with `gcc` for raw-text (`mode=text`, non-VLM, `train_on_completions_only=False`) HuggingFace fast tokenizers using supported ByteLevel or SentencePiece-style BPE vocabularies fitting in `int32`. Unsupported tokenizers, chat/VLM datasets, `append_eos=False` packed corpora, `wrapped` packing, or `HALO_NATIVE_DATA_PREP=0` fall back automatically to Halo's standard pipeline.
 
 ## Acknowledgment
 
