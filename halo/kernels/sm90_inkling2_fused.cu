@@ -145,7 +145,9 @@ __device__ __forceinline__ float block_sum_288(float v, float* smem) {
     if (lane == 0) smem[0] = tot;
   }
   __syncthreads();
-  return smem[0];
+  float res = smem[0];
+  __syncthreads();
+  return res;
 }
 
 // ============================================================================
@@ -729,8 +731,8 @@ void tanh_mix_rmsnorm_fwd_zerom_2304_kernel(
     for (int i = 0; i < 8; ++i) mv[i] = fmaf(w, uv[i], mv[i]);
   }
   float fv[8], gv[8], wv[8], yv[8];
-  load8_bf16(fm + row * (2 * kH) + col, fv);
-  load8_bf16(fm + row * (2 * kH) + kH + col, gv);
+  load8_bf16_cs(fm + row * (2 * kH) + col, fv);
+  load8_bf16_cs(fm + row * (2 * kH) + kH + col, gv);
   load8_bf16(lw + col, wv);
   float ss = 0.0f;
   #pragma unroll
@@ -825,8 +827,8 @@ void tanh_mix_rmsnorm_bwd_zerom_2304_kernel(
     for (int i = 0; i < 8; ++i) dhv[i] += prev[i];
   }
   store8_any(dhp, dh_bf16, dhv);
-  store8_bf16(dfm + row * (2 * kH) + col, dfv);
-  store8_bf16(dfm + row * (2 * kH) + kH + col, dgv);
+  store8_bf16_cs(dfm + row * (2 * kH) + col, dfv);
+  store8_bf16_cs(dfm + row * (2 * kH) + kH + col, dgv);
 
   __shared__ float sm_dc[K][kWarps];
   #pragma unroll
@@ -1171,8 +1173,8 @@ void tanh_mix_rmsnorm_fwd_zerom_qkv_2304_kernel(
       hcur = hv_loc;
     }
     float fv[8], gv[8];
-    load8_bf16(fms[s] + row * (2 * kH) + col, fv);
-    load8_bf16(fms[s] + row * (2 * kH) + kH + col, gv);
+    load8_bf16_cs(fms[s] + row * (2 * kH) + col, fv);
+    load8_bf16_cs(fms[s] + row * (2 * kH) + kH + col, gv);
     float ss = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1195,7 +1197,9 @@ void tanh_mix_rmsnorm_fwd_zerom_qkv_2304_kernel(
     if (lane == 0) {
       float r = rsqrtf(tot * kInvH + ln_eps);
       sm[warp][0] = r;
-      rstds[warp][row] = r;
+      if (warp == 0) rstd0[row] = r;
+      else if (warp == 1) rstd1[row] = r;
+      else rstd2[row] = r;
     }
   }
   __syncthreads();
@@ -1344,8 +1348,8 @@ void tanh_mix_rmsnorm_bwd_zerom_qkv_2304_kernel(
         store8_any(reinterpret_cast<char*>(dhs[s]) + (row * sdhs[s] + col) * (dhbfs[s] ? 2 : 4), dhbfs[s], dh_loc);
       }
     }
-    store8_bf16(dfms[s] + row * (2 * kH) + col, dfv);
-    store8_bf16(dfms[s] + row * (2 * kH) + kH + col, dgv);
+    store8_bf16_cs(dfms[s] + row * (2 * kH) + col, dfv);
+    store8_bf16_cs(dfms[s] + row * (2 * kH) + kH + col, dgv);
     #pragma unroll
     for (int k = 0; k < K; ++k) {
       float dck = 0.0f;
@@ -1383,6 +1387,40 @@ void tanh_mix_rmsnorm_bwd_zerom_qkv_2304_kernel(
 // ============================================================================
 // 6. Streaming non-allocating BF16 row gather (H=2304, pins [T, 2304] in L2!)
 // ============================================================================
+template <typename IdxT>
+__global__ __launch_bounds__(288)
+void gather_2304_bf16_ilp2_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const IdxT* __restrict__ idx,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_out)
+{
+  const int col = threadIdx.x << 3;
+  const int64_t r0 = int64_t(blockIdx.x) << 1;
+  const int64_t r1 = r0 + 1;
+  uint4 v0, v1;
+  if (r0 < n_out) {
+    int64_t sr0 = int64_t(idx[r0]);
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v0.x), "=r"(v0.y), "=r"(v0.z), "=r"(v0.w)
+                 : "l"(src + sr0 * kH + col));
+  }
+  if (r1 < n_out) {
+    int64_t sr1 = int64_t(idx[r1]);
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v1.x), "=r"(v1.y), "=r"(v1.z), "=r"(v1.w)
+                 : "l"(src + sr1 * kH + col));
+  }
+  if (r0 < n_out) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                 :: "l"(out + r0 * kH + col), "r"(v0.x), "r"(v0.y), "r"(v0.z), "r"(v0.w) : "memory");
+  }
+  if (r1 < n_out) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                 :: "l"(out + r1 * kH + col), "r"(v1.x), "r"(v1.y), "r"(v1.z), "r"(v1.w) : "memory");
+  }
+}
+
 template <typename IdxT, bool L2_256B>
 __global__ __launch_bounds__(288)
 void gather_2304_bf16_cs_kernel(
@@ -2266,7 +2304,11 @@ static torch::Tensor gather_2304_bf16_impl(torch::Tensor src, torch::Tensor idx)
   auto st = c10::cuda::getCurrentCUDAStream(src.device().index()).stream();
   const auto* sp = reinterpret_cast<const __nv_bfloat16*>(src.data_ptr());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-  if (idx.scalar_type() == torch::kInt64) {
+  if (!L2_256B && n_out >= 32768) {
+    int grid = int((n_out + 1) >> 1);
+    if (idx.scalar_type() == torch::kInt64) gather_2304_bf16_ilp2_kernel<int64_t><<<grid, kThreads, 0, st>>>(sp, idx.data_ptr<int64_t>(), op, n_out);
+    else gather_2304_bf16_ilp2_kernel<int32_t><<<grid, kThreads, 0, st>>>(sp, idx.data_ptr<int32_t>(), op, n_out);
+  } else if (idx.scalar_type() == torch::kInt64) {
     gather_2304_bf16_cs_kernel<int64_t, L2_256B><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int64_t>(), op, n_out);
   } else {
     gather_2304_bf16_cs_kernel<int32_t, L2_256B><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int32_t>(), op, n_out);

@@ -1206,6 +1206,7 @@ class _FusedRMSNorm(torch.autograd.Function):
             if n_rows > 0:
                 if (
                     hidden == 2304
+                    and n_rows >= 2048
                     and x2d.is_cuda
                     and x2d.dtype in (torch.bfloat16, torch.float32)
                     and w1d.dtype in (torch.bfloat16, torch.float32)
@@ -3850,7 +3851,7 @@ class _FusedLoraLinearNoDrop(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[2]
         need_b = ctx.needs_input_grad[3]
-        dh = _scaled_mm(dy2d, lora_b, s) if (need_x or need_a) else None
+        dh = None
         dx = None
         da = None
         db = None
@@ -3859,25 +3860,28 @@ class _FusedLoraLinearNoDrop(torch.autograd.Function):
             main = torch.cuda.current_stream(x2d.device)
             side.wait_stream(main)
             with torch.cuda.stream(side):
+                dh = _scaled_mm(dy2d, lora_b, s)
                 if need_a:
                     da = torch.mm(dh.t(), x2d)
                 if need_b:
                     db = _scaled_mm(dy2d.t(), h, s)
+            dy2d.record_stream(side)
+            lora_b.record_stream(side)
             if need_a:
-                dh.record_stream(side)
                 x2d.record_stream(side)
             if need_b:
-                dy2d.record_stream(side)
                 h.record_stream(side)
             dx = torch.mm(dy2d, weight)
+            main.wait_stream(side)
+            dh.record_stream(main)
             dx.addmm_(dh, lora_a)
             dx = dx.view(ctx.shape)
-            main.wait_stream(side)
             if da is not None:
                 da.record_stream(main)
             if db is not None:
                 db.record_stream(main)
         else:
+            dh = _scaled_mm(dy2d, lora_b, s) if (need_x or need_a) else None
             if need_x:
                 dx = torch.mm(dy2d, weight)
                 dx.addmm_(dh, lora_a)
@@ -3907,15 +3911,34 @@ class _FusedSharedLoraN(torch.autograd.Function):
         b_list = weights_ab[2 * n : 3 * n]
         shape = x.shape
         x2d = _as_2d_rows(x, shape[-1])
-        a_cat = torch.cat(a_list, dim=0)
-        h_cat = torch.mm(x2d, a_cat.t())
         ranks = tuple(a.shape[0] for a in a_list)
-        hs = h_cat.split(ranks, dim=1)
-        outs = []
-        for w, hi, b, s in zip(ws, hs, b_list, scalings, strict=True):
-            o = torch.mm(x2d, w.t())
-            o.addmm_(hi, b.t(), beta=1.0, alpha=s)
-            outs.append(o.view(*shape[:-1], w.shape[0]))
+        side = _get_lora_side_stream(x2d) if (n > 0 and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0") else None
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                a_cat = torch.cat(a_list, dim=0)
+                h_cat = torch.mm(x2d, a_cat.t())
+            x2d.record_stream(side)
+            for a in a_list:
+                a.record_stream(side)
+            raw_outs = [torch.mm(x2d, w.t()) for w in ws]
+            main.wait_stream(side)
+            h_cat.record_stream(main)
+            hs = h_cat.split(ranks, dim=1)
+            outs = []
+            for o, w, hi, b, s in zip(raw_outs, ws, hs, b_list, scalings, strict=True):
+                o.addmm_(hi, b.t(), beta=1.0, alpha=s)
+                outs.append(o.view(*shape[:-1], w.shape[0]))
+        else:
+            a_cat = torch.cat(a_list, dim=0)
+            h_cat = torch.mm(x2d, a_cat.t())
+            hs = h_cat.split(ranks, dim=1)
+            outs = []
+            for w, hi, b, s in zip(ws, hs, b_list, scalings, strict=True):
+                o = torch.mm(x2d, w.t())
+                o.addmm_(hi, b.t(), beta=1.0, alpha=s)
+                outs.append(o.view(*shape[:-1], w.shape[0]))
         ctx.save_for_backward(x2d, h_cat, *ws, *a_list, *b_list)
         ctx.shape = shape
         ctx.scalings = scalings
@@ -3935,25 +3958,78 @@ class _FusedSharedLoraN(torch.autograd.Function):
         dx: torch.Tensor | None = None
         da_list: list[torch.Tensor | None] = [None] * n
         db_list: list[torch.Tensor | None] = [None] * n
-        for i in range(n):
-            dy = dys[i]
-            if dy is None:
-                continue
-            dy2d = _as_2d_rows(dy, ws[i].shape[0])
-            s = ctx.scalings[i]
-            need_ai = ctx.needs_input_grad[2 + n + i]
-            need_bi = ctx.needs_input_grad[2 + 2 * n + i]
-            dh = _scaled_mm(dy2d, b_list[i], s) if (need_x or need_ai) else None
-            if need_x:
+        active = [(i, _as_2d_rows(dys[i], ws[i].shape[0])) for i in range(n) if dys[i] is not None]
+        side = _get_lora_side_stream(x2d) if (need_x and active and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0") else None
+        dh_x_list: list[torch.Tensor] = []
+        a_x_list: list[torch.Tensor] = []
+        dh_a_list: list[torch.Tensor] = []
+        a_idx_list: list[int] = []
+        a_rank_list: list[int] = []
+        def _run_lora_bwd() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            for i, dy2d in active:
+                s = ctx.scalings[i]
+                need_ai = ctx.needs_input_grad[2 + n + i]
+                need_bi = ctx.needs_input_grad[2 + 2 * n + i]
+                if need_x or need_ai:
+                    dh = _scaled_mm(dy2d, b_list[i], s)
+                    if need_x:
+                        dh_x_list.append(dh)
+                        a_x_list.append(a_list[i])
+                    if need_ai:
+                        dh_a_list.append(dh)
+                        a_idx_list.append(i)
+                        a_rank_list.append(ctx.ranks[i])
+                if need_bi:
+                    db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
+            if len(dh_a_list) > 1:
+                da_cat = torch.mm(torch.cat(dh_a_list, dim=1).t(), x2d)
+                for idx_i, chunk in zip(a_idx_list, da_cat.split(a_rank_list, dim=0), strict=True):
+                    da_list[idx_i] = chunk
+            elif len(dh_a_list) == 1:
+                da_list[a_idx_list[0]] = torch.mm(dh_a_list[0].t(), x2d)
+            if len(dh_x_list) > 1:
+                return torch.cat(dh_x_list, dim=1), torch.cat(a_x_list, dim=0)
+            if len(dh_x_list) == 1:
+                return dh_x_list[0], a_x_list[0]
+            return None, None
+
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                dh_cat, a_cat = _run_lora_bwd()
+            x2d.record_stream(side)
+            h_cat.record_stream(side)
+            for i, dy2d in active:
+                dy2d.record_stream(side)
+                a_list[i].record_stream(side)
+                b_list[i].record_stream(side)
+            for i, dy2d in active:
                 if dx is None:
                     dx = torch.mm(dy2d, ws[i])
                 else:
                     dx.addmm_(dy2d, ws[i])
-                dx.addmm_(dh, a_list[i])
-            if need_ai:
-                da_list[i] = torch.mm(dh.t(), x2d)
-            if need_bi:
-                db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
+            main.wait_stream(side)
+            if dh_cat is not None and a_cat is not None and dx is not None:
+                dh_cat.record_stream(main)
+                a_cat.record_stream(main)
+                dx.addmm_(dh_cat, a_cat)
+            for t in da_list:
+                if t is not None:
+                    t.record_stream(main)
+            for t in db_list:
+                if t is not None:
+                    t.record_stream(main)
+        else:
+            for i, dy2d in active:
+                if need_x:
+                    if dx is None:
+                        dx = torch.mm(dy2d, ws[i])
+                    else:
+                        dx.addmm_(dy2d, ws[i])
+            dh_cat, a_cat = _run_lora_bwd()
+            if dh_cat is not None and a_cat is not None and dx is not None:
+                dx.addmm_(dh_cat, a_cat)
         if need_x and dx is None:
             dx = torch.zeros_like(x2d)
         return (
@@ -4003,18 +4079,41 @@ class _FusedSharedLoraPacked(torch.autograd.Function):
         b_list = ab_tensors[n_lora : 2 * n_lora]
         shape = x.shape
         x2d = _as_2d_rows(x, shape[-1])
-        y_cat = torch.mm(x2d, w_cat.t())
-        outs_2d = y_cat.split(out_dims, dim=1)
-        if n_lora > 0:
-            a_cat = torch.cat(a_list, dim=0)
-            h_cat = torch.mm(x2d, a_cat.t())
+        side = (
+            _get_lora_side_stream(x2d)
+            if (n_lora > 0 and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0")
+            else None
+        )
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                a_cat = torch.cat(a_list, dim=0)
+                h_cat = torch.mm(x2d, a_cat.t())
+            x2d.record_stream(side)
+            for a in a_list:
+                a.record_stream(side)
+            y_cat = torch.mm(x2d, w_cat.t())
+            outs_2d = y_cat.split(out_dims, dim=1)
             ranks = tuple(a.shape[0] for a in a_list)
+            main.wait_stream(side)
+            h_cat.record_stream(main)
             hs = h_cat.split(ranks, dim=1)
             for i in range(n_lora):
                 outs_2d[i].addmm_(hs[i], b_list[i].t(), beta=1.0, alpha=scalings[i])
         else:
-            h_cat = x2d.new_empty((0,))
-            ranks = ()
+            y_cat = torch.mm(x2d, w_cat.t())
+            outs_2d = y_cat.split(out_dims, dim=1)
+            if n_lora > 0:
+                a_cat = torch.cat(a_list, dim=0)
+                h_cat = torch.mm(x2d, a_cat.t())
+                ranks = tuple(a.shape[0] for a in a_list)
+                hs = h_cat.split(ranks, dim=1)
+                for i in range(n_lora):
+                    outs_2d[i].addmm_(hs[i], b_list[i].t(), beta=1.0, alpha=scalings[i])
+            else:
+                h_cat = x2d.new_empty((0,))
+                ranks = ()
         ctx.save_for_backward(x2d, w_cat, h_cat, *a_list, *b_list)
         ctx.shape = shape
         ctx.out_dims = out_dims
@@ -4036,23 +4135,76 @@ class _FusedSharedLoraPacked(torch.autograd.Function):
             _as_2d_rows(dy, d) if dy is not None else x2d.new_zeros((n_rows, d))
             for dy, d in zip(dys, ctx.out_dims, strict=True)
         ]
-        dx = torch.mm(torch.cat(dy2ds, dim=1), w_cat) if need_x else None
         da_list: list[torch.Tensor | None] = [None] * n_lora
         db_list: list[torch.Tensor | None] = [None] * n_lora
-        for i in range(n_lora):
-            if dys[i] is None:
-                continue
-            dy2d = dy2ds[i]
-            s = ctx.scalings[i]
-            need_ai = ctx.needs_input_grad[4 + i]
-            need_bi = ctx.needs_input_grad[4 + n_lora + i]
-            dh = _scaled_mm(dy2d, b_list[i], s) if (need_x or need_ai) else None
-            if need_x:
-                dx.addmm_(dh, a_list[i])
-            if need_ai:
-                da_list[i] = torch.mm(dh.t(), x2d)
-            if need_bi:
-                db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
+        active_lora = [i for i in range(n_lora) if dys[i] is not None]
+        def _run_packed_lora_bwd() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            dh_x: list[torch.Tensor] = []
+            a_x: list[torch.Tensor] = []
+            dh_a: list[torch.Tensor] = []
+            a_idx: list[int] = []
+            a_rk: list[int] = []
+            for i in active_lora:
+                dy2d = dy2ds[i]
+                s = ctx.scalings[i]
+                need_ai = ctx.needs_input_grad[4 + i]
+                need_bi = ctx.needs_input_grad[4 + n_lora + i]
+                if need_x or need_ai:
+                    dh = _scaled_mm(dy2d, b_list[i], s)
+                    if need_x:
+                        dh_x.append(dh)
+                        a_x.append(a_list[i])
+                    if need_ai:
+                        dh_a.append(dh)
+                        a_idx.append(i)
+                        a_rk.append(ctx.ranks[i])
+                if need_bi:
+                    db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
+            if len(dh_a) > 1:
+                da_cat = torch.mm(torch.cat(dh_a, dim=1).t(), x2d)
+                for idx_i, chunk in zip(a_idx, da_cat.split(a_rk, dim=0), strict=True):
+                    da_list[idx_i] = chunk
+            elif len(dh_a) == 1:
+                da_list[a_idx[0]] = torch.mm(dh_a[0].t(), x2d)
+            if len(dh_x) > 1:
+                return torch.cat(dh_x, dim=1), torch.cat(a_x, dim=0)
+            if len(dh_x) == 1:
+                return dh_x[0], a_x[0]
+            return None, None
+
+        side = (
+            _get_lora_side_stream(x2d)
+            if (need_x and active_lora and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0")
+            else None
+        )
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                dh_cat, a_cat = _run_packed_lora_bwd()
+            x2d.record_stream(side)
+            h_cat.record_stream(side)
+            for i in active_lora:
+                dy2ds[i].record_stream(side)
+                a_list[i].record_stream(side)
+                b_list[i].record_stream(side)
+            dx = torch.mm(torch.cat(dy2ds, dim=1), w_cat)
+            main.wait_stream(side)
+            if dh_cat is not None and a_cat is not None:
+                dh_cat.record_stream(main)
+                a_cat.record_stream(main)
+                dx.addmm_(dh_cat, a_cat)
+            for t in da_list:
+                if t is not None:
+                    t.record_stream(main)
+            for t in db_list:
+                if t is not None:
+                    t.record_stream(main)
+        else:
+            dx = torch.mm(torch.cat(dy2ds, dim=1), w_cat) if need_x else None
+            dh_cat, a_cat = _run_packed_lora_bwd()
+            if dh_cat is not None and a_cat is not None and dx is not None:
+                dx.addmm_(dh_cat, a_cat)
         return (
             dx.view(ctx.shape) if dx is not None else None,
             None,
@@ -4354,6 +4506,81 @@ def _router_fwd_bf16x3_splitk_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
+def _router_fwd_bf16_exact_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    n_rows,
+    sx_m,
+    sw_e,
+    so_k,
+    so_m,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Exact single-pass bf16xbf16->fp32 router GEMM (8b*8b=16b fits fp32 mantissa with zero truncation)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    re = tl.arange(0, E)
+    m_ok = rm < n_rows
+    k_per_split: tl.constexpr = H // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    for k_off in range(0, k_per_split, BLOCK_K):
+        rk = k_start + k_off + tl.arange(0, BLOCK_K)
+        x_t = tl.load(x_ptr + rm[:, None] * sx_m + rk[None, :], mask=m_ok[:, None], other=0.0)
+        w_t = tl.load(w_ptr + re[None, :] * sw_e + rk[:, None])
+        acc = tl.dot(x_t, w_t, acc, out_dtype=tl.float32)
+    tl.store(out_ptr + pid_k * so_k + rm[:, None] * so_m + re[None, :], acc, mask=m_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _router_fwd_fp32xbf16_ozaki_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    n_rows,
+    sx_m,
+    sw_e,
+    so_k,
+    so_m,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Exact 24-bit Ozaki fp32(bf16x3) x bf16 -> fp32 router GEMM with in-register activation slicing."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    re = tl.arange(0, E)
+    m_ok = rm < n_rows
+    k_per_split: tl.constexpr = H // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc0 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    for k_off in range(0, k_per_split, BLOCK_K):
+        rk = k_start + k_off + tl.arange(0, BLOCK_K)
+        xf = tl.load(x_ptr + rm[:, None] * sx_m + rk[None, :], mask=m_ok[:, None], other=0.0)
+        x0 = xf.to(tl.bfloat16)
+        r1 = xf - x0.to(tl.float32)
+        x1 = r1.to(tl.bfloat16)
+        x2 = (r1 - x1.to(tl.float32)).to(tl.bfloat16)
+        w_t = tl.load(w_ptr + re[None, :] * sw_e + rk[:, None])
+        acc0 = tl.dot(x0, w_t, acc0, out_dtype=tl.float32)
+        acc1 = tl.dot(x1, w_t, acc1, out_dtype=tl.float32)
+        acc2 = tl.dot(x2, w_t, acc2, out_dtype=tl.float32)
+    res = acc0 + (acc1 + acc2)
+    tl.store(out_ptr + pid_k * so_k + rm[:, None] * so_m + re[None, :], res, mask=m_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _router_fwd_tf32x3_kernel(
     x_ptr,
     w_ptr,
@@ -4448,15 +4675,43 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
         w_c = weight if weight.is_contiguous() else weight.contiguous()
         e_pad = triton.next_power_of_2(n_experts)
         if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
-            bf16_slices = (
-                _get_router_bf16x3_slices(w_c)
-                if (x_c.dtype == torch.bfloat16 and os.environ.get("HALO_ROUTER_BF16X3", "1") != "0")
-                else None
-            )
-            if bf16_slices is not None and hidden % 256 == 0:
+            use_fast_router = os.environ.get("HALO_ROUTER_BF16X3", "1") != "0" and hidden % 256 == 0
+            if use_fast_router and x_c.dtype == torch.bfloat16 and w_c.dtype == torch.bfloat16:
+                block_m = 32 if n_rows <= 1024 else 64
+                split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 6144 and hidden % 192 == 0) else 1)
+                if split_k == 1:
+                    logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_bf16_exact_splitk_kernel[(triton.cdiv(n_rows, block_m), 1)](
+                        x_c, w_c, logits, n_rows, x_c.stride(0), w_c.stride(0),
+                        0, logits.stride(0), H=hidden, E=n_experts, SPLIT_K=1, BLOCK_M=block_m, BLOCK_K=64,
+                        num_warps=4, num_stages=4,
+                    )
+                else:
+                    part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_bf16_exact_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
+                        x_c, w_c, part, n_rows, x_c.stride(0), w_c.stride(0),
+                        part.stride(0), part.stride(1), H=hidden, E=n_experts, SPLIT_K=split_k,
+                        BLOCK_M=block_m, BLOCK_K=64, num_warps=4, num_stages=4,
+                    )
+                    logits = part.sum(dim=0)
+            elif use_fast_router and x_c.dtype == torch.float32 and w_c.dtype == torch.bfloat16:
+                block_m = 32 if n_rows <= 1024 else 64
+                split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 6144 and hidden % 192 == 0) else 2)
+                part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                _router_fwd_fp32xbf16_ozaki_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
+                    x_c, w_c, part, n_rows, x_c.stride(0), w_c.stride(0),
+                    part.stride(0), part.stride(1), H=hidden, E=n_experts, SPLIT_K=split_k,
+                    BLOCK_M=block_m, BLOCK_K=64, num_warps=4, num_stages=3,
+                )
+                logits = part.sum(dim=0)
+            elif (
+                use_fast_router
+                and x_c.dtype == torch.bfloat16
+                and (bf16_slices := _get_router_bf16x3_slices(w_c)) is not None
+            ):
                 w0, w1, w2 = bf16_slices
                 block_m = 32 if n_rows <= 1024 else 64
-                split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 4096 and hidden % 192 == 0) else 2)
+                split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 6144 and hidden % 192 == 0) else 2)
                 if split_k == 1:
                     logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
                     _router_fwd_bf16x3_splitk_kernel[(triton.cdiv(n_rows, block_m), 1)](
@@ -4473,11 +4728,14 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
                     )
                     logits = part.sum(dim=0)
             else:
-                # Keep tf32x3 on router projections to match upstream fp32 routing without top-k boundary flips.
-                # At small n_rows (e.g. 1024 -> 32 CTAs), Split-K saturates all 132 H100 SMs deterministically.
-                split_k = 4 if (n_rows <= 2048 and hidden % 256 == 0) else (2 if (n_rows <= 4096 and hidden % 128 == 0) else 1)
+                # Keep tf32x3 on fp32xfp32 router projections to match upstream fp32 routing without top-k boundary flips.
+                split_k = (
+                    4
+                    if (n_rows <= 2048 and hidden % 256 == 0)
+                    else (3 if (n_rows <= 6144 and hidden % 192 == 0) else 1)
+                )
                 if split_k > 1:
-                    block_m = 16 if n_rows <= 1024 else 32
+                    block_m = 16 if n_rows <= 1024 else (32 if n_rows <= 4096 else 64)
                     part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
                     _router_fwd_tf32x3_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
                         x_c,

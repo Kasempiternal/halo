@@ -341,9 +341,9 @@ void expand_nvfp4_scales_bf16_kernel(const uint16_t* __restrict__ s_in, uint32_t
 }
 
 // Reorder [E, Nb, Kb, 2048B] & [E, Nb, Kb, 512B] -> [E, Nb/n_cwg, Kb, n_cwg, 2048B/512B] for 1-call FWD 1D TMA!
-template <int S_VEC>
+template <int W_VEC, int S_VEC>
 __global__ __launch_bounds__(128)
-void pack_nvfp4_fwd_contig_kernel(
+void pack_fwd_contig_kernel(
     const uint4* __restrict__ w_src, const uint4* __restrict__ s_src,
     uint4* __restrict__ w_dst, uint4* __restrict__ s_dst,
     int Nb, int Kb, int n_cwg) {
@@ -353,9 +353,12 @@ void pack_nvfp4_fwd_contig_kernel(
   const int64_t src_blk = (int64_t(e) * Nb + nb) * Kb + kb;
   const int64_t dst_blk = ((int64_t(e) * n_mt + mt) * Kb + kb) * n_cwg + c;
   const int tid = threadIdx.x;
-  w_dst[dst_blk * 128 + tid] = w_src[src_blk * 128 + tid]; // 128 * 16B = 2048B
+  #pragma unroll
+  for (int i = 0; i < W_VEC; i += 128) {
+    w_dst[dst_blk * W_VEC + i + tid] = w_src[src_blk * W_VEC + i + tid];
+  }
   if (tid < S_VEC) {
-    s_dst[dst_blk * S_VEC + tid] = s_src[src_blk * S_VEC + tid]; // 32*16B=512B (bf16) or 16*16B=256B (e4m3)
+    s_dst[dst_blk * S_VEC + tid] = s_src[src_blk * S_VEC + tid];
   }
 }
 
@@ -471,12 +474,12 @@ void reduce_dw_parts_kernel(const float* __restrict__ parts, float* __restrict__
 // --- Unified RS-WGMMA Persistent Grouped GEMM Kernel (v9) ---
 constexpr int MAX_LPT_PAIRS = 1024;
 
-// FUSE_MODE: 0 = plain GEMM, 1 = paired gate_up FWD + softcapped_silu_fwd, 2 = down DGRAD + softcapped_silu_bwd_adjoint
+// FUSE_MODE: 0 = plain GEMM; SCHED_MODE: 0 = 2-bucket LPT, 1 = L2_GROUP (all multi inline), 2 = L2_HYBRID (inline multi tails except final 2-wave reserve)
 template <
     int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
     bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
     bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W,
-    int FUSE_MODE = 0, bool L2_GROUP = false>
+    int FUSE_MODE = 0, int SCHED_MODE = 0>
 __global__ __launch_bounds__((1 + TM / 64) * 128, 1)
 void sm90_lowp_grouped_v9_kernel(
     const __grid_constant__ CUtensorMap tma_x,
@@ -547,7 +550,7 @@ void sm90_lowp_grouped_v9_kernel(
   const int n_k_tiles = K_red >> 6;
 
   if (tid == 0) {
-    int n_multi = 0, n_full = 0, acc_p = 0;
+    int n_multi = 0, n_full = 0, n_mhalf = 0, n_shalf = 0, acc_p = 0;
     st_s32(prefix_s_u32, 0u);
     for (int e = 0; e < E; ++e) {
       int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
@@ -557,41 +560,77 @@ void sm90_lowp_grouped_v9_kernel(
       acc_p += np;
       st_s32(prefix_s_u32 + uint32_t(e + 1) * 4u, uint32_t(acc_p));
       if (np > 0) {
-        if constexpr (L2_GROUP) {
+        bool last_full = (cnt - (np - 1) * TN_HI) > TN_LO;
+        if constexpr (SCHED_MODE == 1) {
           if (np >= 2) n_multi += np;
-          else if (cnt > TN_LO) ++n_full;
+          else if (last_full) ++n_full;
+        } else if constexpr (SCHED_MODE == 2) {
+          if (np >= 2) {
+            if (!last_full) ++n_mhalf;
+          } else if (!last_full) {
+            ++n_shalf;
+          }
         } else {
-          n_full += (np - 1);
-          if (cnt - (np - 1) * TN_HI > TN_LO) ++n_full;
+          n_full += (np - 1) + (last_full ? 1 : 0);
         }
       }
     }
     if (acc_p <= MAX_LPT_PAIRS) {
-      int pm = 0, pf = L2_GROUP ? n_multi : 0, ph = L2_GROUP ? (n_multi + n_full) : n_full;
-      for (int e = 0; e < E; ++e) {
-        int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
-        int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
-        int cnt = m1 - m0;
-        if (cnt <= 0) continue;
-        int np = (cnt + TN_HI - 1) / TN_HI;
-        if constexpr (L2_GROUP) {
-          if (np >= 2) {
-            for (int nt = 0; nt < np; ++nt) {
-              uint32_t is_full = ((cnt - nt * TN_HI) > TN_LO) ? 1u : 0u;
-              st_s32(pairs_s_u32 + uint32_t(pm++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (is_full << 26));
-            }
-          } else {
-            uint32_t is_full = (cnt > TN_LO) ? 1u : 0u;
-            int dst_p = is_full ? pf++ : ph++;
-            st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (is_full << 26));
-          }
-        } else {
+      if constexpr (SCHED_MODE == 2) {
+        int wave_pairs = (int(gridDim.x) + n_m_tiles - 1) / n_m_tiles;
+        int target_tail = wave_pairs * 2;
+        int defer_mhalf = (target_tail > n_shalf) ? (target_tail - n_shalf) : 0;
+        if (defer_mhalf > n_mhalf) defer_mhalf = n_mhalf;
+        int inline_left = n_mhalf - defer_mhalf;
+        int pf = 0, ph = acc_p - n_shalf - defer_mhalf;
+        for (int e = 0; e < E; ++e) {
+          int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
+          int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
+          int cnt = m1 - m0;
+          if (cnt <= 0) continue;
+          int np = (cnt + TN_HI - 1) / TN_HI;
           for (int nt = 0; nt < np - 1; ++nt) {
             st_s32(pairs_s_u32 + uint32_t(pf++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (1u << 26));
           }
           uint32_t is_full = ((cnt - (np - 1) * TN_HI) > TN_LO) ? 1u : 0u;
-          int dst_p = is_full ? pf++ : ph++;
+          int dst_p;
+          if (is_full) {
+            dst_p = pf++;
+          } else if (np >= 2 && inline_left > 0) {
+            --inline_left;
+            dst_p = pf++;
+          } else {
+            dst_p = ph++;
+          }
           st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (uint32_t(np - 1) << 10) | (is_full << 26));
+        }
+      } else {
+        int pm = 0, pf = (SCHED_MODE == 1) ? n_multi : 0, ph = (SCHED_MODE == 1) ? (n_multi + n_full) : n_full;
+        for (int e = 0; e < E; ++e) {
+          int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
+          int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
+          int cnt = m1 - m0;
+          if (cnt <= 0) continue;
+          int np = (cnt + TN_HI - 1) / TN_HI;
+          if constexpr (SCHED_MODE == 1) {
+            if (np >= 2) {
+              for (int nt = 0; nt < np; ++nt) {
+                uint32_t is_full = ((cnt - nt * TN_HI) > TN_LO) ? 1u : 0u;
+                st_s32(pairs_s_u32 + uint32_t(pm++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (is_full << 26));
+              }
+            } else {
+              uint32_t is_full = (cnt > TN_LO) ? 1u : 0u;
+              int dst_p = is_full ? pf++ : ph++;
+              st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (is_full << 26));
+            }
+          } else {
+            for (int nt = 0; nt < np - 1; ++nt) {
+              st_s32(pairs_s_u32 + uint32_t(pf++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (1u << 26));
+            }
+            uint32_t is_full = ((cnt - (np - 1) * TN_HI) > TN_LO) ? 1u : 0u;
+            int dst_p = is_full ? pf++ : ph++;
+            st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (uint32_t(np - 1) << 10) | (is_full << 26));
+          }
         }
       }
     }
@@ -1150,7 +1189,7 @@ template <
     int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
     bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
     bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W,
-    int FUSE_MODE = 0, bool L2_GROUP = false>
+    int FUSE_MODE = 0, int SCHED_MODE = 0>
 void launch_v9(
     torch::Tensor X, torch::Tensor W, torch::Tensor S, c10::optional<torch::Tensor> GS,
     torch::Tensor offs, __nv_bfloat16* y_ptr,
@@ -1183,7 +1222,7 @@ void launch_v9(
   encode_tma_x_2d(&tma_x, X.data_ptr(), X.size(0), K_red, BOX_ROWS);
 
   auto kernel = sm90_lowp_grouped_v9_kernel<
-      TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, FUSE_MODE, L2_GROUP>;
+      TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, FUSE_MODE, SCHED_MODE>;
   static uint64_t configured_mask = 0;
   static std::mutex cfg_mu;
   uint64_t bit = (dev < 64) ? (uint64_t(1) << dev) : 0ull;
@@ -1214,11 +1253,11 @@ void launch_v9(
 template <
     int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
     bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
-    bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W, bool L2_GROUP = false>
+    bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W, int SCHED_MODE = 0>
 void launch_v9(
     torch::Tensor X, torch::Tensor W, torch::Tensor S, c10::optional<torch::Tensor> GS,
     torch::Tensor offs, torch::Tensor Y) {
-  launch_v9<TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, 0, L2_GROUP>(
+  launch_v9<TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, 0, SCHED_MODE>(
       X, W, S, GS, offs, reinterpret_cast<__nv_bfloat16*>(Y.data_ptr()));
 }
 
@@ -1267,20 +1306,39 @@ std::tuple<torch::Tensor, torch::Tensor> pack_nvfp4_fwd_contig(
   dim3 grid(K >> 6, N >> 6, E);
   auto stream = c10::cuda::getCurrentCUDAStream(W_pack.device().index()).stream();
   if (S_bf16.element_size() == 1) {
-    pack_nvfp4_fwd_contig_kernel<16><<<grid, 128, 0, stream>>>(
+    pack_fwd_contig_kernel<128, 16><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(W_pack.data_ptr()),
         reinterpret_cast<const uint4*>(S_bf16.data_ptr()),
         reinterpret_cast<uint4*>(w_out.data_ptr()),
         reinterpret_cast<uint4*>(s_out.data_ptr()),
         N >> 6, K >> 6, tm >> 6);
   } else {
-    pack_nvfp4_fwd_contig_kernel<32><<<grid, 128, 0, stream>>>(
+    pack_fwd_contig_kernel<128, 32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const uint4*>(W_pack.data_ptr()),
         reinterpret_cast<const uint4*>(S_bf16.data_ptr()),
         reinterpret_cast<uint4*>(w_out.data_ptr()),
         reinterpret_cast<uint4*>(s_out.data_ptr()),
         N >> 6, K >> 6, tm >> 6);
   }
+  return {w_out, s_out};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> pack_mxfp8_fwd_contig(
+    torch::Tensor W_pack, torch::Tensor S_pack, int tm) {
+  const int E = W_pack.size(0), N = W_pack.size(1), K = W_pack.size(2);
+  TORCH_CHECK(tm == 128 || tm == 192 || tm == 256, "tm must be 128, 192, or 256");
+  TORCH_CHECK(N % tm == 0, "N must be divisible by tm");
+  auto w_out = torch::empty_like(W_pack);
+  auto s_out = torch::empty_like(S_pack);
+  if (E == 0) return {w_out, s_out};
+  dim3 grid(K >> 6, N >> 6, E);
+  auto stream = c10::cuda::getCurrentCUDAStream(W_pack.device().index()).stream();
+  pack_fwd_contig_kernel<256, 8><<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const uint4*>(W_pack.data_ptr()),
+      reinterpret_cast<const uint4*>(S_pack.data_ptr()),
+      reinterpret_cast<uint4*>(w_out.data_ptr()),
+      reinterpret_cast<uint4*>(s_out.data_ptr()),
+      N >> 6, K >> 6, tm >> 6);
   return {w_out, s_out};
 }
 
@@ -1304,11 +1362,18 @@ torch::Tensor nvfp4_grouped_mm_v9(
   else if (cfg >= 3 && cfg <= 5 && (M_out % 192) != 0) cfg = 0;
   const bool cw = !is_dgrad && ((flags & 1) != 0);
   const bool l2g = (flags & 8) != 0;
+  const bool l2h = (flags & 16) != 0;
   if (has_sbf16) {
     if (!is_dgrad) {
-      if (l2g && !cw) {
-        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, true>(X, W, S, GS, offs, Y);
-        else          launch_v9<192, 192,  96, 6, true, true, true, false, false, false, false, true>(X, W, S, GS, offs, Y);
+      if (l2h && cw) {
+        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, true, false, false, 2>(X, W, S, GS, offs, Y);
+        else          launch_v9<192, 192,  96, 6, true, true, true, false, true, false, false, 2>(X, W, S, GS, offs, Y);
+      } else if (l2h) {
+        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, 2>(X, W, S, GS, offs, Y);
+        else          launch_v9<192, 192,  96, 6, true, true, true, false, false, false, false, 2>(X, W, S, GS, offs, Y);
+      } else if (l2g && !cw) {
+        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, 1>(X, W, S, GS, offs, Y);
+        else          launch_v9<192, 192,  96, 6, true, true, true, false, false, false, false, 1>(X, W, S, GS, offs, Y);
       } else if (cw) {
         switch (cfg) {
           case 2:  launch_v9<128, 256, 128, 5, true, true, true, false, true, false, false>(X, W, S, GS, offs, Y); break;
@@ -1329,9 +1394,12 @@ torch::Tensor nvfp4_grouped_mm_v9(
         }
       }
     } else {
-      if (l2g) {
-        if (cfg == 5) launch_v9<192, 192,  96, 6, true, true, true, true, false, false, false, true>(X, W, S, GS, offs, Y);
-        else          launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, true>(X, W, S, GS, offs, Y);
+      if (l2h) {
+        if (cfg == 5) launch_v9<192, 192,  96, 6, true, true, true, true, false, false, false, 2>(X, W, S, GS, offs, Y);
+        else          launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, 2>(X, W, S, GS, offs, Y);
+      } else if (l2g) {
+        if (cfg == 5) launch_v9<192, 192,  96, 6, true, true, true, true, false, false, false, 1>(X, W, S, GS, offs, Y);
+        else          launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, 1>(X, W, S, GS, offs, Y);
       } else switch (cfg) {
         case 0:  launch_v9<128, 128,  64, 8, true, true, true, true, false, false, false>(X, W, S, GS, offs, Y); break;
         case 2:  launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false>(X, W, S, GS, offs, Y); break;
@@ -1367,141 +1435,52 @@ torch::Tensor nvfp4_grouped_mm_v9(
   return Y;
 }
 
-torch::Tensor mxfp8_grouped_mm_v9(
+torch::Tensor mxfp8_grouped_mm_v9_ex(
     torch::Tensor X, torch::Tensor W, torch::Tensor S,
-    torch::Tensor offs, bool is_dgrad, int cfg) {
+    torch::Tensor offs, bool is_dgrad, int cfg, int flags) {
   const int M_tot = X.size(0), N_w = W.size(1), K_w = W.size(2);
   const int M_out = is_dgrad ? K_w : N_w;
   auto Y = torch::empty({M_tot, M_out}, X.options());
   if (M_tot == 0) return Y;
-  if (cfg == 4 && (M_out % 192) != 0) cfg = 0;
+  if (cfg == 7 && (M_out % 256) != 0) cfg = ((M_out % 192) == 0) ? 4 : 0;
+  else if ((cfg == 4 || cfg == 5) && (M_out % 192) != 0) cfg = 0;
+  const bool cw = !is_dgrad && ((flags & 1) != 0);
+  const bool l2h = (flags & 16) != 0;
   if (!is_dgrad) {
-    if (cfg == 4)      launch_v9<192, 128,  64, 6, true,  false, false, false, false, false, false>(X, W, S, c10::nullopt, offs, Y);
-    else if (cfg == 0) launch_v9<128, 128,  64, 7, true,  false, false, false, false, false, false>(X, W, S, c10::nullopt, offs, Y);
-    else               launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false>(X, W, S, c10::nullopt, offs, Y);
+    if (cw) {
+      if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 4) launch_v9<192, 128,  64, 6, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else               launch_v9<128, 256, 128, 5, false, false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+    } else if (l2h) {
+      if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
+      else          launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
+    } else {
+      if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 4) launch_v9<192, 128,  64, 6, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 0) launch_v9<128, 128,  64, 7, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else               launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+    }
   } else {
-    if (cfg == 4)      launch_v9<192, 128,  64, 6, true,  false, false, true, false, false, false>(X, W, S, c10::nullopt, offs, Y);
-    else if (cfg == 0) launch_v9<128, 128,  64, 7, true,  false, false, true, false, false, false>(X, W, S, c10::nullopt, offs, Y);
-    else               launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false>(X, W, S, c10::nullopt, offs, Y);
+    if (l2h) {
+      if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, true, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
+      else          launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
+    } else {
+      if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 4) launch_v9<192, 128,  64, 6, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else if (cfg == 0) launch_v9<128, 128,  64, 7, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+      else               launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+    }
   }
   return Y;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> pack_nvfp4_fwd_contig_glu(
-    torch::Tensor W_pack, torch::Tensor S_bf16, int tm) {
-  const int E = W_pack.size(0), N = W_pack.size(1), K = W_pack.size(2) * 2;
-  TORCH_CHECK(tm == 128 || tm == 256, "glu tm must be 128 or 256");
-  TORCH_CHECK(N % tm == 0, "N must be divisible by tm");
-  auto w_out = torch::empty_like(W_pack);
-  auto s_out = torch::empty_like(S_bf16);
-  if (E == 0) return {w_out, s_out};
-  dim3 grid(K >> 6, N >> 6, E);
-  auto stream = c10::cuda::getCurrentCUDAStream(W_pack.device().index()).stream();
-  pack_nvfp4_fwd_contig_glu_kernel<<<grid, 128, 0, stream>>>(
-      reinterpret_cast<const uint4*>(W_pack.data_ptr()),
-      reinterpret_cast<const uint4*>(S_bf16.data_ptr()),
-      reinterpret_cast<uint4*>(w_out.data_ptr()),
-      reinterpret_cast<uint4*>(s_out.data_ptr()),
-      N >> 6, K >> 6, tm >> 6);
-  return {w_out, s_out};
-}
-
-std::tuple<torch::Tensor, torch::Tensor> nvfp4_grouped_mm_glu_fwd(
-    torch::Tensor X, torch::Tensor W, torch::Tensor S, torch::Tensor GS,
-    torch::Tensor offs, int cfg, bool is_contig_w, double gc, double uc) {
-  const int M_tot = X.size(0), N_w = W.size(1);
-  auto Y = torch::empty({M_tot, N_w}, X.options());
-  auto act = torch::empty({M_tot, N_w >> 1}, X.options());
-  if (M_tot == 0) return {Y, act};
-  auto* yp = reinterpret_cast<__nv_bfloat16*>(Y.data_ptr());
-  auto* ap = reinterpret_cast<__nv_bfloat16*>(act.data_ptr());
-  if (cfg == 7 && is_contig_w) {
-    launch_v9<256, 128, 64, 7, true, true, true, false, true, false, false, 1, false>(X, W, S, GS, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  } else if (cfg == 7) {
-    launch_v9<256, 128, 64, 7, true, true, true, false, false, false, false, 1, false>(X, W, S, GS, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  } else if (cfg == 0) {
-    launch_v9<128, 128, 64, 8, true, true, true, false, false, false, false, 1, false>(X, W, S, GS, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  } else {
-    launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, 1, false>(X, W, S, GS, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  }
-  return {Y, act};
-}
-
-std::tuple<c10::optional<torch::Tensor>, c10::optional<torch::Tensor>> nvfp4_grouped_mm_glu_bwd(
-    torch::Tensor X, torch::Tensor W, torch::Tensor S, torch::Tensor GS,
-    torch::Tensor offs, torch::Tensor gu_in, torch::Tensor wt_in,
-    int cfg, bool write_dgu, bool write_dw, double gc, double uc) {
-  const int64_t M_tot = X.size(0);
-  const int M_out = W.size(2) * 2;
-  const int n_blk = M_out >> 6;
-  c10::optional<torch::Tensor> d_gu, dw;
-  if (write_dgu) d_gu = torch::empty_like(gu_in);
-  if (write_dw) dw = torch::empty({M_tot}, X.options().dtype(torch::kFloat32));
-  if (M_tot == 0) return {d_gu, dw};
-  auto dw_part = write_dw ? torch::empty({M_tot, n_blk}, X.options().dtype(torch::kFloat32)) : torch::Tensor();
-  auto* dgp = write_dgu ? reinterpret_cast<__nv_bfloat16*>(d_gu->data_ptr()) : nullptr;
-  auto* gip = reinterpret_cast<const __nv_bfloat16*>(gu_in.data_ptr());
-  auto* wtp = reinterpret_cast<const __nv_bfloat16*>(wt_in.data_ptr());
-  float* dpp = write_dw ? dw_part.data_ptr<float>() : nullptr;
-  if (cfg == 7 && (M_out % 256) == 0) {
-    launch_v9<256, 128, 64, 7, true, true, true, true, false, false, false, 2, false>(X, W, S, GS, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  } else if (cfg == 4 && (M_out % 192) == 0) {
-    launch_v9<192, 128, 64, 8, true, true, true, true, false, false, false, 2, false>(X, W, S, GS, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  } else if (cfg == 0) {
-    launch_v9<128, 128, 64, 8, true, true, true, true, false, false, false, 2, false>(X, W, S, GS, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  } else {
-    launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, 2, false>(X, W, S, GS, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  }
-  if (write_dw) {
-    auto st = c10::cuda::getCurrentCUDAStream(X.device().index()).stream();
-    reduce_dw_parts_kernel<<<int((M_tot + 255) >> 8), 256, 0, st>>>(dpp, dw->data_ptr<float>(), M_tot, n_blk);
-  }
-  return {d_gu, dw};
-}
-
-std::tuple<torch::Tensor, torch::Tensor> mxfp8_grouped_mm_glu_fwd(
+torch::Tensor mxfp8_grouped_mm_v9(
     torch::Tensor X, torch::Tensor W, torch::Tensor S,
-    torch::Tensor offs, int cfg, double gc, double uc) {
-  const int M_tot = X.size(0), N_w = W.size(1);
-  auto Y = torch::empty({M_tot, N_w}, X.options());
-  auto act = torch::empty({M_tot, N_w >> 1}, X.options());
-  if (M_tot == 0) return {Y, act};
-  auto* yp = reinterpret_cast<__nv_bfloat16*>(Y.data_ptr());
-  auto* ap = reinterpret_cast<__nv_bfloat16*>(act.data_ptr());
-  if (cfg == 0) {
-    launch_v9<128, 128, 64, 7, true, false, false, false, false, false, false, 1, false>(X, W, S, c10::nullopt, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  } else {
-    launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false, 1, false>(X, W, S, c10::nullopt, offs, yp, ap, nullptr, nullptr, nullptr, float(gc), float(uc));
-  }
-  return {Y, act};
-}
-
-std::tuple<c10::optional<torch::Tensor>, c10::optional<torch::Tensor>> mxfp8_grouped_mm_glu_bwd(
-    torch::Tensor X, torch::Tensor W, torch::Tensor S,
-    torch::Tensor offs, torch::Tensor gu_in, torch::Tensor wt_in,
-    int cfg, bool write_dgu, bool write_dw, double gc, double uc) {
-  const int64_t M_tot = X.size(0);
-  const int M_out = W.size(2);
-  const int n_blk = M_out >> 6;
-  c10::optional<torch::Tensor> d_gu, dw;
-  if (write_dgu) d_gu = torch::empty_like(gu_in);
-  if (write_dw) dw = torch::empty({M_tot}, X.options().dtype(torch::kFloat32));
-  if (M_tot == 0) return {d_gu, dw};
-  auto dw_part = write_dw ? torch::empty({M_tot, n_blk}, X.options().dtype(torch::kFloat32)) : torch::Tensor();
-  auto* dgp = write_dgu ? reinterpret_cast<__nv_bfloat16*>(d_gu->data_ptr()) : nullptr;
-  auto* gip = reinterpret_cast<const __nv_bfloat16*>(gu_in.data_ptr());
-  auto* wtp = reinterpret_cast<const __nv_bfloat16*>(wt_in.data_ptr());
-  float* dpp = write_dw ? dw_part.data_ptr<float>() : nullptr;
-  if (cfg == 4 && (M_out % 192) == 0) {
-    launch_v9<192, 128, 64, 6, true, false, false, true, false, false, false, 2, false>(X, W, S, c10::nullopt, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  } else {
-    launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false, 2, false>(X, W, S, c10::nullopt, offs, nullptr, dgp, gip, wtp, dpp, float(gc), float(uc));
-  }
-  if (write_dw) {
-    auto st = c10::cuda::getCurrentCUDAStream(X.device().index()).stream();
-    reduce_dw_parts_kernel<<<int((M_tot + 255) >> 8), 256, 0, st>>>(dpp, dw->data_ptr<float>(), M_tot, n_blk);
-  }
-  return {d_gu, dw};
+    torch::Tensor offs, bool is_dgrad, int cfg) {
+  return mxfp8_grouped_mm_v9_ex(X, W, S, offs, is_dgrad, cfg, 0);
 }
 
 } // namespace halo_sm90_lowp
@@ -1510,11 +1489,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("repack_bank", &halo_sm90_lowp::repack_bank, "Bijective SM90 RS-WGMMA v2 prepack/unpack");
   m.def("expand_nvfp4_scales_bf16", &halo_sm90_lowp::expand_nvfp4_scales_bf16, "Exact *2^118 E4M3->BF16 scale expansion");
   m.def("pack_nvfp4_fwd_contig", &halo_sm90_lowp::pack_nvfp4_fwd_contig, "TM-contiguous FWD NVFP4 weight+scale cache");
-  m.def("pack_nvfp4_fwd_contig_glu", &halo_sm90_lowp::pack_nvfp4_fwd_contig_glu, "Paired gate/up TM-contiguous FWD NVFP4 cache");
+  m.def("pack_mxfp8_fwd_contig", &halo_sm90_lowp::pack_mxfp8_fwd_contig, "TM-contiguous FWD MXFP8 weight+scale cache");
   m.def("nvfp4_grouped_mm_v9", &halo_sm90_lowp::nvfp4_grouped_mm_v9, "SM90 v9 NVFP4 grouped GEMM");
   m.def("mxfp8_grouped_mm_v9", &halo_sm90_lowp::mxfp8_grouped_mm_v9, "SM90 v9 MXFP8 grouped GEMM");
-  m.def("nvfp4_grouped_mm_glu_fwd", &halo_sm90_lowp::nvfp4_grouped_mm_glu_fwd, "Fused SM90 v9 NVFP4 gate_up + softcapped SiLU GLU fwd");
-  m.def("nvfp4_grouped_mm_glu_bwd", &halo_sm90_lowp::nvfp4_grouped_mm_glu_bwd, "Fused SM90 v9 NVFP4 down dgrad + softcapped SiLU GLU bwd adjoint");
-  m.def("mxfp8_grouped_mm_glu_fwd", &halo_sm90_lowp::mxfp8_grouped_mm_glu_fwd, "Fused SM90 v9 MXFP8 gate_up + softcapped SiLU GLU fwd");
-  m.def("mxfp8_grouped_mm_glu_bwd", &halo_sm90_lowp::mxfp8_grouped_mm_glu_bwd, "Fused SM90 v9 MXFP8 down dgrad + softcapped SiLU GLU bwd adjoint");
+  m.def("mxfp8_grouped_mm_v9_ex", &halo_sm90_lowp::mxfp8_grouped_mm_v9_ex, "SM90 v9 MXFP8 grouped GEMM with flags");
 }

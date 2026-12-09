@@ -306,6 +306,13 @@ __device__ __forceinline__ void mma_pv_64x64x128(
   wgmma_commit();
 }
 
+__device__ __forceinline__ void pin_p4x4(uint32_t p[4][4]) {
+  #pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+    asm volatile("" : "+r"(p[ks][0]), "+r"(p[ks][1]), "+r"(p[ks][2]), "+r"(p[ks][3]));
+  }
+}
+
 __device__ __forceinline__ void pack_s32_to_p4x4(const float s[32], uint32_t p[4][4]) {
   #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
@@ -906,20 +913,47 @@ void sm90_fa3_bwd_dkv_kernel(
       const uint32_t sl  = sL_base  + stage * kVecBytes;
       const uint32_t sd  = sD_base  + stage * kVecBytes;
 
+      // S^T = K @ Q^T overlapped with u0, u1 relative-bias projection (no extra prev_stage regs).
       const bool is_near = (q0 - (kv0 + 63) < extent);
+      float st_acc[32];
       if (is_near) {
         uint32_t rs0 = ld_s32(srs + uint32_t(r0 * 16 + 2 * t) * 2u);
         uint32_t rs2 = ld_s32(srs + uint32_t(r0 * 16 + 8 + 2 * t) * 2u);
         uint32_t rs1 = ld_s32(srs + uint32_t(r8 * 16 + 2 * t) * 2u);
         uint32_t rs3 = ld_s32(srs + uint32_t(r8 * 16 + 8 + 2 * t) * 2u);
-        compute_u_rs_to_smem(my_sU, srp, rs0, rs1, rs2, rs3, r0, r8, t, wg_bar);
+        float u[32];
+        uint64_t drp0 = desc_core_k16(srp);
+        uint64_t drp1 = desc_core_k16(srp + 2048u);
+        wgmma_fence();
+        wgmma_rs_kk_64(u, rs0, rs1, rs2, rs3, drp0, 0);
+        wgmma_commit();
+        mma_64x128_64x128_t(st_acc, sK_u32, sq);
+        wgmma_wait<1>();
+        fence_f32(u, 32);
+        store_u_half(my_sU, u, r0, r8, t, 0);
+        wgmma_fence();
+        wgmma_rs_kk_64(u, rs0, rs1, rs2, rs3, drp1, 0);
+        wgmma_commit();
+        wgmma_wait<1>();
+        fence_f32(st_acc, 32);
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) st_acc[i] *= qk_scale_log2;
+        wgmma_wait<0>();
+        fence_f32(u, 32);
+        store_u_half(my_sU, u, r0, r8, t, 64);
+        if (wg_bar == 2) bar_sync<2, 128>();
+        else             bar_sync<3, 128>();
+      } else {
+        mma_64x128_64x128_t(st_acc, sK_u32, sq);
+        wgmma_wait<0>();
+        fence_f32(st_acc, 32);
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) st_acc[i] *= qk_scale_log2;
       }
 
-      // S^T = K @ Q^T -> st_acc[32] (rows = k0..k63, cols = q0..q63!)
-      float st_acc[32];
-      mma_64x128_64x128_t(st_acc, sK_u32, sq);
-      wgmma_wait<0>();
-      fence_f32(st_acc, 32);
+      // Hoist dP^T = V @ dO^T BEFORE bias-gather + exp2 so Tensor Cores run in parallel with SFU/LDS!
+      float dpt[32];
+      mma_64x128_64x128_t(dpt, sV_u32, sdo);
 
       const bool q_full = (q0 + 64 <= S);
       const bool interior =
@@ -928,28 +962,52 @@ void sm90_fa3_bwd_dkv_kernel(
           (kv0 + 63 <= q0) &&
           ((!IS_SLIDING) || ((q0 + 63) - kv0 < eff_ext));
 
-      #pragma unroll
-      for (int sg = 0; sg < 8; ++sg) {
-        int qi0 = sg * 8 + 2 * t;
-        int qi1 = qi0 + 1;
-        float lse0 = ld_sf32(sl + qi0 * 4u);
-        float lse1 = ld_sf32(sl + qi1 * 4u);
-        float s00 = st_acc[4 * sg + 0] * qk_scale_log2;
-        float s01 = st_acc[4 * sg + 1] * qk_scale_log2;
-        float s80 = st_acc[4 * sg + 2] * qk_scale_log2;
-        float s81 = st_acc[4 * sg + 3] * qk_scale_log2;
+      if (interior) {
         if (is_near) {
-          s00 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r0) * 2u)), kLog2e, s00);
-          s01 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r0) * 2u)), kLog2e, s01);
-          s80 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r8) * 2u)), kLog2e, s80);
-          s81 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r8) * 2u)), kLog2e, s81);
-        }
-        if (interior) {
-          st_acc[4 * sg + 0] = fast_exp2(s00 - lse0);
-          st_acc[4 * sg + 1] = fast_exp2(s01 - lse1);
-          st_acc[4 * sg + 2] = fast_exp2(s80 - lse0);
-          st_acc[4 * sg + 3] = fast_exp2(s81 - lse1);
+          #pragma unroll
+          for (int sg = 0; sg < 8; ++sg) {
+            int qi0 = sg * 8 + 2 * t;
+            int qi1 = qi0 + 1;
+            float lse0 = ld_sf32(sl + qi0 * 4u);
+            float lse1 = ld_sf32(sl + qi1 * 4u);
+            float s00 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r0) * 2u)), kLog2e, st_acc[4 * sg + 0]);
+            float s01 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r0) * 2u)), kLog2e, st_acc[4 * sg + 1]);
+            float s80 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r8) * 2u)), kLog2e, st_acc[4 * sg + 2]);
+            float s81 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r8) * 2u)), kLog2e, st_acc[4 * sg + 3]);
+            st_acc[4 * sg + 0] = fast_exp2(s00 - lse0);
+            st_acc[4 * sg + 1] = fast_exp2(s01 - lse1);
+            st_acc[4 * sg + 2] = fast_exp2(s80 - lse0);
+            st_acc[4 * sg + 3] = fast_exp2(s81 - lse1);
+          }
         } else {
+          #pragma unroll
+          for (int sg = 0; sg < 8; ++sg) {
+            int qi0 = sg * 8 + 2 * t;
+            float lse0 = ld_sf32(sl + qi0 * 4u);
+            float lse1 = ld_sf32(sl + (qi0 + 1) * 4u);
+            st_acc[4 * sg + 0] = fast_exp2(st_acc[4 * sg + 0] - lse0);
+            st_acc[4 * sg + 1] = fast_exp2(st_acc[4 * sg + 1] - lse1);
+            st_acc[4 * sg + 2] = fast_exp2(st_acc[4 * sg + 2] - lse0);
+            st_acc[4 * sg + 3] = fast_exp2(st_acc[4 * sg + 3] - lse1);
+          }
+        }
+      } else {
+        #pragma unroll
+        for (int sg = 0; sg < 8; ++sg) {
+          int qi0 = sg * 8 + 2 * t;
+          int qi1 = qi0 + 1;
+          float lse0 = ld_sf32(sl + qi0 * 4u);
+          float lse1 = ld_sf32(sl + qi1 * 4u);
+          float s00 = st_acc[4 * sg + 0];
+          float s01 = st_acc[4 * sg + 1];
+          float s80 = st_acc[4 * sg + 2];
+          float s81 = st_acc[4 * sg + 3];
+          if (is_near) {
+            s00 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r0) * 2u)), kLog2e, s00);
+            s01 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r0) * 2u)), kLog2e, s01);
+            s80 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi0 * kUStride + qi0 + 64 - r8) * 2u)), kLog2e, s80);
+            s81 = fmaf(bf16u16_to_f32(ld_s16(my_sU + 2u + uint32_t(qi1 * kUStride + qi1 + 64 - r8) * 2u)), kLog2e, s81);
+          }
           int qm0 = q0 + qi0, qm1 = q0 + qi1;
           bool q0ok = (qm0 < S), q1ok = (qm1 < S);
           int fk0 = (HAS_FIRST_KEY && q0ok) ? first_key[int64_t(b) * S + qm0] : 0;
@@ -966,15 +1024,13 @@ void sm90_fa3_bwd_dkv_kernel(
         }
       }
 
-      // dV += P^T @ dO  (overlapped with nothing -> immediate, followed by dP^T = V @ dO^T)
+      // Issue dV += P^T @ dO; drain hoisted dP^T via wait<1>() so dS^T math overlaps dV WGMMA!
       uint32_t pt[4][4];
       pack_s32_to_p4x4(st_acc, pt);
+      pin_p4x4(pt);
       fence_f32(dv, 64);
       mma_pv_64x64x128(dv, pt, sdo);
-
-      float dpt[32];
-      mma_64x128_64x128_t(dpt, sV_u32, sdo);
-      wgmma_wait<0>();
+      wgmma_wait<1>();
       fence_f32(dpt, 32);
 
       // dS^T = P^T * (dP^T - delta[q])
@@ -988,10 +1044,14 @@ void sm90_fa3_bwd_dkv_kernel(
         dpt[4 * sg + 2] = st_acc[4 * sg + 2] * (dpt[4 * sg + 2] - del0);
         dpt[4 * sg + 3] = st_acc[4 * sg + 3] * (dpt[4 * sg + 3] - del1);
       }
+      wgmma_wait<0>();
+      pin_p4x4(pt);
       pack_s32_to_p4x4(dpt, pt);
+      pin_p4x4(pt);
       fence_f32(dk, 64);
       mma_pv_64x64x128(dk, pt, sq);
       wgmma_wait<0>();
+      pin_p4x4(pt);
       if (lane == 0) mbar_arrive(ebar + stage * 8u);
     }
 
@@ -1047,13 +1107,6 @@ void sm90_fa3_bwd_dkv_kernel(
 //    Fuses drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] directly in 8 FP32 regs!
 //    Deletes db_view + _drs_from_dbskew completely!
 // ============================================================================
-
-__device__ __forceinline__ void pin_p4x4(uint32_t p[4][4]) {
-  #pragma unroll
-  for (int ks = 0; ks < 4; ++ks) {
-    asm volatile("" : "+r"(p[ks][0]), "+r"(p[ks][1]), "+r"(p[ks][2]), "+r"(p[ks][3]));
-  }
-}
 
 template <int STAGES, bool IS_SLIDING, bool HAS_FIRST_KEY, bool HAS_PADDING, bool WRITE_DRS>
 __global__ __launch_bounds__(384, 1)

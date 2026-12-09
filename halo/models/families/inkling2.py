@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -36,6 +37,7 @@ from halo.kernels.inkling2_attention import (
     warm_inkling2_triton_attention,
 )
 from halo.kernels.sm90_inkling2_fused import (
+    _save_fm_enabled,
     begin_hoisted_message_pass,
     can_hoist_message_pass,
     run_zerom_message_gate_full_qkv,
@@ -1214,6 +1216,45 @@ def _plan_inkling2_selective_gc(
         n_offload = min(n_calls, (-budget + boundary_b - 1) // boundary_b)
         return ["offload" if i < n_offload else "full" for i in range(n_calls)]
 
+    # When every loop pass stays uncheckpointed under BF16 hoisted zero-m message passing, none of the 4 per-layer
+    # fp32 message tensors m [T, H] are retained (and when saved-fm caching is disabled, none of the 4 bf16 gate
+    # projections fm [T, 2H] are retained either); only the shared per-pass (u_f32, pu) state lives across backward.
+    hoist_ok = (
+        run_dtype == torch.bfloat16
+        and fused_msg_ln
+        and bool(loop_layers)
+        and h == 2304
+        and getattr(text_model, "message_input", None) is not None
+        and os.environ.get("HALO_HOIST_MSG_PASS", "1") != "0"
+        and os.environ.get("HALO_SM90_INKLING2_FUSED", "1") != "0"
+    )
+    if hoist_ok and budget > 0:
+        save_fm = _save_fm_enabled(tokens)
+        num_passes = int(getattr(cfg, "loop_num_passes", 1))
+        n_loop = len(loop_layers)
+        hoist_state_b = sum(range(2, num_passes + 1)) * tokens * (h * 4 + n_loop * 4 * 64 * 2)
+        moe_loop_z = max(1, int(tokens * (moe_expert_b + (5 if save_fm else 1) * h + 1536) * 0.96))
+        attn_loop_z = max(1, int(tokens * ((24 if save_fm else 12) * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
+        attn_full_loop_z = max(
+            1, int(tokens * ((32 if save_fm else 20) * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96)
+        )
+        all_none_z = hoist_state_b
+        for is_full, has_msg in call_specs:
+            if has_msg:
+                all_none_z += moe_loop_z + (attn_full_loop_z if is_full else attn_loop_z)
+            else:
+                all_none_z += moe_noloop_b + (attn_full_b if is_full else attn_slide_b)
+        if all_none_z <= budget:
+            plan = ["none"] * n_calls
+            plan_key = (tokens, (("none", n_calls),))
+            if getattr(text_model, "_inkling2_last_logged_plan", None) != plan_key:
+                text_model._inkling2_last_logged_plan = plan_key
+                logger.info(
+                    f"Inkling2 selective GC plan (tokens={tokens}, alloc={alloc_bytes / (1024**3):.2f} GiB, "
+                    f"zerom_all_none=True, save_fm={save_fm}): {{'none': {n_calls}}}"
+                )
+            return plan
+
     # Start with all calls full-checkpointed; greedily uncheckpoint sublayers by measured H100 ms saved per GiB.
     attn_ckpt = [True] * n_calls
     moe_ckpt = [True] * n_calls
@@ -1246,7 +1287,6 @@ def _plan_inkling2_selective_gc(
                     moe_ckpt[i] = False
                     budget -= c
 
-    # Start with all calls full-checkpointed; greedily uncheckpoint sublayers by measured H100 ms saved per GiB.
     # With circular rb_skew attention, weight-read-bound MoE recompute beats sliding/short-full attention for
     # seq <= 4*extent; for seq > 4*extent quadratic full-attention recompute leads ahead of MoE and sliding.
     if long_full:
@@ -1274,10 +1314,10 @@ def _plan_inkling2_selective_gc(
             plan.append("moe_only")
         else:
             plan.append("full")
-    prev_tok = getattr(text_model, "_inkling2_last_logged_tokens", None)
-    if prev_tok != tokens:
-        text_model._inkling2_last_logged_tokens = tokens
-        counts = {m: plan.count(m) for m in ("none", "attn_only", "moe_only", "full", "offload") if m in plan}
+    counts = {m: plan.count(m) for m in ("none", "attn_only", "moe_only", "full", "offload") if m in plan}
+    plan_key = (tokens, tuple(counts.items()))
+    if getattr(text_model, "_inkling2_last_logged_plan", None) != plan_key:
+        text_model._inkling2_last_logged_plan = plan_key
         logger.info(
             f"Inkling2 selective GC plan (tokens={tokens}, alloc={alloc_bytes / (1024**3):.2f} GiB): {counts}"
         )

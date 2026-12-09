@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 
 import torch
@@ -14,7 +13,6 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import (
-    _SOFTCAPPED_SILU,
     GluCombine,
     _glu_forward,
     fused_glu_enabled,
@@ -24,11 +22,7 @@ from halo.kernels.fused_glu import (
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_grads
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_dgrad, frozen_bank_forward
-from halo.kernels.lowp.sm90_lowp_grouped_mm import (
-    sm90_lowp_grouped_mm_glu_bwd_adjoint,
-    sm90_lowp_grouped_mm_glu_fwd,
-    supports_sm90_lowp_grouped_mm,
-)
+from halo.kernels.lowp.sm90_lowp_grouped_mm import supports_sm90_lowp_grouped_mm
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
@@ -60,14 +54,13 @@ class _FusedGluDownWeightedUnpermute(torch.autograd.Function):
         combine: GluCombine,
         output_dtype: torch.dtype,
         bank: FrozenExpertBank | None,
-        precomputed_act: torch.Tensor | None = None,
     ) -> torch.Tensor:
         gu2d = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
         width = gu2d.shape[-1] // 2
         offs_i32 = offs.to(torch.int32)
         w_out = sorted_weights.to(output_dtype).contiguous()
         idx_c = sorted_token_idx.contiguous()
-        act = precomputed_act if precomputed_act is not None else _glu_forward(gu2d[:, :width], gu2d[:, width:], combine)
+        act = _glu_forward(gu2d[:, :width], gu2d[:, width:], combine)
         if bank is not None:
             expert_out = frozen_bank_forward(act.to(output_dtype), bank, offs=offs_i32)
         else:
@@ -88,55 +81,37 @@ class _FusedGluDownWeightedUnpermute(torch.autograd.Function):
         need_gu = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[1]
         if not (need_gu or need_w):
-            return None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None
         n_rows = gu2d.shape[0]
         width = gu2d.shape[-1] // 2
         if n_rows == 0:
             d_gu = torch.empty_like(gu2d) if need_gu else None
             dw = torch.empty((0,), device=gu2d.device, dtype=ctx.w_dtype) if need_w else None
-            return d_gu, dw, None, None, None, None, None, None, None, None
+            return d_gu, dw, None, None, None, None, None, None, None
         g_out = grad_out.to(ctx.output_dtype)
         if g_out.stride(-1) != 1:
             g_out = g_out.contiguous()
-        fused_res = None
-        if ctx.bank is not None and ctx.combine.activation == _SOFTCAPPED_SILU:
-            fused_res = sm90_lowp_grouped_mm_glu_bwd_adjoint(
-                g_out,
-                ctx.bank,
-                offs=offs_i32,
-                gate_up=gu2d,
-                weights=w_out,
-                write_dgu=need_gu,
-                write_dw=need_w,
-                gc=float(ctx.combine.alpha),
-                uc=float(ctx.combine.limit),
-                gather_idx=idx_c,
-            )
-        if fused_res is not None:
-            d_gu, dw = fused_res
+        if ctx.bank is not None:
+            u_grad = frozen_bank_dgrad(g_out, ctx.bank, offs=offs_i32, gather_idx=idx_c)
         else:
-            if ctx.bank is not None:
-                u_grad = frozen_bank_dgrad(g_out, ctx.bank, offs=offs_i32, gather_idx=idx_c)
-            else:
-                d_unweighted = g_out.index_select(0, idx_c)
-                u_grad, _ = grouped_mm_grads(None, down_proj, d_unweighted, offs_i32, needs_a=True, needs_b=False)
-                del d_unweighted
-            d_gu = torch.empty(gu2d.shape, device=gu2d.device, dtype=gu2d.dtype) if need_gu else None
-            dw = torch.empty((n_rows,), device=gu2d.device, dtype=torch.float32) if need_w else None
-            glu_backward_adjoint(
-                gu2d[:, :width],
-                gu2d[:, width:],
-                u_grad,
-                w_out,
-                d_gu[:, :width] if need_gu else None,
-                d_gu[:, width:] if need_gu else None,
-                dw,
-                ctx.combine,
-            )
+            d_unweighted = g_out.index_select(0, idx_c)
+            u_grad, _ = grouped_mm_grads(None, down_proj, d_unweighted, offs_i32, needs_a=True, needs_b=False)
+            del d_unweighted
+        d_gu = torch.empty(gu2d.shape, device=gu2d.device, dtype=gu2d.dtype) if need_gu else None
+        dw = torch.empty((n_rows,), device=gu2d.device, dtype=torch.float32) if need_w else None
+        glu_backward_adjoint(
+            gu2d[:, :width],
+            gu2d[:, width:],
+            u_grad,
+            w_out,
+            d_gu[:, :width] if need_gu else None,
+            d_gu[:, width:] if need_gu else None,
+            dw,
+            ctx.combine,
+        )
         return (
             d_gu,
             dw.to(ctx.w_dtype) if need_w else None,
-            None,
             None,
             None,
             None,
@@ -173,38 +148,6 @@ class _FusedGatherFrozenBankGroupedMM(torch.autograd.Function):
             return None, None, None, None, None
         grad_sorted = frozen_bank_dgrad(grad_output, ctx.bank, offs=offs_i32)
         return gather_reduce_rows(grad_sorted, inv_map), None, None, None, None
-
-
-class _FusedGatherFrozenBankGateUpGlu(torch.autograd.Function):
-    """Fused SM90 frozen gate_up grouped GEMM + softcapped SiLU GLU forward (``act`` non-differentiable)."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        tokens: torch.Tensor,
-        sorted_token_idx: torch.Tensor,
-        inv_map: torch.Tensor,
-        offs: torch.Tensor,
-        bank: FrozenExpertBank,
-        gc: float,
-        uc: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        offs_i32 = offs.to(torch.int32)
-        res = sm90_lowp_grouped_mm_glu_fwd(tokens, bank, offs=offs_i32, gc=gc, uc=uc, gather_idx=sorted_token_idx)
-        assert res is not None
-        gate_up, act = res
-        ctx.mark_non_differentiable(act)
-        ctx.bank = bank
-        ctx.save_for_backward(offs_i32, inv_map)
-        return gate_up, act
-
-    @staticmethod
-    def backward(ctx, grad_gu: torch.Tensor, _grad_act: torch.Tensor | None):
-        offs_i32, inv_map = ctx.saved_tensors
-        if not ctx.needs_input_grad[0]:
-            return None, None, None, None, None, None, None
-        grad_sorted = frozen_bank_dgrad(grad_gu, ctx.bank, offs=offs_i32)
-        return gather_reduce_rows(grad_sorted, inv_map), None, None, None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -502,29 +445,8 @@ class EPExpertComputeMixin:
             gu_bank = self.build_frozen_bank("gate_up_proj")
             offs_i32 = offs.to(torch.int32)
             with torch.amp.autocast("cuda", dtype=output_dtype):
-                pre_act = None
                 if supports_sm90_lowp_grouped_mm(tok_c, gu_bank, offs_i32):
-                    if (
-                        self._fused_glu_mul is not None
-                        and self._fused_glu_mul.activation == _SOFTCAPPED_SILU
-                        and (gu_bank.out_features % 256) == 0
-                        and sorted_token_idx.shape[0] <= 65536
-                        and os.environ.get("HALO_SM90_FUSE_GLU_FWD", "0") == "1"
-                        and os.environ.get("HALO_SM90_LOWP_SBF16", "1") != "0"
-                    ):
-                        gate_up, pre_act = _FusedGatherFrozenBankGateUpGlu.apply(
-                            tok_c,
-                            sorted_token_idx,
-                            inv_map,
-                            offs_i32,
-                            gu_bank,
-                            float(self._fused_glu_mul.alpha),
-                            float(self._fused_glu_mul.limit),
-                        )
-                    else:
-                        gate_up = _FusedGatherFrozenBankGroupedMM.apply(
-                            tok_c, sorted_token_idx, inv_map, offs_i32, gu_bank
-                        )
+                    gate_up = _FusedGatherFrozenBankGroupedMM.apply(tok_c, sorted_token_idx, inv_map, offs_i32, gu_bank)
                 else:
                     sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
                     gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
@@ -538,7 +460,6 @@ class EPExpertComputeMixin:
                     self._fused_glu_mul,
                     output_dtype,
                     self.build_frozen_bank("down_proj"),
-                    pre_act,
                 )
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
