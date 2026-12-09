@@ -859,7 +859,7 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
         has_scale=getattr(text, "output_multiplier", None) not in (None, 1.0),
         has_softcap=bool(getattr(text, "final_logit_softcapping", None)),
     )
-    warm_grad_norm_kernels(param.device, param.dtype)
+    warm_grad_norm_kernels(param.device)
 
 
 def apply_muse_glimmer_patches() -> None:
