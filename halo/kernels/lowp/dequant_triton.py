@@ -9,8 +9,8 @@ import triton.language as tl
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
-# Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
-FUSED_DEQUANT_BLOCK = 256
+# Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 1152, 2304 and 4608.
+FUSED_DEQUANT_BLOCK = 128
 # A kernel reads a module-level value only as a constexpr.
 _E8M0_BIAS = tl.constexpr(E8M0_BIAS)
 _E8M0_NAN = tl.constexpr(E8M0_NAN)

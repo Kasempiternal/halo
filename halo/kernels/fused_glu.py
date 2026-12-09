@@ -291,6 +291,142 @@ def _glu_bwd_kernel(
             tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_bwd_adjoint_kernel(
+    gate_ptr,
+    up_ptr,
+    u_ptr,
+    weights_ptr,
+    dgate_ptr,
+    dup_ptr,
+    dw_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    stride_dgate,
+    stride_dup,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    WRITE_DGU: tl.constexpr,
+    WRITE_DW: tl.constexpr,
+    ROUND_ACT_BF16: tl.constexpr,
+):
+    """Deterministic single-CTA-per-row adjoint GLU backward: computes ``dw[r] = <u[r], act(g[r], up[r])>``
+    and ``d(g, up)`` weighted by ``weights[r]`` with zero atomics so ``expert_out`` never needs to be saved."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    w_row = tl.load(weights_ptr + row).to(tl.float32) if WRITE_DGU else 0.0
+    inv_alpha = 1.0 / alpha if ACTIVATION == 3 else 1.0
+    inv_limit = 1.0 / limit if ACTIVATION == 3 else 1.0
+    g_base = gate_ptr + row * stride_gate
+    up_base = up_ptr + row * stride_up
+    u_base = u_ptr + row * width
+    dg_base = dgate_ptr + row * stride_dgate
+    du_base = dup_ptr + row * stride_dup
+    dw_acc = tl.zeros((), dtype=tl.float32)
+    for col0 in range(0, width, BLOCK_M):
+        cols = col0 + tl.arange(0, BLOCK_M)
+        mask = cols < width
+        gate = tl.load(g_base + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(up_base + cols, mask=mask, other=0.0).to(tl.float32)
+        u_val = tl.load(u_base + cols, mask=mask, other=0.0).to(tl.float32)
+        if ACTIVATION == 0:
+            sigmoid = tl.sigmoid(gate)
+            activated = gate * sigmoid
+            act_out = activated * up
+            if WRITE_DGU:
+                dout = w_row * u_val
+                dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+                dup = dout * activated
+        elif ACTIVATION == 1:
+            activated, tanh_inner = _gelu_tanh_terms(gate)
+            act_out = activated * up
+            if WRITE_DGU:
+                dout = w_row * u_val
+                inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+                activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+                dgate = dout * up * activation_grad
+                dup = dout * activated
+        elif ACTIVATION == 3:
+            tg = tanh(gate * inv_alpha)
+            tu = tanh(up * inv_limit)
+            uc_u = tu * limit
+            s = tl.sigmoid(gate)
+            activated = (tg * alpha) * s
+            act_out = activated * uc_u
+            if WRITE_DGU:
+                dout = w_row * u_val
+                dgate = dout * uc_u * ((1.0 - tg * tg) * s + activated * (1.0 - s))
+                dup = dout * activated * (1.0 - tu * tu)
+        else:
+            activated, up_g, gate_a, s, glu = _clamped_glu_terms(
+                gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE
+            )
+            act_out = activated * up_g
+            if WRITE_DGU:
+                dout = w_row * u_val
+                dglu = s + gate_a * alpha * s * (1.0 - s)
+                up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+                gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+                dgate = dout * up_g * dglu * gate_in
+                dup = dout * activated * up_in
+        if WRITE_DW:
+            if ROUND_ACT_BF16:
+                act_out = act_out.to(tl.bfloat16).to(tl.float32)
+            dw_acc += tl.sum(tl.where(mask, u_val * act_out, 0.0), axis=0)
+        if WRITE_DGU:
+            tl.store(dg_base + cols, dgate, mask=mask)
+            tl.store(du_base + cols, dup, mask=mask)
+    if WRITE_DW:
+        tl.store(dw_ptr + row, dw_acc)
+
+
+def glu_backward_adjoint(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    u_grad: torch.Tensor,
+    weights: torch.Tensor,
+    dgate: torch.Tensor | None,
+    dup: torch.Tensor | None,
+    dw: torch.Tensor | None,
+    combine: GluCombine,
+) -> None:
+    """Launch deterministic single-CTA-per-row adjoint GLU backward over ``[n_rows, width]``."""
+    n_rows, width = gate.shape
+    if n_rows == 0:
+        return
+    write_dgu = dgate is not None and dup is not None
+    write_dw = dw is not None
+    block_m = 512 if width > 512 else 256
+    _glu_bwd_adjoint_kernel[(n_rows,)](
+        gate,
+        up,
+        u_grad.contiguous().view(n_rows, width),
+        weights.contiguous(),
+        dgate if write_dgu else gate,
+        dup if write_dgu else up,
+        dw if write_dw else weights,
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        dgate.stride(0) if write_dgu else 0,
+        dup.stride(0) if write_dgu else 0,
+        **_kernel_args(combine),
+        BLOCK_M=block_m,
+        WRITE_DGU=write_dgu,
+        WRITE_DW=write_dw,
+        ROUND_ACT_BF16=(gate.dtype == torch.bfloat16),
+        num_warps=4,
+    )
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()

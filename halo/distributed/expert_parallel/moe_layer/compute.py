@@ -7,16 +7,23 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.fused_glu import (
+    GluCombine,
+    _glu_forward,
+    fused_glu_enabled,
+    glu_backward_adjoint,
+    resolve_fused_glu_mul,
+)
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_grads
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_dgrad, frozen_bank_forward
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -26,6 +33,92 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+# Process-level CUDA warmup signatures so homogeneous layers warm Triton/grouped_mm binaries once per shape.
+_warmed_cuda_expert_shapes: set[tuple] = set()
+
+
+class _FusedGluDownWeightedUnpermute(torch.autograd.Function):
+    """Fused ``GLU(gate_up) -> frozen down_proj grouped_mm -> weighted unpermute`` using the inner-product adjoint
+    identity ``<dOut[r], W2 @ G> == <W2^T @ dOut[r], G>`` so ``expert_out`` (``[M, H]``) is never saved for backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        down_proj: torch.Tensor | None,
+        offs: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        combine: GluCombine,
+        output_dtype: torch.dtype,
+        bank: FrozenExpertBank | None,
+    ) -> torch.Tensor:
+        gu2d = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+        width = gu2d.shape[-1] // 2
+        offs_i32 = offs.to(torch.int32)
+        w_out = sorted_weights.to(output_dtype).contiguous()
+        idx_c = sorted_token_idx.contiguous()
+        act = _glu_forward(gu2d[:, :width], gu2d[:, width:], combine)
+        if bank is not None:
+            expert_out = frozen_bank_forward(act.to(output_dtype), bank, offs=offs_i32)
+        else:
+            expert_out = F.grouped_mm(act.to(output_dtype), down_proj, offs=offs_i32)
+        del act
+        out = gather_reduce_rows(expert_out.to(output_dtype).contiguous(), inv_map, w_out)
+        del expert_out
+        ctx.save_for_backward(gu2d, w_out, None if bank is not None else down_proj, offs_i32, idx_c)
+        ctx.combine = combine
+        ctx.bank = bank
+        ctx.w_dtype = sorted_weights.dtype
+        ctx.output_dtype = output_dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gu2d, w_out, down_proj, offs_i32, idx_c = ctx.saved_tensors
+        need_gu = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        if not (need_gu or need_w):
+            return None, None, None, None, None, None, None, None, None
+        n_rows = gu2d.shape[0]
+        width = gu2d.shape[-1] // 2
+        if n_rows == 0:
+            d_gu = torch.empty_like(gu2d) if need_gu else None
+            dw = torch.empty((0,), device=gu2d.device, dtype=ctx.w_dtype) if need_w else None
+            return d_gu, dw, None, None, None, None, None, None, None
+        g_out = grad_out.to(ctx.output_dtype)
+        if g_out.stride(-1) != 1:
+            g_out = g_out.contiguous()
+        d_unweighted = g_out.index_select(0, idx_c)
+        if ctx.bank is not None:
+            u_grad = frozen_bank_dgrad(d_unweighted, ctx.bank, offs=offs_i32)
+        else:
+            u_grad, _ = grouped_mm_grads(None, down_proj, d_unweighted, offs_i32, needs_a=True, needs_b=False)
+        del d_unweighted
+        d_gu = torch.empty(gu2d.shape, device=gu2d.device, dtype=gu2d.dtype) if need_gu else None
+        dw = torch.empty((n_rows,), device=gu2d.device, dtype=torch.float32) if need_w else None
+        glu_backward_adjoint(
+            gu2d[:, :width],
+            gu2d[:, width:],
+            u_grad,
+            w_out,
+            d_gu[:, :width] if need_gu else None,
+            d_gu[:, width:] if need_gu else None,
+            dw,
+            ctx.combine,
+        )
+        return (
+            d_gu,
+            dw.to(ctx.w_dtype) if need_w else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class EPExpertComputeMixin:
@@ -161,6 +254,34 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         width = 2 * self._expert_intermediate_width()
+        dedup_key = None
+        if device.type == "cuda" and type(self)._warm_expert_gemm is EPExpertComputeMixin._warm_expert_gemm:
+            frozen_fmts = tuple(sorted((getattr(self, "_frozen_formats", None) or {}).items()))
+            trainable_names = tuple(sorted(name for name, p in self.expert_named_params() if p.requires_grad))
+            adapter_names = tuple(sorted(getattr(self, "_expert_lora_attrs", ())))
+            glu_mul = getattr(self, "_fused_glu_mul", None)
+            glu_key = glu_mul if isinstance(glu_mul, GluCombine) else type(glu_mul).__name__
+            dedup_key = (
+                type(self),
+                device,
+                dtype,
+                hidden,
+                width,
+                top_k,
+                self.experts_per_rank,
+                grouped,
+                dispatched,
+                frozen_fmts,
+                trainable_names,
+                adapter_names,
+                self._expert_adapters_enabled,
+                getattr(self, "down_proj_bias", None) is not None,
+                getattr(self, "gate_up_proj_bias", None) is not None,
+                self._lowp,
+                glu_key,
+            )
+            if dedup_key in _warmed_cuda_expert_shapes:
+                return
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
         # first forward under either still has to compile the backward kernels.
@@ -172,12 +293,24 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    if self._can_use_adjoint_down_unpermute(device, dtype):
+                        w_half = width // 2
+                        g_z = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype)
+                        u_z = torch.zeros((_WARMUP_TOKENS, w_half), device=device, dtype=dtype)
+                        wt_z = torch.zeros((_WARMUP_TOKENS,), device=device, dtype=dtype)
+                        dgu_z = torch.empty_like(g_z)
+                        dw_z = torch.empty((_WARMUP_TOKENS,), device=device, dtype=torch.float32)
+                        glu_backward_adjoint(
+                            g_z[:, :w_half], g_z[:, w_half:], u_z, wt_z, dgu_z[:, :w_half], dgu_z[:, w_half:], dw_z, self._fused_glu_mul
+                        )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+        if dedup_key is not None:
+            _warmed_cuda_expert_shapes.add(dedup_key)
 
     def _expert_intermediate_width(self) -> int:
         """This rank's expert FFN width ``M``: ``down_proj`` is ``[E, M, H]`` on every layout, ETP included."""
@@ -233,6 +366,30 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _can_use_adjoint_down_unpermute(self, device: torch.device, output_dtype: torch.dtype) -> bool:
+        """Whether ``down_proj`` is frozen, unadapted, bias-free, and paired with a packed Triton ``GluCombine``."""
+        if (
+            device.type != "cuda"
+            or not self._stores_fused_glu
+            or not fused_glu_enabled()
+            or not isinstance(getattr(self, "_fused_glu_mul", None), GluCombine)
+            or self._lowp is not None
+            or type(self)._glu_ffn is not EPExpertComputeMixin._glu_ffn
+            or (self._expert_adapters_enabled and "down_proj" in getattr(self, "_expert_lora_attrs", ()))
+            or getattr(self, "down_proj_bias", None) is not None
+        ):
+            return False
+        if getattr(self, "has_frozen_banks", False):
+            return "down_proj" in getattr(self, "_frozen_formats", {})
+        dp = getattr(self, "down_proj", None)
+        return (
+            dp is not None
+            and not dp.requires_grad
+            and type(dp.data) is torch.Tensor
+            and dp.dtype == output_dtype
+            and dp.device == device
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -247,6 +404,24 @@ class EPExpertComputeMixin:
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
+
+        if self._can_use_adjoint_down_unpermute(tokens.device, output_dtype) and (
+            sorted_tokens.requires_grad or sorted_weights.requires_grad
+        ):
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                is_bank = getattr(self, "has_frozen_banks", False)
+                return _FusedGluDownWeightedUnpermute.apply(
+                    gate_up,
+                    sorted_weights,
+                    None if is_bank else self.down_proj,
+                    offs,
+                    sorted_token_idx,
+                    inv_map,
+                    self._fused_glu_mul,
+                    output_dtype,
+                    self.build_frozen_bank("down_proj") if is_bank else None,
+                )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)

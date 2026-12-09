@@ -24,8 +24,9 @@ from halo.kernels.inkling2 import (
     fused_head_norm_transpose,
     fused_lora_linear,
     fused_message_gate,
+    fused_message_gate_rms_norm,
     fused_rms_norm,
-    fused_shared_lora,
+    fused_shared_lora_packed,
     fused_short_conv,
     sigmoid_gate,
     warm_inkling2_kernels,
@@ -130,6 +131,34 @@ def _extract_nodrop_lora(module: nn.Module, x: torch.Tensor) -> tuple[torch.Tens
     if not (_is_plain_tensor(w) and _is_plain_tensor(la) and _is_plain_tensor(lb)):
         return None
     return w, la, lb, float(module.scaling[adapter])
+
+
+def _extract_frozen_plain_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Base weight of a frozen, bias-free, hook-free bare ``nn.Linear`` matching ``x`` on CUDA."""
+    if type(module) is not nn.Linear or module.bias is not None:
+        return None
+    if module._forward_hooks or module._forward_pre_hooks or module._backward_hooks:
+        return None
+    w = module.weight
+    if w.requires_grad or not w.is_cuda or w.dtype != x.dtype or not _is_plain_tensor(w):
+        return None
+    return w
+
+
+def _extract_fused_dynamic_sconv_weight(conv: nn.Module, dyn_x: torch.Tensor) -> torch.Tensor | None:
+    """Frozen ``weight_proj.weight`` for a CUDA-fusable dynamic short convolution, else ``None``."""
+    if (
+        not hasattr(conv, "static_weight")
+        or not hasattr(conv, "weight_proj")
+        or conv._forward_hooks
+        or conv._forward_pre_hooks
+        or conv._backward_hooks
+        or conv.conv_kernel_size > 8
+        or not _is_plain_tensor(conv.static_weight)
+        or (conv.static_weight.shape[-1] // conv.num_heads) > 256
+    ):
+        return None
+    return _extract_frozen_plain_linear(conv.weight_proj, dyn_x)
 
 
 def _call_maybe_fused_lora(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -238,6 +267,37 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
     return (1 - forget_gate) * hidden_states + message_gate * message
+
+
+def _message_gate_rms_norm_forward(
+    gate_mod: nn.Module,
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    ln_mod: nn.Module,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused ``RMSNorm(MessageGate(h, m))`` when both modules are frozen plain CUDA, dropping fp32 ``[T, H]`` save."""
+    lw = ln_mod.weight
+    if (
+        _can_fuse_message_gate(gate_mod, hidden_states, message)
+        and lw.is_cuda
+        and not lw.requires_grad
+        and _is_plain_tensor(lw)
+    ):
+        return fused_message_gate_rms_norm(
+            hidden_states,
+            message,
+            gate_mod.down_proj.weight,
+            gate_mod.forget_gate_proj.weight,
+            gate_mod.message_gate_proj.weight,
+            lw,
+            eps=gate_mod.norm.eps,
+            ln_eps=ln_mod.variance_epsilon,
+            out_dtype=out_dtype,
+        )
+    return fused_rms_norm(
+        _message_gate_forward(gate_mod, hidden_states, message), lw, ln_mod.variance_epsilon, out_dtype=out_dtype
+    )
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
@@ -355,6 +415,25 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
                 taps.append((lag, tokens))
         cache[kernel_size] = tuple(taps)
     return cache[kernel_size]
+
+
+def _is_plain_causal_positions(position_ids: torch.Tensor, seq_len: int) -> bool:
+    """Whether every row of ``position_ids`` equals ``[0, 1, ..., seq_len - 1]`` (single host sync, cached)."""
+    cached = getattr(position_ids, _PLAIN_CAUSAL_ATTR, None)
+    if cached is not None:
+        return bool(cached)
+    if position_ids.dim() != 2 or position_ids.shape[1] != seq_len:
+        setattr(position_ids, _PLAIN_CAUSAL_ATTR, False)
+        return False
+    if seq_len == 0:
+        is_plain = True
+    else:
+        expected = torch.arange(seq_len, device=position_ids.device, dtype=position_ids.dtype).unsqueeze(0)
+        is_plain = bool(torch.equal(position_ids, expected.expand_as(position_ids)))
+    setattr(position_ids, _PLAIN_CAUSAL_ATTR, is_plain)
+    if is_plain:
+        setattr(position_ids, _RESTARTS_ATTR, False)
+    return is_plain
 
 
 def _has_restart(position_ids: torch.Tensor) -> bool:
@@ -542,19 +621,60 @@ def _fast_attention_forward(
     shared_all = key_hidden_states is hidden_states and value_hidden_states is hidden_states
     q_spec = _extract_nodrop_lora(attn.q_proj.linear, hidden_states)
     r_spec = _extract_nodrop_lora(attn.relative_position_bias.linear, hidden_states)
-    if shared_all and q_spec is not None and r_spec is not None:
-        k_spec = _extract_nodrop_lora(attn.k_proj.linear, hidden_states)
-        v_spec = _extract_nodrop_lora(attn.v_proj.linear, hidden_states)
-        if k_spec is not None and v_spec is not None:
-            q_raw, k_raw, v_raw, r_raw = fused_shared_lora(hidden_states, (q_spec, k_spec, v_spec, r_spec))
-        else:
-            q_raw, r_raw = fused_shared_lora(hidden_states, (q_spec, r_spec))
-            k_raw = _call_maybe_fused_lora(attn.k_proj.linear, key_hidden_states)
-            v_raw = _call_maybe_fused_lora(attn.v_proj.linear, value_hidden_states)
+    k_spec = _extract_nodrop_lora(attn.k_proj.linear, key_hidden_states)
+    v_spec = _extract_nodrop_lora(attn.v_proj.linear, value_hidden_states)
+    sink_w = _extract_frozen_plain_linear(attn.sink_proj, hidden_states)
+    gate_w = _extract_frozen_plain_linear(attn.o_proj.gate_proj, hidden_states)
+    k_dyn_w = _extract_fused_dynamic_sconv_weight(attn.k_proj.sconv, key_hidden_states)
+    v_dyn_w = _extract_fused_dynamic_sconv_weight(attn.v_proj.sconv, value_hidden_states)
+
+    sinks: torch.Tensor | None = None
+    gate_raw: torch.Tensor | None = None
+    k_dyn: torch.Tensor | None = None
+    v_dyn: torch.Tensor | None = None
+
+    if shared_all and q_spec is not None and r_spec is not None and k_spec is not None and v_spec is not None:
+        extras: list[torch.Tensor] = []
+        tags: list[str] = []
+        for tag, w_ex in (("sink", sink_w), ("gate", gate_w), ("k_dyn", k_dyn_w), ("v_dyn", v_dyn_w)):
+            if w_ex is not None:
+                extras.append(w_ex)
+                tags.append(tag)
+        packed = fused_shared_lora_packed(hidden_states, (q_spec, k_spec, v_spec, r_spec), tuple(extras))
+        q_raw, k_raw, v_raw, r_raw = packed[:4]
+        for tag, tensor in zip(tags, packed[4:], strict=True):
+            if tag == "sink":
+                sinks = tensor
+            elif tag == "gate":
+                gate_raw = tensor
+            elif tag == "k_dyn":
+                k_dyn = tensor
+            else:
+                v_dyn = tensor
     elif q_spec is not None and r_spec is not None:
-        q_raw, r_raw = fused_shared_lora(hidden_states, (q_spec, r_spec))
-        k_raw = _call_maybe_fused_lora(attn.k_proj.linear, key_hidden_states)
-        v_raw = _call_maybe_fused_lora(attn.v_proj.linear, value_hidden_states)
+        extras_q: list[torch.Tensor] = []
+        tags_q: list[str] = []
+        if sink_w is not None:
+            extras_q.append(sink_w)
+            tags_q.append("sink")
+        if gate_w is not None:
+            extras_q.append(gate_w)
+            tags_q.append("gate")
+        packed_q = fused_shared_lora_packed(hidden_states, (q_spec, r_spec), tuple(extras_q))
+        q_raw, r_raw = packed_q[:2]
+        for tag, tensor in zip(tags_q, packed_q[2:], strict=True):
+            if tag == "sink":
+                sinks = tensor
+            else:
+                gate_raw = tensor
+        if k_spec is not None and k_dyn_w is not None:
+            k_raw, k_dyn = fused_shared_lora_packed(key_hidden_states, (k_spec,), (k_dyn_w,))
+        else:
+            k_raw = _call_maybe_fused_lora(attn.k_proj.linear, key_hidden_states)
+        if v_spec is not None and v_dyn_w is not None:
+            v_raw, v_dyn = fused_shared_lora_packed(value_hidden_states, (v_spec,), (v_dyn_w,))
+        else:
+            v_raw = _call_maybe_fused_lora(attn.v_proj.linear, value_hidden_states)
     else:
         q_raw = _call_maybe_fused_lora(attn.q_proj.linear, hidden_states)
         k_raw = _call_maybe_fused_lora(attn.k_proj.linear, key_hidden_states)
@@ -564,14 +684,22 @@ def _fast_attention_forward(
     q = _apply_head_norm_fast(
         attn.q_proj.norm, q_raw.view(batch, seq_len, attn.num_heads, attn.head_dim), position_ids, transpose_bhsd=True
     )
-    k_conv = attn.k_proj.sconv(k_raw, key_hidden_states, conv_mask=conv_mask)
+    if k_dyn is not None:
+        k_pos = _validate_and_get_conv_positions(attn.k_proj.sconv, k_raw)
+        k_conv = fused_dynamic_short_conv(k_raw, k_dyn, attn.k_proj.sconv.static_weight, conv_mask, k_pos)
+    else:
+        k_conv = attn.k_proj.sconv(k_raw, key_hidden_states, conv_mask=conv_mask)
     k = _apply_head_norm_fast(
         attn.k_proj.norm,
         k_conv.view(batch, seq_len, attn.num_key_value_heads, attn.head_dim),
         position_ids,
         transpose_bhsd=True,
     )
-    v_conv = attn.v_proj.sconv(v_raw, value_hidden_states, conv_mask=conv_mask)
+    if v_dyn is not None:
+        v_pos = _validate_and_get_conv_positions(attn.v_proj.sconv, v_raw)
+        v_conv = fused_dynamic_short_conv(v_raw, v_dyn, attn.v_proj.sconv.static_weight, conv_mask, v_pos)
+    else:
+        v_conv = attn.v_proj.sconv(v_raw, value_hidden_states, conv_mask=conv_mask)
     v = _apply_head_norm_fast(
         attn.v_proj.norm,
         v_conv.view(batch, seq_len, attn.num_key_value_heads, attn.head_dim),
@@ -584,7 +712,8 @@ def _fast_attention_forward(
         position_ids,
         transpose_bhsd=False,
     )
-    sinks = attn.sink_proj(hidden_states)  # [B, S, Hq]
+    if sinks is None:
+        sinks = attn.sink_proj(hidden_states)  # [B, S, Hq]
     attn_out = inkling2_triton_relative_attention_compact(
         q,
         k,
@@ -597,7 +726,8 @@ def _fast_attention_forward(
         scaling=attn.scaling,
         sliding_window=attn.sliding_window,
     )
-    gate_raw = attn.o_proj.gate_proj(hidden_states)
+    if gate_raw is None:
+        gate_raw = attn.o_proj.gate_proj(hidden_states)
     gated = sigmoid_gate(attn_out.view(batch, seq_len, -1), gate_raw)
     return _call_maybe_fused_lora(attn.o_proj.linear, gated)
 
@@ -720,12 +850,13 @@ def _run_attn_sublayer(
         else:
             qh, kh, vh = _block_attention_residual_forward(layer.attention_input, blocks, hidden_states)
         if has_msg:
-            qh = _message_gate_forward(layer.q_message_gate, qh, q_msg)
-            kh = _message_gate_forward(layer.k_message_gate, kh, k_msg)
-            vh = _message_gate_forward(layer.v_message_gate, vh, v_msg)
-        q_ln = fused_rms_norm(qh, layer.q_input_layernorm.weight, layer.q_input_layernorm.variance_epsilon, out_dtype=dtype)
-        k_ln = fused_rms_norm(kh, layer.k_input_layernorm.weight, layer.k_input_layernorm.variance_epsilon, out_dtype=dtype)
-        v_ln = fused_rms_norm(vh, layer.v_input_layernorm.weight, layer.v_input_layernorm.variance_epsilon, out_dtype=dtype)
+            q_ln = _message_gate_rms_norm_forward(layer.q_message_gate, qh, q_msg, layer.q_input_layernorm, dtype)
+            k_ln = _message_gate_rms_norm_forward(layer.k_message_gate, kh, k_msg, layer.k_input_layernorm, dtype)
+            v_ln = _message_gate_rms_norm_forward(layer.v_message_gate, vh, v_msg, layer.v_input_layernorm, dtype)
+        else:
+            q_ln = fused_rms_norm(qh, layer.q_input_layernorm.weight, layer.q_input_layernorm.variance_epsilon, out_dtype=dtype)
+            k_ln = fused_rms_norm(kh, layer.k_input_layernorm.weight, layer.k_input_layernorm.variance_epsilon, out_dtype=dtype)
+            v_ln = fused_rms_norm(vh, layer.v_input_layernorm.weight, layer.v_input_layernorm.variance_epsilon, out_dtype=dtype)
     else:
         h = (
             hidden_states
@@ -734,9 +865,9 @@ def _run_attn_sublayer(
         )
         ln = layer.input_layernorm
         if has_msg:
-            q_ln = fused_rms_norm(_message_gate_forward(layer.q_message_gate, h, q_msg), ln.weight, ln.variance_epsilon, out_dtype=dtype)
-            k_ln = fused_rms_norm(_message_gate_forward(layer.k_message_gate, h, k_msg), ln.weight, ln.variance_epsilon, out_dtype=dtype)
-            v_ln = fused_rms_norm(_message_gate_forward(layer.v_message_gate, h, v_msg), ln.weight, ln.variance_epsilon, out_dtype=dtype)
+            q_ln = _message_gate_rms_norm_forward(layer.q_message_gate, h, q_msg, ln, dtype)
+            k_ln = _message_gate_rms_norm_forward(layer.k_message_gate, h, k_msg, ln, dtype)
+            v_ln = _message_gate_rms_norm_forward(layer.v_message_gate, h, v_msg, ln, dtype)
         else:
             q_ln = k_ln = v_ln = fused_rms_norm(h, ln.weight, ln.variance_epsilon, out_dtype=dtype)
 
@@ -783,10 +914,11 @@ def _run_mlp_sublayer(
     preserve_rng_state: bool = True,
 ) -> torch.Tensor:
     h = _block_attention_residual_forward(layer.mlp_input, mlp_blocks, residual)[0]
-    if mlp_msg is not None:
-        h = _message_gate_forward(layer.mlp_message_gate, h, mlp_msg)
     pln = layer.post_attention_layernorm
-    mlp_in = fused_rms_norm(h, pln.weight, pln.variance_epsilon, out_dtype=out_dtype)
+    if mlp_msg is not None:
+        mlp_in = _message_gate_rms_norm_forward(layer.mlp_message_gate, h, mlp_msg, pln, out_dtype)
+    else:
+        mlp_in = fused_rms_norm(h, pln.weight, pln.variance_epsilon, out_dtype=out_dtype)
     ckpt_fn = _scoped_non_reentrant_ckpt if preserve_rng_state else _scoped_non_reentrant_ckpt_norng
     mlp_out = ckpt_fn(layer.mlp, mlp_in) if ckpt_mlp else layer.mlp(mlp_in)
     layer.post_mlp_convolution.document_positions = position_ids
@@ -950,12 +1082,38 @@ class _GraphedBackboneFn(torch.autograd.Function):
         return (None, None, None, None, None, *grads)
 
 
+def _layer_uses_fused_msg_ln(layer: nn.Module) -> bool:
+    """Whether a loop layer's message gates and downstream input/post-attn layernorms are all frozen plain CUDA."""
+    gate_attrs = ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate")
+    if not all(hasattr(layer, a) for a in gate_attrs):
+        return False
+    for a in gate_attrs:
+        gm = getattr(layer, a)
+        dp, fp, mp = gm.down_proj, gm.forget_gate_proj, gm.message_gate_proj
+        if type(dp) is not nn.Linear or type(fp) is not nn.Linear or type(mp) is not nn.Linear:
+            return False
+        if dp.bias is not None or fp.bias is not None or mp.bias is not None:
+            return False
+        if dp.weight.requires_grad or fp.weight.requires_grad or mp.weight.requires_grad:
+            return False
+        rank = dp.weight.shape[0]
+        if rank < 16 or (rank & (rank - 1)) != 0 or fp.weight.dtype != mp.weight.dtype:
+            return False
+    lns = (
+        (layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm, layer.post_attention_layernorm)
+        if layer.attention_type == "full_attention"
+        else (layer.input_layernorm, layer.post_attention_layernorm)
+    )
+    return all(ln.weight.is_cuda and not ln.weight.requires_grad and _is_plain_tensor(ln.weight) for ln in lns)
+
+
 def _plan_inkling2_selective_gc(
     text_model: nn.Module,
     call_specs: list[tuple[bool, bool]],
     tokens: int,
     device: torch.device,
     seq_len: int | None = None,
+    dtype: torch.dtype | None = None,
 ) -> list[str]:
     """Greedy per-logical-call checkpoint plan returning one mode per call: ``'none'``, ``'attn_only'``,
     ``'moe_only'``, ``'full'``, or ``'offload'``. Never mutates ``layer.gradient_checkpointing``."""
@@ -987,16 +1145,34 @@ def _plan_inkling2_selective_gc(
     total_bytes = torch.cuda.get_device_properties(device).total_memory
     alloc_bytes = torch.cuda.memory_allocated(device)
 
+    emb_mod = getattr(text_model, "embed_tokens", None)
+    run_dtype = dtype if dtype is not None else (emb_mod.weight.dtype if emb_mod is not None else torch.bfloat16)
+    adjoint_moe = bool(text_model.layers) and all(
+        callable(getattr(getattr(layer, "mlp", None), "_can_use_adjoint_down_unpermute", None))
+        and layer.mlp._can_use_adjoint_down_unpermute(device, run_dtype)
+        for layer in text_model.layers
+    )
+    ls = getattr(cfg, "loop_layer_index_start", None)
+    le = getattr(cfg, "loop_layer_index_end", None)
+    loop_layers = text_model.layers[ls:le] if (ls is not None and le is not None) else ()
+    fused_msg_ln = bool(loop_layers) and all(_layer_uses_fused_msg_ln(layer) for layer in loop_layers)
+    # Adjoint down_proj backward drops saved expert_out [top_k*T, H] bf16 (-16*H B/tok).
+    # Fused MessageGate+RMSNorm drops saved fp32 [T, H] outputs (3x on attn = -12*H, 1x on mlp = -4*H).
+    moe_expert_b = top_k * (2 * inter if adjoint_moe else (2 * inter + h)) * 2
+    moe_loop_h = 8 if fused_msg_ln else 12
+    attn_loop_h = 34 if fused_msg_ln else 46
+    attn_full_loop_h = 42 if fused_msg_ln else 54
+
     boundary_b = max(1, tokens * h * 2)
     # Empirically calibrated H100 activation costs (measured slope ~0.885x raw sum; 0.96 leaves ~3.4-4.9 GiB headroom).
-    moe_noloop_b = max(1, int(tokens * (top_k * (2 * inter + h) * 2 + 8 * h + 1536) * 0.96))
-    moe_loop_b = max(1, int(tokens * (top_k * (2 * inter + h) * 2 + 12 * h + 1536) * 0.96))
+    moe_noloop_b = max(1, int(tokens * (moe_expert_b + 8 * h + 1536) * 0.96))
+    moe_loop_b = max(1, int(tokens * (moe_expert_b + moe_loop_h * h + 1536) * 0.96))
     # Saved per uncheckpointed Attention+Conv+Gate+Norm call (compact rel_states, zero frozen sconv x save; multi-output
     # BlockAttnRes frees the 3 sibling message tensors under attn_only checkpointing).
     attn_slide_b = max(1, int(tokens * (14 * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
-    attn_loop_b = max(1, int(tokens * (46 * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
+    attn_loop_b = max(1, int(tokens * (attn_loop_h * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
     attn_full_b = max(1, int(tokens * (22 * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96))
-    attn_full_loop_b = max(1, int(tokens * (54 * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96))
+    attn_full_loop_b = max(1, int(tokens * (attn_full_loop_h * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96))
     # Independent fp32 mlp_msg retained across the boundary when attention is checkpointed and MoE is uncheckpointed.
     msg_boundary_b = max(1, tokens * h * 4)
 
@@ -1194,6 +1370,91 @@ def _text_model_forward(upstream):
         else:
             valid_kv_2d = None
 
+        any_gc = any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
+        emb_hooks = getattr(self.embed_tokens, "_forward_hooks", None)
+        has_peft_req_grad_hook = bool(emb_hooks) and any(
+            getattr(hk, "__name__", "") == "make_inputs_require_grad" for hk in emb_hooks.values()
+        )
+        cg_use_embeds = (
+            inputs_embeds is not None
+            and input_ids is None
+            and (
+                not inputs_embeds.requires_grad
+                or (
+                    not self.embed_tokens.weight.requires_grad
+                    and inputs_embeds.grad_fn is None
+                    and bool(emb_hooks)
+                )
+            )
+        )
+        detach_peft_embeds = (
+            inputs_embeds is not None
+            and input_ids is None
+            and inputs_embeds.requires_grad
+            and not self.embed_tokens.weight.requires_grad
+            and inputs_embeds.grad_fn is None
+            and has_peft_req_grad_hook
+        )
+        cg_input_ok = (inputs_embeds is None and input_ids is not None) or cg_use_embeds
+        empty_dict_masks = dict_masks and all(
+            attention_mask.get(k) is None for k in ("full_attention", "sliding_attention", "linear_attention")
+        )
+        cg_mask_ok = empty_dict_masks or (not dict_masks and (attention_mask is None or use_fast_masks))
+        cg_pos_ok = (not has_custom_pos) or position_ids.is_cuda
+        cg_pos_plain = False
+        cg_pos_no_restart = False
+        if has_custom_pos and position_ids.is_cuda and position_ids.dim() == 2:
+            if _is_plain_causal_positions(position_ids, seq_len):
+                cg_pos_plain = True
+                cg_pos_no_restart = True
+            elif batch != 1 or position_ids.shape[0] != 1:
+                if _has_restart(position_ids):
+                    cg_pos_ok = False
+                else:
+                    cg_pos_no_restart = True
+        tokens = batch * seq_len
+        pos_shape = tuple(position_ids.shape) if has_custom_pos else None
+        cg_key = (
+            batch,
+            seq_len,
+            cg_use_embeds,
+            valid_kv_2d is not None,
+            pos_shape,
+            cg_pos_plain,
+            cg_pos_no_restart,
+            dtype,
+            device,
+            any_gc,
+        )
+        cg_state = getattr(self, "_inkling2_cg_state", None)
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Fast-path CUDAGraph replay before walking parameters or planning selective GC.
+        if (
+            cg_state is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and cg_input_ok
+            and cg_mask_ok
+            and cg_pos_ok
+            and not capturing
+        ):
+            entries: dict = cg_state["entries"]
+            hit: _CUDAGraphEntry | None = entries.get(cg_key)
+            if hit is not None and all(p.data_ptr() == ptr for p, ptr in zip(hit.trainable, hit.param_ptrs, strict=True)):
+                if len(entries) > 1:
+                    entries.pop(cg_key)
+                    entries[cg_key] = hit
+                final_h = _GraphedBackboneFn.apply(
+                    hit, input_ids, inputs_embeds, valid_kv_2d, position_ids, *hit.trainable
+                )
+                return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=final_h, cache=None)
+            if hit is not None:
+                entries.pop(cg_key, None)
+                if not entries:
+                    cg_state["pool"] = None
+                    cg_state["pool_tokens"] = None
+                torch.cuda.empty_cache()
+
         loop_start = cfg.loop_layer_index_start
         loop_end = cfg.loop_layer_index_end
         num_passes = cfg.loop_num_passes
@@ -1207,7 +1468,7 @@ def _text_model_forward(upstream):
         for layer in self.layers[loop_end:]:
             call_specs.append((layer.attention_type == "full_attention", False))
 
-        plan = _plan_inkling2_selective_gc(self, call_specs, batch * seq_len, device, seq_len=seq_len)
+        plan = _plan_inkling2_selective_gc(self, call_specs, tokens, device, seq_len=seq_len, dtype=dtype)
         offload_boxes: list[dict] = getattr(self, "_inkling2_offload_boxes", None)
         if any(m == "offload" for m in plan) and (offload_boxes is None or len(offload_boxes) != len(plan)):
             offload_boxes = [{} for _ in range(len(plan))]
@@ -1233,16 +1494,28 @@ def _text_model_forward(upstream):
             cur_pos: torch.Tensor | None,
             *,
             fresh_pos_view: bool = False,
+            pos_plain_causal: bool = False,
             pos_no_restart: bool = False,
+            detach_emb: bool = False,
         ) -> torch.Tensor:
-            emb = self.embed_tokens(cur_ids) if cur_embeds is None else cur_embeds
+            if cur_embeds is None:
+                if not self.embed_tokens.weight.requires_grad and (not emb_hooks or has_peft_req_grad_hook):
+                    emb = F.embedding(cur_ids, self.embed_tokens.weight, self.embed_tokens.padding_idx)
+                else:
+                    emb = self.embed_tokens(cur_ids)
+            else:
+                emb = cur_embeds.detach() if detach_emb else cur_embeds
             if cur_pos is None:
                 pos = torch.arange(seq_len, device=device).unsqueeze(0)
                 setattr(pos, _PLAIN_CAUSAL_ATTR, True)
+                setattr(pos, _RESTARTS_ATTR, False)
             elif fresh_pos_view:
                 # Fresh Python wrapper prevents reusing warmup's cached _inkling2_triton_first_key across replays.
                 pos = cur_pos.view_as(cur_pos)
-                if pos_no_restart:
+                if pos_plain_causal:
+                    setattr(pos, _PLAIN_CAUSAL_ATTR, True)
+                    setattr(pos, _RESTARTS_ATTR, False)
+                elif pos_no_restart:
                     setattr(pos, _RESTARTS_ATTR, False)
             else:
                 pos = cur_pos
@@ -1386,86 +1659,43 @@ def _text_model_forward(upstream):
 
         # Paired fwd/bwd CUDA graph capture on static-shape single-GPU LoRA runs (handles both input_ids and frozen
         # VLM inputs_embeds, incl. PEFT's enable_input_require_grads hook on frozen embed_tokens).
-        any_gc = any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
-        cg_use_embeds = (
-            inputs_embeds is not None
-            and input_ids is None
-            and (
-                not inputs_embeds.requires_grad
-                or (
-                    not self.embed_tokens.weight.requires_grad
-                    and inputs_embeds.grad_fn is None
-                    and bool(getattr(self.embed_tokens, "_forward_hooks", None))
-                )
-            )
-        )
-        cg_input_ok = (inputs_embeds is None and input_ids is not None) or cg_use_embeds
-        empty_dict_masks = dict_masks and all(
-            attention_mask.get(k) is None for k in ("full_attention", "sliding_attention", "linear_attention")
-        )
-        cg_mask_ok = empty_dict_masks or (not dict_masks and (attention_mask is None or use_fast_masks))
+        total_mem = torch.cuda.get_device_properties(device).total_memory
+        alloc_mem = torch.cuda.memory_allocated(device)
+        cg_max_tokens = 16384 if alloc_mem <= int(total_mem * 0.55) else 8192
         cg_ckpt_ok = all(m != "offload" for m in plan) and (not preserve_rng or all(m == "none" for m in plan))
-        cg_pos_ok = (not has_custom_pos) or position_ids.is_cuda
-        cg_pos_no_restart = False
-        if cg_pos_ok and has_custom_pos and position_ids.dim() == 2 and (batch != 1 or position_ids.shape[0] != 1):
-            if _has_restart(position_ids):
-                cg_pos_ok = False
-            else:
-                cg_pos_no_restart = True
         cg_eligible = (
             self.training
             and torch.is_grad_enabled()
             and cg_input_ok
             and cg_mask_ok
             and cg_pos_ok
-            and batch * seq_len <= 6144
+            and tokens <= cg_max_tokens
             and cg_ckpt_ok
-            and not torch.cuda.is_current_stream_capturing()
+            and not capturing
         )
-        cg_state = getattr(self, "_inkling2_cg_state", None)
         if cg_eligible:
             if cg_state is None:
-                cg_state = {"counts": {}, "disabled": set(), "entry": None}
+                cg_state = {"counts": {}, "disabled": set(), "entries": {}, "pool": None, "pool_tokens": None}
                 self._inkling2_cg_state = cg_state
-            pos_shape = tuple(position_ids.shape) if has_custom_pos else None
-            # Exclude tuple(plan) so the graph's own static buffers (~96 MiB) never invalidate a captured graph.
-            cg_key = (
-                batch,
-                seq_len,
-                cg_use_embeds,
-                valid_kv_2d is not None,
-                pos_shape,
-                cg_pos_no_restart,
-                dtype,
-                device,
-                any_gc,
-            )
-            entry: _CUDAGraphEntry | None = cg_state["entry"]
-            if (
-                entry is not None
-                and entry.key == cg_key
-                and all(p.data_ptr() == ptr for p, ptr in zip(entry.trainable, entry.param_ptrs, strict=True))
-            ):
-                final_h = _GraphedBackboneFn.apply(
-                    entry, input_ids, inputs_embeds, valid_kv_2d, position_ids, *entry.trainable
-                )
-                return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=final_h, cache=None)
-            if entry is not None:
-                # Release pinned graph pool before falling back to eager or re-capturing a different shape/mask.
-                cg_state["entry"] = None
-                del entry
+            entries = cg_state["entries"]
+            if entries and cg_state["pool_tokens"] != tokens:
+                # Release pinned graph pool when switching total token count (e.g. across sweep shapes).
+                entries.clear()
+                cg_state["pool"] = None
+                cg_state["pool_tokens"] = None
                 torch.cuda.empty_cache()
-                entry = None
-            if cg_key not in cg_state["disabled"] and entry is None:
+            if cg_key not in cg_state["disabled"] and cg_key not in entries:
                 seen = cg_state["counts"].get(cg_key, 0)
                 cg_state["counts"][cg_key] = seen + 1
-                if seen >= 2:
+                if seen >= 1:
                     trainable = tuple(p for p in self.parameters() if p.requires_grad)
                     if (
                         trainable
                         and all(p.is_cuda and _is_plain_tensor(p) and p.dtype == trainable[0].dtype for p in trainable)
                         and sum(p.numel() * p.element_size() for p in trainable) <= (256 << 20)
                     ):
+                        if len(entries) >= 2:
+                            entries.pop(next(iter(entries)), None)
                         orig_grads = [p.grad for p in trainable]
                         h_cap = g_fwd = g_bwd = s_grad_flat = s_grads = None
                         s_ids = s_emb = s_vk = s_pos = s_dh = None
@@ -1498,8 +1728,14 @@ def _text_model_forward(upstream):
                                     p.grad = sg
                                 s_grad_flat.zero_()
                                 hw = _run_backbone_body(
-                                    s_ids, s_emb, s_vk, s_pos,
-                                    fresh_pos_view=has_custom_pos, pos_no_restart=cg_pos_no_restart,
+                                    s_ids,
+                                    s_emb,
+                                    s_vk,
+                                    s_pos,
+                                    fresh_pos_view=has_custom_pos,
+                                    pos_plain_causal=cg_pos_plain,
+                                    pos_no_restart=cg_pos_no_restart,
+                                    detach_emb=cg_use_embeds,
                                 )
                                 hw.backward(s_dh)
                                 del hw
@@ -1507,12 +1743,22 @@ def _text_model_forward(upstream):
                             torch.cuda.synchronize(device)
                             torch.cuda.empty_cache()
 
-                            pool = torch.cuda.graph_pool_handle()
+                            pool = cg_state["pool"]
+                            if pool is None:
+                                pool = torch.cuda.graph_pool_handle()
+                                cg_state["pool"] = pool
+                                cg_state["pool_tokens"] = tokens
                             g_fwd = torch.cuda.CUDAGraph()
                             with torch.cuda.graph(g_fwd, pool=pool, stream=cap_stream):
                                 h_cap = _run_backbone_body(
-                                    s_ids, s_emb, s_vk, s_pos,
-                                    fresh_pos_view=has_custom_pos, pos_no_restart=cg_pos_no_restart,
+                                    s_ids,
+                                    s_emb,
+                                    s_vk,
+                                    s_pos,
+                                    fresh_pos_view=has_custom_pos,
+                                    pos_plain_causal=cg_pos_plain,
+                                    pos_no_restart=cg_pos_no_restart,
+                                    detach_emb=cg_use_embeds,
                                 )
                             for p, sg in zip(trainable, s_grads, strict=True):
                                 p.grad = sg
@@ -1541,10 +1787,10 @@ def _text_model_forward(upstream):
                                 tuple(grad_slices),
                                 s_grads,
                             )
-                            cg_state["entry"] = entry
+                            entries[cg_key] = entry
                             logger.info(
                                 f"Inkling2 CUDAGraph captured ({batch}x{seq_len}, embeds={cg_use_embeds}, "
-                                f"pad={valid_kv_2d is not None}, "
+                                f"pad={valid_kv_2d is not None}, plain_pos={cg_pos_plain}, slots={len(entries)}, "
                                 f"res={torch.cuda.memory_reserved(device) / (1024**3):.2f} GiB)"
                             )
                             final_h = _GraphedBackboneFn.apply(
@@ -1555,7 +1801,13 @@ def _text_model_forward(upstream):
                             for p, og in zip(trainable, orig_grads, strict=True):
                                 p.grad = og
                             del h_cap, g_fwd, g_bwd, s_grad_flat, s_grads, s_ids, s_emb, s_vk, s_pos, s_dh
-                            cg_state["entry"] = None
+                            if not entries:
+                                cg_state["pool"] = None
+                                cg_state["pool_tokens"] = None
+                            else:
+                                entries.clear()
+                                cg_state["pool"] = None
+                                cg_state["pool_tokens"] = None
                             cg_state["disabled"].add(cg_key)
                             torch.cuda.empty_cache()
                             logger.info(
@@ -1565,13 +1817,15 @@ def _text_model_forward(upstream):
                     else:
                         cg_state["disabled"].add(cg_key)
         else:
-            if cg_state is not None and cg_state["entry"] is not None and not torch.cuda.is_current_stream_capturing():
-                cg_state["entry"] = None
+            if cg_state is not None and cg_state["entries"] and not capturing:
+                cg_state["entries"].clear()
+                cg_state["pool"] = None
+                cg_state["pool_tokens"] = None
                 torch.cuda.empty_cache()
             if (
                 self.training
                 and torch.is_grad_enabled()
-                and batch * seq_len <= 6144
+                and tokens <= cg_max_tokens
                 and not getattr(self, "_inkling2_cg_skip_logged", False)
             ):
                 self._inkling2_cg_skip_logged = True
@@ -1579,11 +1833,17 @@ def _text_model_forward(upstream):
                     f"Inkling2 CUDAGraph skipped ({batch}x{seq_len}): in_ok={cg_input_ok} "
                     f"(emb={inputs_embeds is not None}, rg={getattr(inputs_embeds, 'requires_grad', False)}, "
                     f"gf={getattr(inputs_embeds, 'grad_fn', None) is not None}, "
-                    f"hk={bool(getattr(self.embed_tokens, '_forward_hooks', None))}), "
+                    f"hk={bool(emb_hooks)}), "
                     f"mask_ok={cg_mask_ok} (dict={dict_masks}), pos_ok={cg_pos_ok}, ckpt_ok={cg_ckpt_ok}"
                 )
 
-        final_h = _run_backbone_body(input_ids, inputs_embeds, valid_kv_2d, position_ids)
+        final_h = _run_backbone_body(
+            input_ids,
+            inputs_embeds,
+            valid_kv_2d,
+            position_ids,
+            detach_emb=detach_peft_embeds,
+        )
         return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=final_h, cache=None)
 
     return forward

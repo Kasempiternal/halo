@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.dtype import configure_float32_matmul_precision
+from halo.model_loading.finalization import get_quant_method
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
     apply_family_patches,
@@ -25,7 +26,9 @@ from halo.model_loading.model_preparation import (
     resolve_text_only_config,
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
-from halo.model_loading.parallel.ep import load_ep_model
+from halo.model_loading.parallel.ep import load_ep_model, load_ep_model_lazy
+from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
+from halo.model_loading.parallel.lazy_plan import agree_lazy_load
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,
@@ -150,6 +153,35 @@ def _resolve_run_attention(
     return apply_family_patches(model_config, attn_implementation)
 
 
+def _can_auto_freeze_ep1_experts(
+    source: ModelSource,
+    pc: ParallelismConfig,
+    model_config,
+    quantization_config,
+    *,
+    preserve_checkpoint_precision: bool,
+    wraps_experts: bool,
+    auto_frozen_experts: bool,
+) -> bool:
+    """Whether an undistributed EP=1 attention-only PEFT run may stream packed NVFP4/MXFP8 experts lazily as
+    frozen banks instead of dequantizing them to bf16."""
+    if not auto_frozen_experts or not wraps_experts or quantization_config is not None:
+        return False
+    if source.random_init_seed is not None or preserve_checkpoint_precision:
+        return False
+    if pc.has_ep_group or pc.is_pp_mode or pc.is_tp_mode or pc.is_cp_mode:
+        return False
+    if pc.experts_fsdp_managed or pc.lowp.enabled or pc.fp32_experts or pc.expert_lora is not None:
+        return False
+    spec = family_specs.find_moe_family_spec_for_config(model_config)
+    if not supports_frozen_experts(spec):
+        return False
+    method = get_quant_method(getattr(model_config, "quantization_config", None))
+    if method not in {slot.sidecars.quant_method for slot in spec.frozen_expert_slots}:
+        return False
+    return agree_lazy_load(source, frozen_quantized_experts=True)
+
+
 def _load_undistributed_model(
     source: ModelSource,
     pc: ParallelismConfig,
@@ -158,12 +190,34 @@ def _load_undistributed_model(
     *,
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
+    auto_frozen_experts: bool = False,
 ) -> PreTrainedModel:
     """COLLECTIVE: load a whole model for plain DDP/FSDP. ``wraps_experts`` adds the EP layers anyway: at
     ``ep_group_size == 1`` they distribute nothing and exist for the grouped-GEMM compute and the FSDP-managed ep1
     expert shard."""
     # Creating the groups must precede the node-serialized rank-local checkpoint replay.
     ep_config = pc.ep_config() if wraps_experts else None
+    if _can_auto_freeze_ep1_experts(
+        source,
+        pc,
+        from_pretrained_kwargs["config"],
+        from_pretrained_kwargs.get("quantization_config"),
+        preserve_checkpoint_precision=preserve_checkpoint_precision,
+        wraps_experts=wraps_experts,
+        auto_frozen_experts=auto_frozen_experts,
+    ):
+        model = load_ep_model_lazy(
+            source.local_dir,
+            ep_config,
+            model_class=model_class,
+            keep_fp32_params=pc.fp32_non_ep_params,
+            preserve_checkpoint_precision=preserve_checkpoint_precision,
+            frozen_quantized_experts=True,
+            **from_pretrained_kwargs,
+        )
+        if is_global_main_process():
+            logger.info("Model loaded with lazy frozen quantized EP=1 expert banks (no EP distribution)")
+        return model
     # A checkpoint streams straight onto the GPU. A random init is drawn on CPU, then moved.
     placement = (
         {"place_on_device": True}
@@ -201,6 +255,7 @@ def _dispatch_model_loading(
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
     model_kwargs: dict,
+    auto_frozen_experts: bool = False,
 ) -> PreTrainedModel:
     """The per-mode loader ``pc`` selects, given the run's ``from_pretrained`` kwargs."""
     from_pretrained_kwargs = dict(
@@ -258,7 +313,10 @@ def _dispatch_model_loading(
             logger.info(f"Model loaded with CP (cp_size={pc.cp_size}, grouped_gemm_experts={wraps_experts})")
         return model
     return _load_undistributed_model(
-        *rung, preserve_checkpoint_precision=preserve_checkpoint_precision, wraps_experts=wraps_experts
+        *rung,
+        preserve_checkpoint_precision=preserve_checkpoint_precision,
+        wraps_experts=wraps_experts,
+        auto_frozen_experts=auto_frozen_experts,
     )
 
 
@@ -345,6 +403,7 @@ def load_distributed_model(
     preserve_checkpoint_precision: bool = False,
     check_tokenizer: Callable[[PreTrainedTokenizer], None] | None = None,
     mtp_head: MtpHeadRequest | None = None,
+    auto_frozen_experts: bool = False,
     **model_kwargs,
 ) -> tuple[PreTrainedModel, PreTrainedTokenizer]:
     """COLLECTIVE: load the policy and its tokenizer under ``parallelism_config``. ``text_only_model`` picks a
@@ -430,6 +489,7 @@ def load_distributed_model(
         preserve_checkpoint_precision=preserve_checkpoint_precision,
         wraps_experts=wraps_experts,
         model_kwargs=model_kwargs,
+        auto_frozen_experts=auto_frozen_experts,
     )
     if mtp_head is not None:
         # Before the run policies and the kernel warm-up, which walk the modules it adds.

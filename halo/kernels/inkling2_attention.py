@@ -200,13 +200,26 @@ def _inkling2_attn_fwd_kernel(
     BLOCK_N: tl.constexpr,
     SKEW_RB: tl.constexpr = False,
     LPT: tl.constexpr = False,
+    SWIZZLE_GQA: tl.constexpr = False,
 ):
-    q_blk_raw = tl.program_id(0)
-    q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
-    bh = tl.program_id(1).to(tl.int64)
-    b = bh // NUM_HEADS
-    hq = bh % NUM_HEADS
-    hkv = hq // GROUP_SIZE
+    if SWIZZLE_GQA:
+        pid0 = tl.program_id(0)
+        g = pid0 % GROUP_SIZE
+        q_blk_raw = pid0 // GROUP_SIZE
+        n_qblks = tl.num_programs(0) // GROUP_SIZE
+        q_blk = (n_qblks - 1 - q_blk_raw) if LPT else q_blk_raw
+        bhkv = tl.program_id(1).to(tl.int64)
+        n_kv = NUM_HEADS // GROUP_SIZE
+        b = bhkv // n_kv
+        hkv = bhkv % n_kv
+        hq = hkv * GROUP_SIZE + g
+    else:
+        q_blk_raw = tl.program_id(0)
+        q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
+        bh = tl.program_id(1).to(tl.int64)
+        b = bh // NUM_HEADS
+        hq = bh % NUM_HEADS
+        hkv = hq // GROUP_SIZE
 
     q0 = q_start + q_blk * BLOCK_M
     if q0 >= q_end:
@@ -569,7 +582,10 @@ def _inkling2_attn_bwd_dkv_kernel(
             if interior:
                 if SKEW_RB:
                     slot = (kv0 & (EXTENT - 1)) + tl.arange(0, BLOCK_N)
-                    rb = tl.load(rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :]).to(tl.float32)
+                    rb = tl.load(
+                        rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :],
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                 else:
                     idx_d = (EXTENT - 1) - dist if REVERSED_RB else dist
                     rb = tl.load(rb_base + qm_local[:, None].to(tl.int64) * srq + idx_d).to(tl.float32)
@@ -582,6 +598,7 @@ def _inkling2_attn_bwd_dkv_kernel(
                         rb_base + qm_local[:, None].to(tl.int64) * srq + slot[None, :],
                         mask=q_in[:, None],
                         other=0.0,
+                        eviction_policy="evict_first",
                     ).to(tl.float32)
                 else:
                     raw_d = (EXTENT - 1) - dist if REVERSED_RB else dist
@@ -711,13 +728,26 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     BLOCK_N: tl.constexpr,
     SKEW_RB: tl.constexpr = False,
     LPT: tl.constexpr = False,
+    SWIZZLE_GQA: tl.constexpr = False,
 ):
-    q_blk_raw = tl.program_id(0)
-    q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
-    bh = tl.program_id(1).to(tl.int64)
-    b = bh // NUM_HEADS
-    hq = bh % NUM_HEADS
-    hkv = hq // GROUP_SIZE
+    if SWIZZLE_GQA:
+        pid0 = tl.program_id(0)
+        g = pid0 % GROUP_SIZE
+        q_blk_raw = pid0 // GROUP_SIZE
+        n_qblks = tl.num_programs(0) // GROUP_SIZE
+        q_blk = (n_qblks - 1 - q_blk_raw) if LPT else q_blk_raw
+        bhkv = tl.program_id(1).to(tl.int64)
+        n_kv = NUM_HEADS // GROUP_SIZE
+        b = bhkv // n_kv
+        hkv = bhkv % n_kv
+        hq = hkv * GROUP_SIZE + g
+    else:
+        q_blk_raw = tl.program_id(0)
+        q_blk = (tl.num_programs(0) - 1 - q_blk_raw) if LPT else q_blk_raw
+        bh = tl.program_id(1).to(tl.int64)
+        b = bh // NUM_HEADS
+        hq = bh % NUM_HEADS
+        hkv = hq // GROUP_SIZE
 
     q0 = q_start + q_blk * BLOCK_M
     if q0 >= q_end:
@@ -965,17 +995,27 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         )
         rp_rev = None if use_skew else _get_reversed_rel_proj(rp_c)
         if use_skew:
-            block_m, block_n, nw_fwd = 64, 64, 4
+            block_m = 64
+            block_n = 128 if extent >= 128 else 64
+            nw_fwd = 8
+            n_stages_fwd = 2
             block_s = 128 if extent >= 128 else 64
         else:
-            block_m, block_n, nw_fwd = (64, 32, 4) if is_sliding else (64, 64, 8)
+            block_m, block_n, nw_fwd, n_stages_fwd = ((64, 32, 4, 2) if is_sliding else (64, 64, 8, 2))
             block_s = 64
         qk_scale_log2 = float(scaling) * 1.4426950408889634
+        swizzle_fwd = group_size > 1
 
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(seq_len, q0 + q_chunk)
             ql = q1 - q0
-            rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+            if use_skew:
+                # BHQE layout makes consecutive q rows of each head contiguous (2 KiB stride vs 48 KiB).
+                rb_view = rb_flat[: batch * num_heads * ql * extent].view(batch, num_heads, ql, extent)
+                srb, srh, srq = rb_view.stride(0), rb_view.stride(1), rb_view.stride(2)
+            else:
+                rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+                srb, srh, srq = rb_view.stride(0), rb_view.stride(2), rb_view.stride(1)
             rs_chunk = rs_c[:, q0:q1]
             if use_skew:
                 n_reps_max = (ql + extent - 1) // extent
@@ -993,9 +1033,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     rs_chunk.stride(1),
                     rs_chunk.stride(2),
                     rp_c.stride(0),
-                    rb_view.stride(0),
-                    rb_view.stride(2),
-                    rb_view.stride(1),
+                    srb,
+                    srh,
+                    srq,
                     NUM_HEADS=num_heads,
                     R=d_rel,
                     EXTENT=extent,
@@ -1005,7 +1045,8 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                 )
             else:
                 torch.mm(rs_chunk.reshape(-1, d_rel), rp_rev, out=rb_view.view(-1, extent))
-            grid = (triton.cdiv(ql, block_m), batch * num_heads)
+            n_qblks = triton.cdiv(ql, block_m)
+            grid = (n_qblks * group_size, batch * num_kv_heads) if swizzle_fwd else (n_qblks, batch * num_heads)
             _inkling2_attn_fwd_kernel[grid](
                 q_c,
                 k_c,
@@ -1028,9 +1069,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                 v_c.stride(0),
                 v_c.stride(1),
                 v_c.stride(2),
-                rb_view.stride(0),
-                rb_view.stride(2),
-                rb_view.stride(1),
+                srb,
+                srh,
+                srq,
                 ssb,
                 ssh,
                 sss,
@@ -1054,9 +1095,10 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 SKEW_RB=use_skew,
-                LPT=(use_skew and not is_sliding),
+                LPT=use_skew,
+                SWIZZLE_GQA=swizzle_fwd,
                 num_warps=nw_fwd,
-                num_stages=2,
+                num_stages=n_stages_fwd,
             )
         del rb_flat
 
@@ -1158,10 +1200,18 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         rp_rev = None if use_skew else _get_reversed_rel_proj(rp_c)
         fk_arg = fk_c if has_first else q_c
         vk_arg = vk_c if has_pad else q_c
-        bm_kv, bn_kv = 64, 64
-        bm_q, bn_q = 64, 64
-        nw_bwd = 4 if use_skew else 8
+        if use_skew and extent >= 128 and head_dim == 128:
+            if is_sliding:
+                bm_kv, bn_kv, nw_kv, ns_kv = (32, 128, 8, 2) if (batch * seq_len >= 4096) else (64, 64, 8, 2)
+                bm_q, bn_q, nw_q, ns_q = 64, 128, 8, 2
+            else:
+                bm_kv, bn_kv, nw_kv, ns_kv = 64, 64, 8, 3
+                bm_q, bn_q, nw_q, ns_q = (64, 128, 8, 2) if seq_len <= 2048 else (64, 64, 4, 2)
+        else:
+            bm_kv, bn_kv, nw_kv, ns_kv = 64, 64, 8, 2
+            bm_q, bn_q, nw_q, ns_q = 64, 64, 8, 2
         block_s = 128 if extent >= 128 else 64
+        swizzle_bwd = group_size > 1
         drs_tmp_flat = (
             torch.empty((batch * q_chunk * num_heads * d_rel,), device=q_c.device, dtype=rs_c.dtype)
             if (need_rs and not use_skew and batch > 1 and multi_chunk)
@@ -1171,7 +1221,12 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         for q0 in range(0, seq_len, q_chunk):
             q1 = min(seq_len, q0 + q_chunk)
             ql = q1 - q0
-            rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+            if use_skew:
+                rb_view = rb_flat[: batch * num_heads * ql * extent].view(batch, num_heads, ql, extent)
+                srb, srh, srq = rb_view.stride(0), rb_view.stride(1), rb_view.stride(2)
+            else:
+                rb_view = rb_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+                srb, srh, srq = rb_view.stride(0), rb_view.stride(2), rb_view.stride(1)
             rs_chunk = rs_c[:, q0:q1]
             if use_skew:
                 n_reps_max = (ql + extent - 1) // extent
@@ -1189,9 +1244,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     rs_chunk.stride(1),
                     rs_chunk.stride(2),
                     rp_c.stride(0),
-                    rb_view.stride(0),
-                    rb_view.stride(2),
-                    rb_view.stride(1),
+                    srb,
+                    srh,
+                    srq,
                     NUM_HEADS=num_heads,
                     R=d_rel,
                     EXTENT=extent,
@@ -1228,9 +1283,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     v_c.stride(0),
                     v_c.stride(1),
                     v_c.stride(2),
-                    rb_view.stride(0),
-                    rb_view.stride(2),
-                    rb_view.stride(1),
+                    srb,
+                    srh,
+                    srq,
                     do_c.stride(0),
                     do_c.stride(1),
                     do_c.stride(2),
@@ -1261,24 +1316,34 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     BLOCK_M=bm_kv,
                     BLOCK_N=bn_kv,
                     SKEW_RB=use_skew,
-                    num_warps=nw_bwd,
-                    num_stages=2,
+                    num_warps=nw_kv,
+                    num_stages=ns_kv,
                 )
 
             if need_q or need_dbias:
-                db_view = (
-                    db_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
-                    if need_dbias
-                    else rb_view
-                )
                 if need_dbias:
+                    if use_skew:
+                        db_view = db_flat[: batch * num_heads * ql * extent].view(batch, num_heads, ql, extent)
+                        sdbb, sdbh, sdbq = db_view.stride(0), db_view.stride(1), db_view.stride(2)
+                    else:
+                        db_view = db_flat[: batch * ql * num_heads * extent].view(batch, ql, num_heads, extent)
+                        sdbb, sdbh, sdbq = db_view.stride(0), db_view.stride(2), db_view.stride(1)
                     if has_first or has_pad or (is_sliding and win_val < extent):
                         db_view.zero_()
                     elif q0 < extent:
                         # Only rows q < extent have unvisited columns dist > q (kv < 0).
                         zero_rows = min(ql, extent - q0)
-                        db_view[:, :zero_rows].zero_()
-                grid_q = (triton.cdiv(ql, bm_q), batch * num_heads)
+                        if use_skew:
+                            db_view[:, :, :zero_rows].zero_()
+                        else:
+                            db_view[:, :zero_rows].zero_()
+                else:
+                    db_view = rb_view
+                    sdbb, sdbh, sdbq = srb, srh, srq
+                n_qblks_q = triton.cdiv(ql, bm_q)
+                grid_q = (
+                    (n_qblks_q * group_size, batch * num_kv_heads) if swizzle_bwd else (n_qblks_q, batch * num_heads)
+                )
                 _inkling2_attn_bwd_dq_dbias_kernel[grid_q](
                     q_c,
                     k_c,
@@ -1303,9 +1368,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     v_c.stride(0),
                     v_c.stride(1),
                     v_c.stride(2),
-                    rb_view.stride(0),
-                    rb_view.stride(2),
-                    rb_view.stride(1),
+                    srb,
+                    srh,
+                    srq,
                     do_c.stride(0),
                     do_c.stride(1),
                     do_c.stride(2),
@@ -1318,9 +1383,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     dq.stride(0),
                     dq.stride(1),
                     dq.stride(2),
-                    db_view.stride(0),
-                    db_view.stride(2),
-                    db_view.stride(1),
+                    sdbb,
+                    sdbh,
+                    sdbq,
                     ctx.scaling,
                     qk_scale_log2,
                     NUM_HEADS=num_heads,
@@ -1336,9 +1401,10 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     BLOCK_M=bm_q,
                     BLOCK_N=bn_q,
                     SKEW_RB=use_skew,
-                    LPT=(use_skew and not is_sliding),
-                    num_warps=nw_bwd,
-                    num_stages=2,
+                    LPT=use_skew,
+                    SWIZZLE_GQA=swizzle_bwd,
+                    num_warps=nw_q,
+                    num_stages=ns_q,
                 )
                 if need_rs:
                     drs_slice = drs[:, q0:q1]
@@ -1354,9 +1420,9 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                             q0,
                             ql,
                             batch,
-                            db_view.stride(0),
-                            db_view.stride(2),
-                            db_view.stride(1),
+                            sdbb,
+                            sdbh,
+                            sdbq,
                             rp_c.stride(0),
                             drs_slice.stride(0),
                             drs_slice.stride(1),

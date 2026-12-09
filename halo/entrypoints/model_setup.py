@@ -34,7 +34,7 @@ from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
 from halo.model_loading.parallel.loader import load_distributed_model, resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config, probe_checkpoint
-from halo.model_loading.parallel.peft_setup import configure_adapter_training
+from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.model_loading.tokenizer_setup import (
     adopt_tokenizer_chat_template,
     configure_run_tokenizer,
@@ -337,6 +337,18 @@ def load_model_and_tokenizer(
     # A Path-B resume reads the policy from its checkpoint and the trainer skips its weight reload, so a draw there
     # would train on fresh random weights. A Path-A resume draws, and the trainer restores the checkpoint over it.
     # Either way the run stays a from-scratch run for its GptOss sinks.
+    # Opt-in native EP=1 frozen NVFP4/MXFP8 expert banks for single-GPU attention-only PEFT runs that do not
+    # merge/export full weights (flipped on by default only once fused W4A16/W8A16 grouped GEMM beats bf16).
+    auto_frozen_experts = (
+        os.environ.get("HALO_AUTO_FROZEN_EP1_EXPERTS", "0") == "1"
+        and wraps_in_peft_model(model_config)
+        and context.parallelism_config.expert_lora is None
+        and not getattr(model_config, "lora_modules_to_save", None)
+        and not getattr(args, "merge_and_save", False)
+        and not getattr(args, "save_merged_model", False)
+        and not getattr(training_config, "push_to_hub", False)
+        and not getattr(context.trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
+    )
     draw_from_scratch = init_from_scratch and not context.policy_from_checkpoint
     model, tokenizer = load_distributed_model(
         model_name_or_path=context.model_source,
@@ -359,6 +371,7 @@ def load_model_and_tokenizer(
         preserve_checkpoint_precision=context.policy_from_checkpoint,
         check_tokenizer=partial(reject_dropped_chat_template, args),
         mtp_head=mtp_head,
+        auto_frozen_experts=auto_frozen_experts,
     )
     finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
     if context.policy_from_checkpoint:

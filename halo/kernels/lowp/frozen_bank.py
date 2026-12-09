@@ -160,19 +160,36 @@ def build_frozen_banks(
     return banks
 
 
+def frozen_bank_forward(
+    mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None
+) -> torch.Tensor:
+    """Forward grouped GEMM ``mat_a @ bank^T`` (no autograd wrapper; used by ``_FrozenBankGroupedMM`` and adjoint)."""
+    offs_i32 = None if offs is None else offs.to(torch.int32)
+    return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs_i32)
+
+
+def frozen_bank_dgrad(
+    grad_output: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None
+) -> torch.Tensor:
+    """Input gradient ``grad_output @ bank`` for a frozen expert bank (no weight gradient)."""
+    offs_i32 = None if offs is None else offs.to(torch.int32)
+    weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+    grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs_i32, needs_a=True, needs_b=False)
+    return grad_a
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
-        offs = None if offs is None else offs.to(torch.int32)
+        offs_i32 = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
-        ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        ctx.save_for_backward(offs_i32)
+        return frozen_bank_forward(mat_a, bank, offs=offs_i32)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
+        grad_a = frozen_bank_dgrad(grad_output, ctx.bank, offs=offs) if ctx.needs_input_grad[0] else None
         return grad_a, None, None
 
 
