@@ -77,7 +77,7 @@ __device__ __forceinline__ void mbar_arrive(uint32_t a) {
 }
 __device__ __forceinline__ void mbar_wait(uint32_t a, int phase) {
   asm volatile(
-      "{\n.reg .pred P1;\nL_W:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n@!P1 bra.uni L_W;\n}\n"
+      "{\n.reg .pred P1;\nL_W:\nmbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1, 0x989680;\n@!P1 bra.uni L_W;\n}\n"
       :: "r"(a), "r"(phase) : "memory");
 }
 __device__ __forceinline__ void tma_2d(uint32_t sa, const CUtensorMap* d, uint32_t ba, int32_t c0, int32_t c1) {

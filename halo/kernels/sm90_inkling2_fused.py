@@ -392,16 +392,12 @@ class _ZeroMMessageGateSharedQKV(torch.autograd.Function):
         del gh_all
         with torch.amp.autocast("cuda", enabled=False):
             fm_q = torch.mm(gq, w_fm_q.t())
-        oq, rq = ext.tanh_mix_rmsnorm_fwd_zerom_2304(h2d, state.u_f32, fm_q, lw, state.c_all, g_base, float(ln_eps))
-        del fm_q
-        with torch.amp.autocast("cuda", enabled=False):
             fm_k = torch.mm(gk, w_fm_k.t())
-        ok, rk = ext.tanh_mix_rmsnorm_fwd_zerom_2304(h2d, state.u_f32, fm_k, lw, state.c_all, g_base + 1, float(ln_eps))
-        del fm_k
-        with torch.amp.autocast("cuda", enabled=False):
             fm_v = torch.mm(gv, w_fm_v.t())
-        ov, rv = ext.tanh_mix_rmsnorm_fwd_zerom_2304(h2d, state.u_f32, fm_v, lw, state.c_all, g_base + 2, float(ln_eps))
-        del fm_v
+        oq, ok, ov, rq, rk, rv = ext.tanh_mix_rmsnorm_fwd_zerom_qkv_2304(
+            h2d, h2d, h2d, state.u_f32, fm_q, fm_k, fm_v, lw, lw, lw, state.c_all, g_base, float(ln_eps), True
+        )
+        del fm_q, fm_k, fm_v
         ctx.save_for_backward(h2d, gq, gk, gv, rstd_h, rq, rk, rv, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw)
         ctx.state = state
         ctx.g_base = g_base
@@ -422,36 +418,47 @@ class _ZeroMMessageGateSharedQKV(torch.autograd.Function):
             dh = torch.empty(ctx.orig_shape, device=dy_q.device, dtype=ctx.h_dtype) if need_h else None
             return dh, None, None, None, None, None, None, None, None, None, None
 
-        dh = torch.empty((t, _HIDDEN), device=h2d.device, dtype=ctx.h_dtype)
-        dfm = torch.empty((t, 2 * _HIDDEN), device=h2d.device, dtype=torch.bfloat16)
+        dh = torch.empty((t, _HIDDEN), device=h2d.device, dtype=ctx.h_dtype) if need_h else None
+        dfm_q = torch.empty((t, 2 * _HIDDEN), device=h2d.device, dtype=torch.bfloat16)
+        dfm_k = torch.empty((t, 2 * _HIDDEN), device=h2d.device, dtype=torch.bfloat16)
+        dfm_v = torch.empty((t, 2 * _HIDDEN), device=h2d.device, dtype=torch.bfloat16)
         dg_h_all = torch.empty((t, 3 * _RANK), device=h2d.device, dtype=torch.bfloat16)
         alpha_h = torch.empty((t,), device=h2d.device, dtype=torch.float32)
 
-        for s, (dy_s, g_s, r_s, w_fm_s) in enumerate(
-            ((dy_q, gq, rq, w_fm_q), (dy_k, gk, rk, w_fm_k), (dy_v, gv, rv, w_fm_v))
+        dyq = dy_q.reshape(-1, _HIDDEN)
+        dyk = dy_k.reshape(-1, _HIDDEN)
+        dyv = dy_v.reshape(-1, _HIDDEN)
+        if not _aligned16(dyq):
+            dyq = dyq.contiguous()
+        if not _aligned16(dyk):
+            dyk = dyk.contiguous()
+        if not _aligned16(dyv):
+            dyv = dyv.contiguous()
+        with torch.amp.autocast("cuda", enabled=False):
+            fm_q = torch.mm(gq, w_fm_q.t())
+            fm_k = torch.mm(gk, w_fm_k.t())
+            fm_v = torch.mm(gv, w_fm_v.t())
+        au, am = state.ensure_bwd_bufs()
+        ext.tanh_mix_rmsnorm_bwd_zerom_qkv_2304(
+            h2d, h2d, h2d, state.u_f32, fm_q, fm_k, fm_v, lw, lw, lw, rq, rk, rv, dyq, dyk, dyv, state.c_all,
+            dh, None, None, dfm_q, dfm_k, dfm_v, state.du_acc, state.dc, gb, au, True,
+        )
+        state.u_started = True
+        del fm_q, fm_k, fm_v
+
+        for s, (dfm_s, g_s, w_fm_s) in enumerate(
+            ((dfm_q, gq, w_fm_q), (dfm_k, gk, w_fm_k), (dfm_v, gv, w_fm_v))
         ):
-            dy2d = dy_s.reshape(-1, _HIDDEN)
-            if not _aligned16(dy2d):
-                dy2d = dy2d.contiguous()
             with torch.amp.autocast("cuda", enabled=False):
-                fm = torch.mm(g_s, w_fm_s.t())
-            au, am = state.ensure_bwd_bufs()
-            ext.tanh_mix_rmsnorm_bwd_zerom_2304(
-                h2d, state.u_f32, fm, lw, r_s, dy2d, state.c_all,
-                dh, dfm, state.du_acc, state.dc, gb + s, au, s > 0,
-            )
-            state.u_started = True
-            del fm
-            with torch.amp.autocast("cuda", enabled=False):
-                dg = torch.mm(dfm, w_fm_s)
+                dg = torch.mm(dfm_s, w_fm_s)
             ext.msg_dg_split_r64(
                 dg, g_s, state.pu, state.c_all, rstd_h, state.rstd_m_all, state.gram,
                 dg_h_all[:, s * _RANK : (s + 1) * _RANK], alpha_h, state.dpu, state.dc, state.m_acc,
-                gb + s, am, s > 0,
+                gb + s, am or (s > 0), s > 0,
             )
             state.m_started = True
             del dg
-        del dfm
+        del dfm_q, dfm_k, dfm_v
         if need_h:
             with torch.amp.autocast("cuda", enabled=False):
                 dh_g = torch.mm(dg_h_all, w_dh_qkv)
@@ -572,4 +579,171 @@ def run_zerom_message_gate_qkv(
     return _ZeroMMessageGateSharedQKV.apply(
         h, pass_token, state, g_base, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw,
         float(qg.norm.eps), float(ln_mod.variance_epsilon),
+    )
+
+
+class _ZeroMMessageGateFullQKV(torch.autograd.Function):
+    """Fused 3-gate ``(q, k, v)`` zero-``m`` gate for full-attention loop layers with distinct ``(qh, kh, vh)`` and
+    distinct RMSNorm weights, still reading ``U_f32`` and reading/writing ``du_acc`` only ONCE across Q, K, and V."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qh: torch.Tensor,
+        kh: torch.Tensor,
+        vh: torch.Tensor,
+        pass_token: torch.Tensor,
+        state: _HoistedMsgPassState,
+        g_base: int,
+        w_dh_q: torch.Tensor,
+        w_dh_k: torch.Tensor,
+        w_dh_v: torch.Tensor,
+        w_fm_q: torch.Tensor,
+        w_fm_k: torch.Tensor,
+        w_fm_v: torch.Tensor,
+        lw_q: torch.Tensor,
+        lw_k: torch.Tensor,
+        lw_v: torch.Tensor,
+        eps: float,
+        ln_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ext = state.ext
+        orig_shape = qh.shape
+        hq = qh.reshape(-1, _HIDDEN)
+        hk = kh.reshape(-1, _HIDDEN)
+        hv = vh.reshape(-1, _HIDDEN)
+        if not _aligned16(hq):
+            hq = hq.contiguous()
+        if not _aligned16(hk):
+            hk = hk.contiguous()
+        if not _aligned16(hv):
+            hv = hv.contiguous()
+        hnq, rhq = ext.h_norm_bf16_2304(hq, float(eps))
+        hnk, rhk = ext.h_norm_bf16_2304(hk, float(eps))
+        hnv, rhv = ext.h_norm_bf16_2304(hv, float(eps))
+        with torch.amp.autocast("cuda", enabled=False):
+            ghq = torch.mm(hnq, w_dh_q.t())
+            ghk = torch.mm(hnk, w_dh_k.t())
+            ghv = torch.mm(hnv, w_dh_v.t())
+        del hnq, hnk, hnv
+        gq = ext.msg_combine_g(ghq, state.pu, state.c_all, state.rstd_m_all, g_base)
+        gk = ext.msg_combine_g(ghk, state.pu, state.c_all, state.rstd_m_all, g_base + 1)
+        gv = ext.msg_combine_g(ghv, state.pu, state.c_all, state.rstd_m_all, g_base + 2)
+        del ghq, ghk, ghv
+        with torch.amp.autocast("cuda", enabled=False):
+            fm_q = torch.mm(gq, w_fm_q.t())
+            fm_k = torch.mm(gk, w_fm_k.t())
+            fm_v = torch.mm(gv, w_fm_v.t())
+        oq, ok, ov, rq, rk, rv = ext.tanh_mix_rmsnorm_fwd_zerom_qkv_2304(
+            hq, hk, hv, state.u_f32, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, state.c_all, g_base, float(ln_eps), False
+        )
+        del fm_q, fm_k, fm_v
+        ctx.save_for_backward(
+            hq, hk, hv, gq, gk, gv, rhq, rhk, rhv, rq, rk, rv,
+            w_dh_q, w_dh_k, w_dh_v, w_fm_q, w_fm_k, w_fm_v, lw_q, lw_k, lw_v,
+        )
+        ctx.state = state
+        ctx.g_base = g_base
+        ctx.orig_shape = orig_shape
+        ctx.dtypes = (qh.dtype, kh.dtype, vh.dtype)
+        return oq.view(orig_shape), ok.view(orig_shape), ov.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, dy_q: torch.Tensor, dy_k: torch.Tensor, dy_v: torch.Tensor):
+        (
+            hq, hk, hv, gq, gk, gv, rhq, rhk, rhv, rq, rk, rv,
+            w_dh_q, w_dh_k, w_dh_v, w_fm_q, w_fm_k, w_fm_v, lw_q, lw_k, lw_v,
+        ) = ctx.saved_tensors
+        state: _HoistedMsgPassState = ctx.state
+        ext = state.ext
+        t = hq.shape[0]
+        gb = ctx.g_base
+        needs = ctx.needs_input_grad[:3]
+        need_tok = ctx.needs_input_grad[3]
+        none_tail = (None,) * 13
+        if t == 0 or not (any(needs) or need_tok):
+            dhs = tuple(torch.empty(ctx.orig_shape, device=hq.device, dtype=dt) if nd else None for nd, dt in zip(needs, ctx.dtypes, strict=True))
+            return (*dhs, None, *none_tail)
+        dhq = torch.empty((t, _HIDDEN), device=hq.device, dtype=ctx.dtypes[0]) if needs[0] else None
+        dhk = torch.empty((t, _HIDDEN), device=hq.device, dtype=ctx.dtypes[1]) if needs[1] else None
+        dhv = torch.empty((t, _HIDDEN), device=hq.device, dtype=ctx.dtypes[2]) if needs[2] else None
+        dfm_q = torch.empty((t, 2 * _HIDDEN), device=hq.device, dtype=torch.bfloat16)
+        dfm_k = torch.empty((t, 2 * _HIDDEN), device=hq.device, dtype=torch.bfloat16)
+        dfm_v = torch.empty((t, 2 * _HIDDEN), device=hq.device, dtype=torch.bfloat16)
+        dyq = dy_q.reshape(-1, _HIDDEN)
+        dyk = dy_k.reshape(-1, _HIDDEN)
+        dyv = dy_v.reshape(-1, _HIDDEN)
+        if not _aligned16(dyq):
+            dyq = dyq.contiguous()
+        if not _aligned16(dyk):
+            dyk = dyk.contiguous()
+        if not _aligned16(dyv):
+            dyv = dyv.contiguous()
+        with torch.amp.autocast("cuda", enabled=False):
+            fm_q = torch.mm(gq, w_fm_q.t())
+            fm_k = torch.mm(gk, w_fm_k.t())
+            fm_v = torch.mm(gv, w_fm_v.t())
+        au, am = state.ensure_bwd_bufs()
+        ext.tanh_mix_rmsnorm_bwd_zerom_qkv_2304(
+            hq, hk, hv, state.u_f32, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, rq, rk, rv, dyq, dyk, dyv, state.c_all,
+            dhq, dhk, dhv, dfm_q, dfm_k, dfm_v, state.du_acc, state.dc, gb, au, False,
+        )
+        state.u_started = True
+        del fm_q, fm_k, fm_v
+        dg_h = torch.empty((t, _RANK), device=hq.device, dtype=torch.bfloat16)
+        alpha_h = torch.empty((t,), device=hq.device, dtype=torch.float32)
+        for s, (h_s, dh_s, rh_s, dfm_s, g_s, w_dh_s, w_fm_s) in enumerate(
+            (
+                (hq, dhq, rhq, dfm_q, gq, w_dh_q, w_fm_q),
+                (hk, dhk, rhk, dfm_k, gk, w_dh_k, w_fm_k),
+                (hv, dhv, rhv, dfm_v, gv, w_dh_v, w_fm_v),
+            )
+        ):
+            with torch.amp.autocast("cuda", enabled=False):
+                dg = torch.mm(dfm_s, w_fm_s)
+            ext.msg_dg_split_r64(
+                dg, g_s, state.pu, state.c_all, rh_s, state.rstd_m_all, state.gram,
+                dg_h, alpha_h, state.dpu, state.dc, state.m_acc, gb + s, am or (s > 0), False,
+            )
+            state.m_started = True
+            del dg
+            if dh_s is not None:
+                with torch.amp.autocast("cuda", enabled=False):
+                    dh_g = torch.mm(dg_h, w_dh_s)
+                ext.add_dh_scaled_2304(dh_s, dh_g, h_s, alpha_h)
+                del dh_g
+        del dfm_q, dfm_k, dfm_v, dg_h, alpha_h
+        tok_grad = torch.zeros((1,), device=hq.device, dtype=torch.float32) if need_tok else None
+        return (
+            dhq.view(ctx.orig_shape) if dhq is not None else None,
+            dhk.view(ctx.orig_shape) if dhk is not None else None,
+            dhv.view(ctx.orig_shape) if dhv is not None else None,
+            tok_grad,
+            *none_tail,
+        )
+
+
+def run_zerom_message_gate_full_qkv(
+    layer: Any,
+    qh: torch.Tensor,
+    kh: torch.Tensor,
+    vh: torch.Tensor,
+    pass_token: torch.Tensor,
+    state: _HoistedMsgPassState,
+    g_base: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    qg, kg, vg = layer.q_message_gate, layer.k_message_gate, layer.v_message_gate
+    w_dh_q = get_cached_concat((qg.down_proj.weight,), slice_cols=slice(0, _HIDDEN))
+    w_dh_k = get_cached_concat((kg.down_proj.weight,), slice_cols=slice(0, _HIDDEN))
+    w_dh_v = get_cached_concat((vg.down_proj.weight,), slice_cols=slice(0, _HIDDEN))
+    w_fm_q = get_cached_concat((qg.forget_gate_proj.weight, qg.message_gate_proj.weight))
+    w_fm_k = get_cached_concat((kg.forget_gate_proj.weight, kg.message_gate_proj.weight))
+    w_fm_v = get_cached_concat((vg.forget_gate_proj.weight, vg.message_gate_proj.weight))
+    lw_q = layer.q_input_layernorm.weight.contiguous()
+    lw_k = layer.k_input_layernorm.weight.contiguous()
+    lw_v = layer.v_input_layernorm.weight.contiguous()
+    return _ZeroMMessageGateFullQKV.apply(
+        qh, kh, vh, pass_token, state, g_base,
+        w_dh_q, w_dh_k, w_dh_v, w_fm_q, w_fm_k, w_fm_v, lw_q, lw_k, lw_v,
+        float(qg.norm.eps), float(layer.q_input_layernorm.variance_epsilon),
     )

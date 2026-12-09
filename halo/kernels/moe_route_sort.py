@@ -3,6 +3,8 @@ the dispatch's host-side receive counts or, at ``ep_size`` 1, by every slot; off
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -10,6 +12,7 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.sm90_inkling2_fused import get_fused_ext as _get_ink2_fused_ext
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -140,6 +143,27 @@ class _CountingSort(torch.autograd.Function):
         n_blocks = triton.cdiv(n_rows, rows)
         n_valid = n_rows * top_k if counts is None else sum(counts)
         experts, weights = experts.contiguous(), weights.contiguous()
+        if (
+            num_local_experts == 128
+            and top_k == 8
+            and counts is None
+            and n_rows > 0
+            and experts.is_cuda
+            and experts.dtype in (torch.int64, torch.int32)
+            and weights.element_size() in (2, 4)
+            and os.environ.get("HALO_CUDA_MOE_SORT", "1") != "0"
+        ):
+            ext = _get_ink2_fused_ext()
+            if ext is not None:
+                sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok = (
+                    ext.moe_counting_sort_128_k8(experts, weights)
+                )
+                torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE)
+                ctx.save_for_backward(dest)
+                ctx.weights_shape = weights.shape
+                ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+                ctx.set_materialize_grads(False)
+                return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
         offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)

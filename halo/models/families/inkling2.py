@@ -38,6 +38,7 @@ from halo.kernels.inkling2_attention import (
 from halo.kernels.sm90_inkling2_fused import (
     begin_hoisted_message_pass,
     can_hoist_message_pass,
+    run_zerom_message_gate_full_qkv,
     run_zerom_message_gate_qkv,
     run_zerom_message_gate_single,
 )
@@ -862,9 +863,7 @@ def _run_attn_sublayer(
             qh, kh, vh = _block_attention_residual_forward(layer.attention_input, blocks, hidden_states)
         if use_hoisted:
             ptok, pstate = msg_pass
-            q_ln = run_zerom_message_gate_single(layer.q_message_gate, qh, layer.q_input_layernorm, ptok, pstate, g_base)
-            k_ln = run_zerom_message_gate_single(layer.k_message_gate, kh, layer.k_input_layernorm, ptok, pstate, g_base + 1)
-            v_ln = run_zerom_message_gate_single(layer.v_message_gate, vh, layer.v_input_layernorm, ptok, pstate, g_base + 2)
+            q_ln, k_ln, v_ln = run_zerom_message_gate_full_qkv(layer, qh, kh, vh, ptok, pstate, g_base)
         elif has_msg:
             q_ln = _message_gate_rms_norm_forward(layer.q_message_gate, qh, q_msg, layer.q_input_layernorm, dtype)
             k_ln = _message_gate_rms_norm_forward(layer.k_message_gate, kh, k_msg, layer.k_input_layernorm, dtype)

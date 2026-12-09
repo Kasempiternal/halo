@@ -5,6 +5,7 @@ sigmoid output gating, dropout-free shared-input LoRA projections, and sigmoid b
 from __future__ import annotations
 
 import math
+import os
 import weakref
 
 import torch
@@ -1632,8 +1633,42 @@ class _FusedShortConv(torch.autograd.Function):
         bias_c = bias.contiguous() if has_bias else w2d
 
         out = torch.empty((batch, seq_len, hidden), device=x.device, dtype=out_dtype)
+        used_cuda = False
+        if (
+            batch > 0
+            and seq_len > 0
+            and k_size == 4
+            and (hidden & 7) == 0
+            and x_c.is_cuda
+            and x_c.dtype in (torch.bfloat16, torch.float32)
+            and w2d.dtype in (torch.bfloat16, torch.float32)
+            and out_dtype in (torch.bfloat16, torch.float32)
+            and (x_c.data_ptr() & 15) == 0
+            and (x_c.stride(1) & 7) == 0
+            and (x_c.stride(0) & 7) == 0
+            and (not has_bias or (bias_c.dtype in (torch.bfloat16, torch.float32) and (bias_c.data_ptr() & 15) == 0))
+            and (not has_mask or mask_c.element_size() == 1)
+            and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
+            and (not has_res or (res_c.dtype in (torch.bfloat16, torch.float32) and (res_c.data_ptr() & 15) == 0))
+            and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
+        ):
+            ext = _get_ink2_fused_ext()
+            if ext is not None:
+                ext.short_conv_k4_fwd(
+                    x_c,
+                    w2d,
+                    bias_c if has_bias else None,
+                    mask_c if has_mask else None,
+                    pos_c if has_pos else None,
+                    res_c if has_res else None,
+                    out,
+                    inv_scale,
+                    bool(has_res and x.dtype == torch.bfloat16),
+                    int(spb),
+                )
+                used_cuda = True
         block_t, block_c = (32, 256) if k_size == 4 else (16, 256)
-        if batch > 0 and seq_len > 0:
+        if batch > 0 and seq_len > 0 and not used_cuda:
             grid = (triton.cdiv(seq_len, block_t), triton.cdiv(hidden, block_c), batch)
             _short_conv_fwd_kernel[grid](
                 x_c,
@@ -1704,35 +1739,63 @@ class _FusedShortConv(torch.autograd.Function):
             )
             block_t, block_c = (32, 256) if ctx.k_size == 4 else (16, 256)
             if batch > 0 and seq_len > 0:
-                grid = (triton.cdiv(seq_len, block_t), triton.cdiv(hidden, block_c), batch)
-                _short_conv_bwd_dx_kernel[grid](
-                    dy_c,
-                    w2d,
-                    mask_c if has_mask else dy_c,
-                    pos_c if has_pos else dy_c,
-                    dx,
-                    dres_fused if fuse_dres else dx,
-                    seq_len,
-                    dy_c.stride(0),
-                    dy_c.stride(1),
-                    w2d.stride(0),
-                    w2d.stride(1),
-                    mask_c.stride(0) if has_mask else 0,
-                    spb,
-                    dx.stride(0),
-                    dx.stride(1),
-                    dres_fused.stride(0) if fuse_dres else 0,
-                    dres_fused.stride(1) if fuse_dres else 0,
-                    ctx.inv_scale,
-                    H=hidden,
-                    K=ctx.k_size,
-                    HAS_MASK=has_mask,
-                    HAS_POS=has_pos,
-                    WRITE_DRES=fuse_dres,
-                    BLOCK_T=block_t,
-                    BLOCK_C=block_c,
-                    num_warps=4,
-                )
+                used_cuda_bwd = False
+                if (
+                    ctx.k_size == 4
+                    and (hidden & 7) == 0
+                    and dy_c.is_cuda
+                    and dy_c.dtype in (torch.bfloat16, torch.float32)
+                    and w2d.dtype in (torch.bfloat16, torch.float32)
+                    and ctx.x_dtype in (torch.bfloat16, torch.float32)
+                    and (dy_c.data_ptr() & 15) == 0
+                    and (not has_mask or mask_c.element_size() == 1)
+                    and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
+                    and (not fuse_dres or ctx.res_dtype in (torch.bfloat16, torch.float32))
+                    and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
+                ):
+                    ext = _get_ink2_fused_ext()
+                    if ext is not None:
+                        ext.short_conv_k4_bwd_dx(
+                            dy_c,
+                            w2d,
+                            mask_c if has_mask else None,
+                            pos_c if has_pos else None,
+                            dx,
+                            dres_fused if fuse_dres else None,
+                            ctx.inv_scale,
+                            int(spb),
+                        )
+                        used_cuda_bwd = True
+                if not used_cuda_bwd:
+                    grid = (triton.cdiv(seq_len, block_t), triton.cdiv(hidden, block_c), batch)
+                    _short_conv_bwd_dx_kernel[grid](
+                        dy_c,
+                        w2d,
+                        mask_c if has_mask else dy_c,
+                        pos_c if has_pos else dy_c,
+                        dx,
+                        dres_fused if fuse_dres else dx,
+                        seq_len,
+                        dy_c.stride(0),
+                        dy_c.stride(1),
+                        w2d.stride(0),
+                        w2d.stride(1),
+                        mask_c.stride(0) if has_mask else 0,
+                        spb,
+                        dx.stride(0),
+                        dx.stride(1),
+                        dres_fused.stride(0) if fuse_dres else 0,
+                        dres_fused.stride(1) if fuse_dres else 0,
+                        ctx.inv_scale,
+                        H=hidden,
+                        K=ctx.k_size,
+                        HAS_MASK=has_mask,
+                        HAS_POS=has_pos,
+                        WRITE_DRES=fuse_dres,
+                        BLOCK_T=block_t,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
         else:
             dres_fused = None
 
