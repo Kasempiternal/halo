@@ -33,6 +33,8 @@ _ext: Any = None
 _load_failed = False
 _hopper_cache: dict[int, bool] = {}
 _s_bf16_cache: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.device, torch.Tensor]] = {}
+_w_fwd_cache: dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.device, torch.Tensor, torch.Tensor]] = {}
+_WFWD_MAX_M_TOT = 16384  # Side-cache TM=256 contiguous FWD weights at mu<=128 (1024x1, 2048x1; >30 GiB headroom).
 
 
 def is_hopper_device(device: torch.device | None = None) -> bool:
@@ -138,6 +140,9 @@ def prepack_sm90_bank(bank: FrozenExpertBank) -> bool:
     s_u8.copy_(s_pack)
     del w_pack, s_pack
     _s_bf16_cache.pop(bank.scales.data_ptr(), None)
+    w_ptr = bank.data.data_ptr()
+    for k in [k for k in _w_fwd_cache if k[0] == w_ptr]:
+        _w_fwd_cache.pop(k, None)
     bank.data._halo_sm90_layout = _SM90_LAYOUT_TAG  # type: ignore[attr-defined]
     return True
 
@@ -161,6 +166,29 @@ def _get_nvfp4_scales_bf16(ext: Any, scales: torch.Tensor, m_tot: int) -> torch.
     s_bf16 = ext.expand_nvfp4_scales_bf16(scales.view(torch.uint8))
     _s_bf16_cache[ptr] = (weakref.ref(scales), shape, scales.device, s_bf16)
     return s_bf16
+
+
+def _get_nvfp4_fwd_contig(
+    ext: Any, data: torch.Tensor, s_bf16: torch.Tensor, tm: int, m_tot: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if os.environ.get("HALO_SM90_LOWP_WFWD", "1") == "0" or tm != 256:
+        return None
+    if (data.shape[1] % tm) != 0 or m_tot > _WFWD_MAX_M_TOT:
+        if _w_fwd_cache and not torch.cuda.is_current_stream_capturing():
+            _w_fwd_cache.clear()
+        return None
+    key = (data.data_ptr(), tm)
+    shape = tuple(data.shape)
+    entry = _w_fwd_cache.get(key)
+    if entry is not None:
+        ref, c_shape, c_dev, wf, sf = entry
+        if ref() is data and c_shape == shape and c_dev == data.device:
+            return wf, sf
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    wf, sf = ext.pack_nvfp4_fwd_contig(data, s_bf16, tm)
+    _w_fwd_cache[key] = (weakref.ref(data), shape, data.device, wf, sf)
+    return wf, sf
 
 
 def unpack_sm90_bank_slice(
@@ -196,32 +224,42 @@ def supports_sm90_lowp_grouped_mm(
     return True
 
 
-def _select_cfg(m_tot: int, num_experts: int, m_out: int, *, is_dgrad: bool, is_nvfp4: bool) -> int:
-    # Empirically optimal tile selection from H100 SXM5 skewed grouped-GEMM sweep:
-    # 0:(128,128), 1:(128,192), 2:(128,256), 3:(192,96), 4:(192,128), 5:(192,192)
+def _select_cfg(
+    m_tot: int,
+    num_experts: int,
+    m_out: int,
+    *,
+    is_dgrad: bool,
+    is_nvfp4: bool,
+    k_in: int = 2304,
+    wfwd_ok: bool = False,
+) -> int:
+    # Empirically optimal tile selection from H100 SXM5 skewed v9b grouped-GEMM sweep:
+    # 0:(128,128), 2:(128,256), 3:(192,96), 4:(192,128), 5:(192,192), 6:(256,96), 7:(256,128)
     m_avg = m_tot / max(1, num_experts)
     can_192 = (m_out % 192) == 0
+    can_256 = (m_out % 256) == 0
     if not is_nvfp4:
-        if m_avg <= 120.0:
-            return 4 if can_192 else 0
-        return 2
+        return (4 if can_192 else 0) if m_avg <= 120.0 else 2
     if is_dgrad:
         if m_avg <= 90.0:
-            if not can_192:
-                return 0
-            return 3 if m_out >= 2304 else 4
-        if m_avg <= 170.0 and m_out >= 2304:
-            return 5 if can_192 else 0
+            if can_256:
+                return 7
+            return 4 if can_192 else 0
+        if m_avg <= 170.0 and can_256:
+            return 7
         return 2
     if m_avg <= 90.0:
+        if can_256 and wfwd_ok:
+            return 7
         return 4 if can_192 else 0
-    if m_avg <= 200.0:
+    if m_avg <= 170.0:
+        if can_256 and wfwd_ok and k_in < 2304:
+            return 7
         return 5 if can_192 else 2
-    if m_avg <= 300.0 and m_out < 2304:
-        return 2
     if m_avg <= 450.0:
         return 5 if can_192 else 2
-    return 2 if (m_out >= 2304 or not can_192) else 5
+    return 5 if (can_192 and m_out < 2304) else 2
 
 
 def _gather_bf16_rows(mat: torch.Tensor, gather_idx: torch.Tensor) -> torch.Tensor:
@@ -249,7 +287,7 @@ def sm90_lowp_grouped_mm(
     is_dgrad: bool,
     gather_idx: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Run the fused SM90 v8 RS-WGMMA grouped GEMM."""
+    """Run the fused SM90 v9 RS-WGMMA grouped GEMM."""
     ext = _get_ext()
     if ext is None:
         return None
@@ -260,16 +298,30 @@ def sm90_lowp_grouped_mm(
         return None
     offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
     m_out = bank.in_features if is_dgrad else bank.out_features
+    k_in = bank.out_features if is_dgrad else bank.in_features
     is_nvfp4 = bank.quant_format == "nvfp4"
-    cfg = _select_cfg(x_c.shape[0], bank.num_experts, m_out, is_dgrad=is_dgrad, is_nvfp4=is_nvfp4)
+    s_bf16 = _get_nvfp4_scales_bf16(ext, bank.scales, x_c.shape[0]) if is_nvfp4 else None
+    wfwd_ok = (
+        s_bf16 is not None
+        and not is_dgrad
+        and x_c.shape[0] <= _WFWD_MAX_M_TOT
+        and os.environ.get("HALO_SM90_LOWP_WFWD", "1") != "0"
+    )
+    cfg = _select_cfg(
+        x_c.shape[0], bank.num_experts, m_out, is_dgrad=is_dgrad, is_nvfp4=is_nvfp4, k_in=k_in, wfwd_ok=wfwd_ok
+    )
     if is_nvfp4:
-        s_bf16 = _get_nvfp4_scales_bf16(ext, bank.scales, x_c.shape[0])
         if s_bf16 is not None:
-            return ext.nvfp4_grouped_mm_v8(x_c, bank.data, s_bf16, bank.global_scale, offs_i32, is_dgrad, cfg, True)
-        return ext.nvfp4_grouped_mm_v8(
-            x_c, bank.data, bank.scales.view(torch.uint8), bank.global_scale, offs_i32, is_dgrad, cfg, False
+            if not is_dgrad and cfg >= 6:
+                wf_pair = _get_nvfp4_fwd_contig(ext, bank.data, s_bf16, 256, x_c.shape[0])
+                if wf_pair is not None:
+                    wf, sf = wf_pair
+                    return ext.nvfp4_grouped_mm_v9(x_c, wf, sf, bank.global_scale, offs_i32, False, cfg, True, 1)
+            return ext.nvfp4_grouped_mm_v9(x_c, bank.data, s_bf16, bank.global_scale, offs_i32, is_dgrad, cfg, True, 0)
+        return ext.nvfp4_grouped_mm_v9(
+            x_c, bank.data, bank.scales.view(torch.uint8), bank.global_scale, offs_i32, is_dgrad, cfg, False, 0
         )
-    return ext.mxfp8_grouped_mm_v8(x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, is_dgrad, cfg)
+    return ext.mxfp8_grouped_mm_v9(x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, is_dgrad, cfg)
 
 
 def warm_sm90_lowp_grouped_mm(device: torch.device | None = None) -> bool:

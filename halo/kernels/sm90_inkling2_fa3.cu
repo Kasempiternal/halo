@@ -825,7 +825,7 @@ void sm90_fa3_bwd_dkv_kernel(
   }
 
   if (wg == 0) {
-    setmaxnreg_dec<24>();
+    setmaxnreg_dec<40>();
     int stage = 0, ep = 1;
     for (int qi = 0; qi < total_q; ++qi) {
       if (qi >= STAGES) mbar_wait(ebar + stage * 8u, ep);
@@ -868,7 +868,7 @@ void sm90_fa3_bwd_dkv_kernel(
       if (++stage == STAGES) { stage = 0; ep = (qi + 1 >= STAGES) ? (ep ^ 1) : 0; }
     }
   } else {
-    setmaxnreg_inc<240>();
+    setmaxnreg_inc<232>();
     const int c_wg = wg - 1;
     const int warp = ltid >> 5;
     const int lane = ltid & 31;
@@ -1318,44 +1318,43 @@ void sm90_fa3_bwd_dq_drs_kernel(
       // Reuse my_sU as sU_ds[64, 128] (16384B = 1024 uint4 -> 8 zeros/thread) while dq WGMMA executes!
       if constexpr (WRITE_DRS) {
         if (is_near) {
+          constexpr int kDStride = 136; // 64*136*2 = 17,408B == kUBytes; 272B/row eliminates SMEM ld_s32 bank conflicts!
           if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
           uint4 z = make_uint4(0, 0, 0, 0);
           #pragma unroll
           for (int i = 0; i < 8; ++i) {
             st_s128(my_sU + uint32_t(i * 128 + ltid) * 16u, z);
           }
+          if (ltid < 64) {
+            st_s128(my_sU + 16384u + uint32_t(ltid) * 16u, z);
+          }
           if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
-          // Scatter-skew dS into sU_ds[i, i + 64 - j] (RP_core already zero-pads dist < 0 and dist >= extent!)
+          // Scatter-skew pre-packed ds_p bf16 pairs (reuses pack_s32_to_p4x4 -> saves 32 F2FP insts/tile!).
           #pragma unroll
           for (int sg = 0; sg < 8; ++sg) {
             int j0 = sg * 8 + 2 * t;
-            st_s16(my_sU + uint32_t(r0 * 128 + r0 + 64 - j0)     * 2u, f32_to_bf16u16(dp[4 * sg + 0]));
-            st_s16(my_sU + uint32_t(r0 * 128 + r0 + 63 - j0)     * 2u, f32_to_bf16u16(dp[4 * sg + 1]));
-            st_s16(my_sU + uint32_t(r8 * 128 + r8 + 64 - j0)     * 2u, f32_to_bf16u16(dp[4 * sg + 2]));
-            st_s16(my_sU + uint32_t(r8 * 128 + r8 + 63 - j0)     * 2u, f32_to_bf16u16(dp[4 * sg + 3]));
+            uint32_t p0 = ds_p[sg >> 1][(sg & 1) << 1];
+            uint32_t p8 = ds_p[sg >> 1][((sg & 1) << 1) | 1];
+            st_s16(my_sU + uint32_t(r0 * kDStride + r0 + 64 - j0) * 2u, uint16_t(p0 & 0xFFFFu));
+            st_s16(my_sU + uint32_t(r0 * kDStride + r0 + 63 - j0) * 2u, uint16_t(p0 >> 16));
+            st_s16(my_sU + uint32_t(r8 * kDStride + r8 + 64 - j0) * 2u, uint16_t(p8 & 0xFFFFu));
+            st_s16(my_sU + uint32_t(r8 * kDStride + r8 + 63 - j0) * 2u, uint16_t(p8 >> 16));
           }
           if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
-          // Load 8 slices of sU_ds[64, 16] into RS regs and multiply against RP_core[8][2, 8, 8] (MN-major)!
-          // In RP_core: 8-row block b (s in [8b..8b+7]), chunk k_c in {0,1} (r in [0..7] or [8..15]),
-          // contiguous [8_s, 8_r] bf16 -> exact MN-major core matrix (LBO=128B>>4=8, SBO=256B>>4=16)!
-          // Wait: in wgmma_rs_mn_16, B is [N=16, K=16] MN-major: core(n=0,k=0) is s=0..7,r=0..7;
-          // core(n=1,k=0) is s=0..7,r=8..15 (+128B = LBO 8); core(n=0,k=1) is s=8..15,r=0..7 (+256B = SBO 16)!
-          // So desc_core_k16(srp + ks * 512u) IS ALREADY EXACT MN-MAJOR! (Zero separate RP_mn needed!)
-          wgmma_wait<0>();
           fence_f32(drs, 8);
           uint32_t ua0[4], ua1[4];
           #pragma unroll
           for (int ks = 0; ks < 8; ks += 2) {
             int c0 = ks * 16;
-            ua0[0] = ld_s32(my_sU + uint32_t(r0 * 128 + c0 + 2 * t) * 2u);
-            ua0[1] = ld_s32(my_sU + uint32_t(r8 * 128 + c0 + 2 * t) * 2u);
-            ua0[2] = ld_s32(my_sU + uint32_t(r0 * 128 + c0 + 8 + 2 * t) * 2u);
-            ua0[3] = ld_s32(my_sU + uint32_t(r8 * 128 + c0 + 8 + 2 * t) * 2u);
+            ua0[0] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 2 * t) * 2u);
+            ua0[1] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 2 * t) * 2u);
+            ua0[2] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 8 + 2 * t) * 2u);
+            ua0[3] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 8 + 2 * t) * 2u);
             int c1 = c0 + 16;
-            ua1[0] = ld_s32(my_sU + uint32_t(r0 * 128 + c1 + 2 * t) * 2u);
-            ua1[1] = ld_s32(my_sU + uint32_t(r8 * 128 + c1 + 2 * t) * 2u);
-            ua1[2] = ld_s32(my_sU + uint32_t(r0 * 128 + c1 + 8 + 2 * t) * 2u);
-            ua1[3] = ld_s32(my_sU + uint32_t(r8 * 128 + c1 + 8 + 2 * t) * 2u);
+            ua1[0] = ld_s32(my_sU + uint32_t(r0 * kDStride + c1 + 2 * t) * 2u);
+            ua1[1] = ld_s32(my_sU + uint32_t(r8 * kDStride + c1 + 2 * t) * 2u);
+            ua1[2] = ld_s32(my_sU + uint32_t(r0 * kDStride + c1 + 8 + 2 * t) * 2u);
+            ua1[3] = ld_s32(my_sU + uint32_t(r8 * kDStride + c1 + 8 + 2 * t) * 2u);
             asm volatile("" : "+r"(ua0[0]), "+r"(ua0[1]), "+r"(ua0[2]), "+r"(ua0[3]),
                               "+r"(ua1[0]), "+r"(ua1[1]), "+r"(ua1[2]), "+r"(ua1[3]));
             wgmma_fence();

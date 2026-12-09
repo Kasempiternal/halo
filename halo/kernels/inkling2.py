@@ -3774,13 +3774,43 @@ def _scaled_mm(a: torch.Tensor, b: torch.Tensor, scale: float) -> torch.Tensor:
     return out.addmm_(a, b, beta=0.0, alpha=scale)
 
 
+_lora_side_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_lora_side_stream(x2d: torch.Tensor) -> torch.cuda.Stream | None:
+    if not x2d.is_cuda or x2d.shape[0] == 0 or x2d.shape[0] > 2048:
+        return None
+    if os.environ.get("HALO_LORA_WGRAD_STREAM", "1") == "0":
+        return None
+    dev = x2d.get_device()
+    side = _lora_side_streams.get(dev)
+    if side is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        side = torch.cuda.Stream(device=dev)
+        _lora_side_streams[dev] = side
+    return side
+
+
 class _FusedLoraLinearNoDrop(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, lora_a: torch.Tensor, lora_b: torch.Tensor, scaling: float):
         shape = x.shape
         x2d = _as_2d_rows(x, shape[-1])
-        out = torch.mm(x2d, weight.t())
-        h = torch.mm(x2d, lora_a.t())
+        side = _get_lora_side_stream(x2d)
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                h = torch.mm(x2d, lora_a.t())
+            x2d.record_stream(side)
+            lora_a.record_stream(side)
+            out = torch.mm(x2d, weight.t())
+            main.wait_stream(side)
+            h.record_stream(main)
+        else:
+            out = torch.mm(x2d, weight.t())
+            h = torch.mm(x2d, lora_a.t())
         out.addmm_(h, lora_b.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x2d, weight, lora_a, lora_b, h)
         ctx.shape = shape
@@ -3792,14 +3822,45 @@ class _FusedLoraLinearNoDrop(torch.autograd.Function):
         x2d, weight, lora_a, lora_b, h = ctx.saved_tensors
         s = ctx.scaling
         dy2d = _as_2d_rows(dy, weight.shape[0])
-        dh = _scaled_mm(dy2d, lora_b, s) if (ctx.needs_input_grad[0] or ctx.needs_input_grad[2]) else None
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[2]
+        need_b = ctx.needs_input_grad[3]
+        dh = _scaled_mm(dy2d, lora_b, s) if (need_x or need_a) else None
         dx = None
-        if ctx.needs_input_grad[0]:
+        da = None
+        db = None
+        side = _get_lora_side_stream(x2d) if (need_x and (need_a or need_b)) else None
+        if side is not None:
+            main = torch.cuda.current_stream(x2d.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                if need_a:
+                    da = torch.mm(dh.t(), x2d)
+                if need_b:
+                    db = _scaled_mm(dy2d.t(), h, s)
+            if need_a:
+                dh.record_stream(side)
+                x2d.record_stream(side)
+            if need_b:
+                dy2d.record_stream(side)
+                h.record_stream(side)
             dx = torch.mm(dy2d, weight)
             dx.addmm_(dh, lora_a)
             dx = dx.view(ctx.shape)
-        da = torch.mm(dh.t(), x2d) if ctx.needs_input_grad[2] else None
-        db = _scaled_mm(dy2d.t(), h, s) if ctx.needs_input_grad[3] else None
+            main.wait_stream(side)
+            if da is not None:
+                da.record_stream(main)
+            if db is not None:
+                db.record_stream(main)
+        else:
+            if need_x:
+                dx = torch.mm(dy2d, weight)
+                dx.addmm_(dh, lora_a)
+                dx = dx.view(ctx.shape)
+            if need_a:
+                da = torch.mm(dh.t(), x2d)
+            if need_b:
+                db = _scaled_mm(dy2d.t(), h, s)
         return dx, None, da, db, None
 
 

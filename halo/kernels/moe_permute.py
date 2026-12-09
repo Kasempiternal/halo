@@ -168,6 +168,22 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if (
+            tokens.is_cuda
+            and tokens.ndim == 2
+            and tokens.shape[1] == 2304
+            and tokens.dtype == torch.bfloat16
+            and tokens.is_contiguous()
+            and (tokens.data_ptr() & 15) == 0
+            and sorted_token_idx.is_cuda
+            and sorted_token_idx.ndim == 1
+            and sorted_token_idx.dtype in (torch.int64, torch.int32)
+            and os.environ.get("HALO_CUDA_GATHER_CS", "1") != "0"
+        ):
+            ext = _get_ink2_fused_ext()
+            if ext is not None:
+                fn = ext.gather_2304_bf16_l2 if os.environ.get("HALO_CUDA_GATHER_L2", "0") == "1" else ext.gather_2304_bf16_cs
+                return fn(tokens, sorted_token_idx.contiguous())
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod

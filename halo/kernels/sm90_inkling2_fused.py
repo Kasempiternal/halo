@@ -24,6 +24,14 @@ _CU_PATH = Path(__file__).with_name("sm90_inkling2_fused.cu")
 _HIDDEN = 2304
 _RANK = 64
 _INV_SQRT_H = 1.0 / math.sqrt(_HIDDEN)
+_DEFAULT_SAVE_FM_MAX_TOKENS = 6144
+
+
+def _save_fm_enabled(n_rows: int) -> bool:
+    if os.environ.get("HALO_SAVE_MSG_FM", "1") == "0":
+        return False
+    limit = int(os.environ.get("HALO_SAVE_MSG_FM_MAX_TOK", str(_DEFAULT_SAVE_FM_MAX_TOKENS)))
+    return n_rows <= limit
 
 _load_lock = threading.Lock()
 _ext: Any = None
@@ -143,6 +151,7 @@ class _HoistedMsgPassState:
         "rstd_m_all",
         "rstd_u",
         "u_f32",
+        "u_mix",
         "u_started",
         "w_dm_all",
     )
@@ -151,6 +160,7 @@ class _HoistedMsgPassState:
         self,
         ext: Any,
         u_f32: torch.Tensor,
+        u_mix: torch.Tensor,
         rstd_u: torch.Tensor,
         gram: torch.Tensor,
         c_all: torch.Tensor,
@@ -162,6 +172,7 @@ class _HoistedMsgPassState:
     ) -> None:
         self.ext = ext
         self.u_f32 = u_f32
+        self.u_mix = u_mix
         self.rstd_u = rstd_u
         self.gram = gram
         self.c_all = c_all
@@ -216,10 +227,11 @@ class _MessagePassBegin(torch.autograd.Function):
             q_bf = q_all if q_all.dtype == torch.bfloat16 else q_all.to(torch.bfloat16)
             scores = torch.mm(u_bf16.view(k * t, _HIDDEN), q_bf.t()).float().view(k, t, g_cnt)
             pu = torch.mm(u_bf16.view(k * t, _HIDDEN), w_dm_all.t()).view(k, t, g_cnt, _RANK)
+        u_mix = u_bf16 if os.environ.get("HALO_ZEROM_UBF16", "0") == "1" else u_f32
         del u_bf16
         c_all, rstd_m_all = ext.msg_softmax_rstdm(scores, gram, _INV_SQRT_H, float(gate_eps))
         del scores
-        state = _HoistedMsgPassState(ext, u_f32, rstd_u, gram, c_all, rstd_m_all, pu, q_bf, w_dm_all, float(gate_eps))
+        state = _HoistedMsgPassState(ext, u_f32, u_mix, rstd_u, gram, c_all, rstd_m_all, pu, q_bf, w_dm_all, float(gate_eps))
         state_box[0] = state
         ctx.state = state
         ctx.orig_shape = orig_shape
@@ -299,10 +311,11 @@ class _ZeroMMessageGateSingle(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             fm = torch.mm(g, w_fm.t())
         out, rstd_out = ext.tanh_mix_rmsnorm_fwd_zerom_2304(
-            h2d, state.u_f32, fm, lw, state.c_all, g_idx, float(ln_eps)
+            h2d, state.u_mix, fm, lw, state.c_all, g_idx, float(ln_eps)
         )
+        saved_fm = fm if _save_fm_enabled(h2d.shape[0]) else None
         del fm
-        ctx.save_for_backward(h2d, g, rstd_h, rstd_out, w_dh, w_fm, lw)
+        ctx.save_for_backward(h2d, g, rstd_h, rstd_out, w_dh, w_fm, lw, saved_fm)
         ctx.state = state
         ctx.g_idx = g_idx
         ctx.orig_shape = orig_shape
@@ -311,7 +324,7 @@ class _ZeroMMessageGateSingle(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        h2d, g, rstd_h, rstd_out, w_dh, w_fm, lw = ctx.saved_tensors
+        h2d, g, rstd_h, rstd_out, w_dh, w_fm, lw, saved_fm = ctx.saved_tensors
         state: _HoistedMsgPassState = ctx.state
         ext = state.ext
         t = h2d.shape[0]
@@ -327,15 +340,18 @@ class _ZeroMMessageGateSingle(torch.autograd.Function):
             dy2d = dy2d.contiguous()
         dh = torch.empty((t, _HIDDEN), device=dy.device, dtype=ctx.h_dtype)
         dfm = torch.empty((t, 2 * _HIDDEN), device=dy.device, dtype=torch.bfloat16)
-        with torch.amp.autocast("cuda", enabled=False):
-            fm = torch.mm(g, w_fm.t())
+        if saved_fm is not None:
+            fm = saved_fm
+        else:
+            with torch.amp.autocast("cuda", enabled=False):
+                fm = torch.mm(g, w_fm.t())
         au, am = state.ensure_bwd_bufs()
         ext.tanh_mix_rmsnorm_bwd_zerom_2304(
-            h2d, state.u_f32, fm, lw, rstd_out, dy2d, state.c_all,
+            h2d, state.u_mix, fm, lw, rstd_out, dy2d, state.c_all,
             dh, dfm, state.du_acc, state.dc, g_idx, au, False,
         )
         state.u_started = True
-        del fm
+        del fm, saved_fm
         with torch.amp.autocast("cuda", enabled=False):
             dg = torch.mm(dfm, w_fm)
         del dfm
@@ -395,10 +411,16 @@ class _ZeroMMessageGateSharedQKV(torch.autograd.Function):
             fm_k = torch.mm(gk, w_fm_k.t())
             fm_v = torch.mm(gv, w_fm_v.t())
         oq, ok, ov, rq, rk, rv = ext.tanh_mix_rmsnorm_fwd_zerom_qkv_2304(
-            h2d, h2d, h2d, state.u_f32, fm_q, fm_k, fm_v, lw, lw, lw, state.c_all, g_base, float(ln_eps), True
+            h2d, h2d, h2d, state.u_mix, fm_q, fm_k, fm_v, lw, lw, lw, state.c_all, g_base, float(ln_eps), True
+        )
+        save_fm = _save_fm_enabled(h2d.shape[0])
+        ctx.save_for_backward(
+            h2d, gq, gk, gv, rstd_h, rq, rk, rv, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw,
+            fm_q if save_fm else None,
+            fm_k if save_fm else None,
+            fm_v if save_fm else None,
         )
         del fm_q, fm_k, fm_v
-        ctx.save_for_backward(h2d, gq, gk, gv, rstd_h, rq, rk, rv, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw)
         ctx.state = state
         ctx.g_base = g_base
         ctx.orig_shape = orig_shape
@@ -407,7 +429,7 @@ class _ZeroMMessageGateSharedQKV(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy_q: torch.Tensor, dy_k: torch.Tensor, dy_v: torch.Tensor):
-        h2d, gq, gk, gv, rstd_h, rq, rk, rv, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw = ctx.saved_tensors
+        h2d, gq, gk, gv, rstd_h, rq, rk, rv, w_dh_qkv, w_fm_q, w_fm_k, w_fm_v, lw, s_fm_q, s_fm_k, s_fm_v = ctx.saved_tensors
         state: _HoistedMsgPassState = ctx.state
         ext = state.ext
         t = h2d.shape[0]
@@ -434,17 +456,20 @@ class _ZeroMMessageGateSharedQKV(torch.autograd.Function):
             dyk = dyk.contiguous()
         if not _aligned16(dyv):
             dyv = dyv.contiguous()
-        with torch.amp.autocast("cuda", enabled=False):
-            fm_q = torch.mm(gq, w_fm_q.t())
-            fm_k = torch.mm(gk, w_fm_k.t())
-            fm_v = torch.mm(gv, w_fm_v.t())
+        if s_fm_q is not None:
+            fm_q, fm_k, fm_v = s_fm_q, s_fm_k, s_fm_v
+        else:
+            with torch.amp.autocast("cuda", enabled=False):
+                fm_q = torch.mm(gq, w_fm_q.t())
+                fm_k = torch.mm(gk, w_fm_k.t())
+                fm_v = torch.mm(gv, w_fm_v.t())
         au, am = state.ensure_bwd_bufs()
         ext.tanh_mix_rmsnorm_bwd_zerom_qkv_2304(
-            h2d, h2d, h2d, state.u_f32, fm_q, fm_k, fm_v, lw, lw, lw, rq, rk, rv, dyq, dyk, dyv, state.c_all,
+            h2d, h2d, h2d, state.u_mix, fm_q, fm_k, fm_v, lw, lw, lw, rq, rk, rv, dyq, dyk, dyv, state.c_all,
             dh, None, None, dfm_q, dfm_k, dfm_v, state.du_acc, state.dc, gb, au, True,
         )
         state.u_started = True
-        del fm_q, fm_k, fm_v
+        del fm_q, fm_k, fm_v, s_fm_q, s_fm_k, s_fm_v
 
         for s, (dfm_s, g_s, w_fm_s) in enumerate(
             ((dfm_q, gq, w_fm_q), (dfm_k, gk, w_fm_k), (dfm_v, gv, w_fm_v))
@@ -635,13 +660,17 @@ class _ZeroMMessageGateFullQKV(torch.autograd.Function):
             fm_k = torch.mm(gk, w_fm_k.t())
             fm_v = torch.mm(gv, w_fm_v.t())
         oq, ok, ov, rq, rk, rv = ext.tanh_mix_rmsnorm_fwd_zerom_qkv_2304(
-            hq, hk, hv, state.u_f32, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, state.c_all, g_base, float(ln_eps), False
+            hq, hk, hv, state.u_mix, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, state.c_all, g_base, float(ln_eps), False
         )
-        del fm_q, fm_k, fm_v
+        save_fm = _save_fm_enabled(hq.shape[0])
         ctx.save_for_backward(
             hq, hk, hv, gq, gk, gv, rhq, rhk, rhv, rq, rk, rv,
             w_dh_q, w_dh_k, w_dh_v, w_fm_q, w_fm_k, w_fm_v, lw_q, lw_k, lw_v,
+            fm_q if save_fm else None,
+            fm_k if save_fm else None,
+            fm_v if save_fm else None,
         )
+        del fm_q, fm_k, fm_v
         ctx.state = state
         ctx.g_base = g_base
         ctx.orig_shape = orig_shape
@@ -653,6 +682,7 @@ class _ZeroMMessageGateFullQKV(torch.autograd.Function):
         (
             hq, hk, hv, gq, gk, gv, rhq, rhk, rhv, rq, rk, rv,
             w_dh_q, w_dh_k, w_dh_v, w_fm_q, w_fm_k, w_fm_v, lw_q, lw_k, lw_v,
+            s_fm_q, s_fm_k, s_fm_v,
         ) = ctx.saved_tensors
         state: _HoistedMsgPassState = ctx.state
         ext = state.ext
@@ -679,17 +709,20 @@ class _ZeroMMessageGateFullQKV(torch.autograd.Function):
             dyk = dyk.contiguous()
         if not _aligned16(dyv):
             dyv = dyv.contiguous()
-        with torch.amp.autocast("cuda", enabled=False):
-            fm_q = torch.mm(gq, w_fm_q.t())
-            fm_k = torch.mm(gk, w_fm_k.t())
-            fm_v = torch.mm(gv, w_fm_v.t())
+        if s_fm_q is not None:
+            fm_q, fm_k, fm_v = s_fm_q, s_fm_k, s_fm_v
+        else:
+            with torch.amp.autocast("cuda", enabled=False):
+                fm_q = torch.mm(gq, w_fm_q.t())
+                fm_k = torch.mm(gk, w_fm_k.t())
+                fm_v = torch.mm(gv, w_fm_v.t())
         au, am = state.ensure_bwd_bufs()
         ext.tanh_mix_rmsnorm_bwd_zerom_qkv_2304(
-            hq, hk, hv, state.u_f32, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, rq, rk, rv, dyq, dyk, dyv, state.c_all,
+            hq, hk, hv, state.u_mix, fm_q, fm_k, fm_v, lw_q, lw_k, lw_v, rq, rk, rv, dyq, dyk, dyv, state.c_all,
             dhq, dhk, dhv, dfm_q, dfm_k, dfm_v, state.du_acc, state.dc, gb, au, False,
         )
         state.u_started = True
-        del fm_q, fm_k, fm_v
+        del fm_q, fm_k, fm_v, s_fm_q, s_fm_k, s_fm_v
         dg_h = torch.empty((t, _RANK), device=hq.device, dtype=torch.bfloat16)
         alpha_h = torch.empty((t,), device=hq.device, dtype=torch.float32)
         for s, (h_s, dh_s, rh_s, dfm_s, g_s, w_dh_s, w_fm_s) in enumerate(
