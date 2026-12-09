@@ -12,6 +12,12 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.lowp.sm90_lowp_grouped_mm import (
+    _SM90_LAYOUT_TAG,
+    is_hopper_device,
+    is_sm90_prepacked,
+    unpack_sm90_bank_in_place,
+)
 from halo.models.moe.family_specs import MoEFamilySpec
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's global scale.
@@ -53,6 +59,24 @@ class EPFrozenBankMixin:
 
     def frozen_expert_banks(self) -> tuple[FrozenExpertBank, ...]:
         return tuple(self.build_frozen_bank(name) for name in getattr(self, "_frozen_formats", ()))
+
+    def _apply(self, fn, recurse: bool = True):
+        prepacked: list[str] = []
+        if self.has_frozen_banks:
+            for name in self._frozen_formats:
+                data = self._buffers.get(f"{name}_frozen_data")
+                if data is not None and is_sm90_prepacked(self.build_frozen_bank(name)):
+                    prepacked.append(name)
+        result = super()._apply(fn, recurse=recurse)
+        for name in prepacked:
+            bank = self.build_frozen_bank(name)
+            if bank.data.is_meta:
+                continue
+            if bank.data.is_cuda and is_hopper_device(bank.data.device):
+                bank.data._halo_sm90_layout = _SM90_LAYOUT_TAG  # type: ignore[attr-defined]
+            else:
+                unpack_sm90_bank_in_place(bank)
+        return result
 
     def frozen_bank_weight_count(self) -> int:
         return sum(bank.num_experts * bank.out_features * bank.in_features for bank in self.frozen_expert_banks())

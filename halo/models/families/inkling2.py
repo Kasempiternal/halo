@@ -1,13 +1,15 @@
-"""Inkling 2 and Inkling-2-Mini patched forwards: fused Triton attention residuals (zero-cat tuples & inside-ckpt
+"""Inkling 2 and Inkling-2-Mini patched forwards: fused Triton/CUDA attention residuals (zero-cat tuples & inside-ckpt
 loop messages), exact fp32 message gates, direct BSHD causal short convolutions, compact rank-factorized Hopper
-Triton attention, dropout-free shared LoRA, 16-aligned masked chunked softcap CE, and loop-aware selective GC."""
+FA3/Triton attention, dropout-free shared LoRA, 16-aligned masked chunked softcap CE, and 1-GPU paired CUDA graphs."""
 
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import math
 import os
+import weakref
 
 import torch
 import torch.nn as nn
@@ -17,6 +19,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from peft.tuners.lora.layer import Linear as LoraLinear
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from halo.env import env_flag
 from halo.kernels.inkling2 import (
     can_fuse_block_attn_res,
     fused_block_attn_res,
@@ -37,7 +40,6 @@ from halo.kernels.inkling2_attention import (
     warm_inkling2_triton_attention,
 )
 from halo.kernels.sm90_inkling2_fused import (
-    _save_fm_enabled,
     begin_hoisted_message_pass,
     can_hoist_message_pass,
     run_zerom_message_gate_full_qkv,
@@ -1025,6 +1027,100 @@ class _OffloadLayerCall(torch.autograd.Function):
         return (gh, None, None, None, None, *g_extra)
 
 
+_EMBED_INPUT_GRAD_HOOK_NAMES = frozenset({"make_inputs_require_grad", "make_inputs_require_grads"})
+
+
+def inkling2_cuda_graph_enabled() -> bool:
+    return env_flag("HALO_INKLING2_CUDA_GRAPH", True) and not torch.are_deterministic_algorithms_enabled()
+
+
+def _has_disallowed_module_hooks(module: nn.Module | None, *, allow_embed_input_grad_hook: bool = False) -> bool:
+    if module is None:
+        return False
+    if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return True
+    if not module._forward_hooks:
+        return False
+    if not allow_embed_input_grad_hook:
+        return True
+    return any(getattr(hook, "__name__", "") not in _EMBED_INPUT_GRAD_HOOK_NAMES for hook in module._forward_hooks.values())
+
+
+def _param_has_hooks(param: nn.Parameter) -> bool:
+    return bool(getattr(param, "_backward_hooks", None) or getattr(param, "_post_accumulate_grad_hooks", None))
+
+
+def _collect_peft_modules(root: nn.Module) -> tuple[nn.Module, ...]:
+    return tuple(
+        sub
+        for sub in root.modules()
+        if hasattr(sub, "active_adapters") or hasattr(sub, "disable_adapters") or hasattr(sub, "merged")
+    )
+
+
+def _peft_state_snapshot(peft_modules: tuple[nn.Module, ...]) -> tuple[tuple[bool, tuple, bool], ...]:
+    snap: list[tuple[bool, tuple, bool]] = []
+    for mod in peft_modules:
+        aa_attr = getattr(mod, "active_adapters", ())
+        aa = aa_attr() if callable(aa_attr) else aa_attr
+        snap.append(
+            (
+                bool(getattr(mod, "disable_adapters", False)),
+                tuple(aa) if aa is not None else (),
+                bool(getattr(mod, "merged", False)),
+            )
+        )
+    return tuple(snap)
+
+
+def _cg_backbone_is_safe(text_model: nn.Module) -> tuple[bool, tuple[nn.Parameter, ...]]:
+    """Verify 1-GPU, EP=1, hook-free, plain-parameter Inkling-2 text backbone eligible for paired CUDA Graph capture."""
+    if not inkling2_cuda_graph_enabled() or int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        return False, ()
+    embed_mod = getattr(text_model, "embed_tokens", None)
+    for layer in text_model.layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and int(getattr(mlp, "ep_size", 1)) != 1:
+            return False, ()
+    for sub in text_model.modules():
+        if _has_disallowed_module_hooks(sub, allow_embed_input_grad_hook=(sub is embed_mod)):
+            return False, ()
+    trainable = tuple(p for p in text_model.parameters() if p.requires_grad)
+    if not trainable:
+        return False, ()
+    first_dtype = trainable[0].dtype
+    total_bytes = 0
+    for p in trainable:
+        if not p.is_cuda or not _is_plain_tensor(p) or p.dtype != first_dtype or _param_has_hooks(p):
+            return False, ()
+        total_bytes += p.numel() * p.element_size()
+    if total_bytes > (256 << 20):
+        return False, ()
+    return True, trainable
+
+
+def _release_cg_state(cg_state: dict | None) -> None:
+    if cg_state is None or not cg_state["entries"]:
+        return
+    if any(entry.pending_backward for entry in cg_state["entries"].values()):
+        return
+    cg_state["entries"].clear()
+    cg_state["pool"] = None
+    cg_state["pool_tokens"] = None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+class _PendingToken:
+    """Lifetime sentinel held on autograd ``ctx`` to clear ``pending_backward`` if ``.backward()`` is never called."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _clear_pending_backward(entry: _CUDAGraphEntry) -> None:
+    entry.pending_backward = False
+
+
 class _CUDAGraphEntry:
     __slots__ = (
         "g_bwd",
@@ -1032,6 +1128,9 @@ class _CUDAGraphEntry:
         "grad_slices",
         "key",
         "param_ptrs",
+        "peft_modules",
+        "peft_state",
+        "pending_backward",
         "pool",
         "s_dh",
         "s_emb",
@@ -1060,6 +1159,8 @@ class _CUDAGraphEntry:
         s_grad_flat,
         grad_slices,
         s_grads,
+        peft_modules: tuple[nn.Module, ...] = (),
+        peft_state: tuple[tuple[bool, tuple, bool], ...] = (),
     ):
         self.key = key
         self.pool = pool
@@ -1076,15 +1177,29 @@ class _CUDAGraphEntry:
         self.s_grad_flat = s_grad_flat
         self.grad_slices = grad_slices
         self.s_grads = s_grads
+        self.peft_modules = peft_modules
+        self.peft_state = peft_state
+        self.pending_backward = False
+
+    def is_valid(self, text_model: nn.Module) -> bool:
+        if not all(
+            p.requires_grad and p.data_ptr() == ptr and not _param_has_hooks(p)
+            for p, ptr in zip(self.trainable, self.param_ptrs, strict=True)
+        ):
+            return False
+        if sum(1 for p in text_model.parameters() if p.requires_grad) != len(self.trainable):
+            return False
+        return _peft_state_snapshot(self.peft_modules) == self.peft_state
 
 
 class _GraphedBackboneFn(torch.autograd.Function):
     """Replay paired forward/backward CUDA graphs over the text backbone while leaving masked CE outside the graph.
-    Copies gradients out via a single flat clone so ``p.grad`` never aliases static graph buffers (safe under both
-    ``set_to_none=True/False`` and ``gradient_accumulation_steps > 1``)."""
+    Returns a cloned output and copies gradients via a single flat clone so neither activations nor ``p.grad`` alias
+    static graph buffers (safe under ``set_to_none=True/False``, ``ga > 1``, and multi-forward DPO/SimPO/KTO)."""
 
     @staticmethod
     def forward(ctx, entry: _CUDAGraphEntry, input_ids, inputs_embeds, valid_kv, position_ids, *trainable):
+        del trainable
         if entry.s_ids is not None:
             entry.s_ids.copy_(input_ids)
         else:
@@ -1093,18 +1208,32 @@ class _GraphedBackboneFn(torch.autograd.Function):
             entry.s_vk.copy_(valid_kv)
         if entry.s_pos is not None and position_ids is not None:
             entry.s_pos.copy_(position_ids)
-        entry.g_fwd.replay()
+        entry.pending_backward = True
+        try:
+            entry.g_fwd.replay()
+        except Exception:
+            entry.pending_backward = False
+            raise
+        token = _PendingToken()
         ctx.entry = entry
-        return entry.s_out.view_as(entry.s_out)
+        ctx._pending_token = token
+        ctx._pending_finalizer = weakref.finalize(token, _clear_pending_backward, entry)
+        return entry.s_out.detach().clone()
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         entry = ctx.entry
-        entry.s_dh.copy_(grad_out)
-        entry.g_bwd.replay()
-        out_flat = entry.s_grad_flat.clone()
-        grads = tuple(out_flat[s:e].view(shape) for s, e, shape in entry.grad_slices)
-        return (None, None, None, None, None, *grads)
+        try:
+            entry.s_dh.copy_(grad_out)
+            entry.g_bwd.replay()
+            out_flat = entry.s_grad_flat.clone()
+            grads = tuple(out_flat[s:e].view(shape) for s, e, shape in entry.grad_slices)
+            return (None, None, None, None, None, *grads)
+        finally:
+            entry.pending_backward = False
+            finalizer = getattr(ctx, "_pending_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
 
 
 def _layer_uses_fused_msg_ln(layer: nn.Module) -> bool:
@@ -1132,19 +1261,18 @@ def _layer_uses_fused_msg_ln(layer: nn.Module) -> bool:
     return all(ln.weight.is_cuda and not ln.weight.requires_grad and _is_plain_tensor(ln.weight) for ln in lns)
 
 
-def _plan_inkling2_selective_gc(
+def _plan_inkling2_gc(
     text_model: nn.Module,
-    call_specs: list[tuple[bool, bool]],
+    call_gc_flags: list[bool],
     tokens: int,
     device: torch.device,
-    seq_len: int | None = None,
     dtype: torch.dtype | None = None,
 ) -> list[str]:
-    """Greedy per-logical-call checkpoint plan returning one mode per call: ``'none'``, ``'attn_only'``,
-    ``'moe_only'``, ``'full'``, or ``'offload'``. Never mutates ``layer.gradient_checkpointing``."""
-    n_calls = len(call_specs)
-    any_gc = any(getattr(layer, "gradient_checkpointing", False) for layer in text_model.layers)
-    if not any_gc or not text_model.training or not torch.is_grad_enabled():
+    """Honest per-logical-call checkpoint plan returning ``'full'`` (or ``'offload'`` on top of full layer recompute
+    under extreme OOM) for every logical call whose layer has ``gradient_checkpointing == True``, and ``'none'`` only
+    when ``gradient_checkpointing`` is off, in ``eval()``, or under ``no_grad()``."""
+    n_calls = len(call_gc_flags)
+    if not any(call_gc_flags) or not text_model.training or not torch.is_grad_enabled():
         return ["none"] * n_calls
 
     cfg = text_model.config
@@ -1181,152 +1309,42 @@ def _plan_inkling2_selective_gc(
     le = getattr(cfg, "loop_layer_index_end", None)
     loop_layers = text_model.layers[ls:le] if (ls is not None and le is not None) else ()
     fused_msg_ln = bool(loop_layers) and all(_layer_uses_fused_msg_ln(layer) for layer in loop_layers)
-    # Adjoint down_proj backward drops saved expert_out [top_k*T, H] bf16 (-16*H B/tok).
-    # Fused MessageGate+RMSNorm drops saved fp32 [T, H] outputs (3x on attn = -12*H, 1x on mlp = -4*H).
     moe_expert_b = top_k * (2 * inter if adjoint_moe else (2 * inter + h)) * 2
     moe_loop_h = 8 if fused_msg_ln else 12
-    attn_loop_h = 34 if fused_msg_ln else 46
     attn_full_loop_h = 42 if fused_msg_ln else 54
 
     boundary_b = max(1, tokens * h * 2)
-    # Empirically calibrated H100 activation costs (measured slope ~0.885x raw sum; 0.96 leaves ~3.4-4.9 GiB headroom).
-    moe_noloop_b = max(1, int(tokens * (moe_expert_b + 8 * h + 1536) * 0.96))
     moe_loop_b = max(1, int(tokens * (moe_expert_b + moe_loop_h * h + 1536) * 0.96))
-    # Saved per uncheckpointed Attention+Conv+Gate+Norm call (compact rel_states, zero frozen sconv x save; multi-output
-    # BlockAttnRes frees the 3 sibling message tensors under attn_only checkpointing).
-    attn_slide_b = max(1, int(tokens * (14 * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
-    attn_loop_b = max(1, int(tokens * (attn_loop_h * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
-    attn_full_b = max(1, int(tokens * (22 * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96))
     attn_full_loop_b = max(1, int(tokens * (attn_full_loop_h * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96))
-    # Independent fp32 mlp_msg retained across the boundary when attention is checkpointed and MoE is uncheckpointed.
-    msg_boundary_b = max(1, tokens * h * 4)
-
-    # Reserve transient peak: head logits chunk (<=512 MiB) vs backward recompute (rb_chunk freed before mlp runs).
     rb_chunk = min(384 * 1024 * 1024, tokens * hq * extent * 2)
     head_transient = min(512 * 1024 * 1024, tokens * (((vocab + 15) // 16) * 16) * 2) + (128 << 20)
     bwd_transient = max(attn_full_loop_b + 2 * rb_chunk, attn_full_loop_b + moe_loop_b) + boundary_b
     transient_b = max(head_transient, bwd_transient) + (384 << 20)
     safety_floor = 2_000_000_000
 
-    # Extra shared block/message residual boundary tensors (~10 tensors of [T, H] bf16).
+    n_ckpt = sum(1 for flag in call_gc_flags if flag)
     shared_blocks_b = 10 * boundary_b
-    budget = total_bytes - alloc_bytes - opt_reserve - n_calls * boundary_b - shared_blocks_b - transient_b - safety_floor
+    budget = total_bytes - alloc_bytes - opt_reserve - n_ckpt * boundary_b - shared_blocks_b - transient_b - safety_floor
 
     if budget < 0:
-        n_offload = min(n_calls, (-budget + boundary_b - 1) // boundary_b)
-        return ["offload" if i < n_offload else "full" for i in range(n_calls)]
-
-    # When every loop pass stays uncheckpointed under BF16 hoisted zero-m message passing, none of the 4 per-layer
-    # fp32 message tensors m [T, H] are retained (and when saved-fm caching is disabled, none of the 4 bf16 gate
-    # projections fm [T, 2H] are retained either); only the shared per-pass (u_f32, pu) state lives across backward.
-    hoist_ok = (
-        run_dtype == torch.bfloat16
-        and fused_msg_ln
-        and bool(loop_layers)
-        and h == 2304
-        and getattr(text_model, "message_input", None) is not None
-        and os.environ.get("HALO_HOIST_MSG_PASS", "1") != "0"
-        and os.environ.get("HALO_SM90_INKLING2_FUSED", "1") != "0"
-    )
-    if hoist_ok and budget > 0:
-        save_fm = _save_fm_enabled(tokens)
-        num_passes = int(getattr(cfg, "loop_num_passes", 1))
-        n_loop = len(loop_layers)
-        hoist_state_b = sum(range(2, num_passes + 1)) * tokens * (h * 4 + n_loop * 4 * 64 * 2)
-        moe_loop_z = max(1, int(tokens * (moe_expert_b + (5 if save_fm else 1) * h + 1536) * 0.96))
-        attn_loop_z = max(1, int(tokens * ((24 if save_fm else 12) * h + 12 * hq * d + 8 * hkv * d + 4 * hq * d_rel) * 0.96))
-        attn_full_loop_z = max(
-            1, int(tokens * ((32 if save_fm else 20) * h + 12 * hq * d + 12 * hkv * d + 4 * hq * d_rel) * 0.96)
-        )
-        all_none_z = hoist_state_b
-        for is_full, has_msg in call_specs:
-            if has_msg:
-                all_none_z += moe_loop_z + (attn_full_loop_z if is_full else attn_loop_z)
+        need_offload = min(n_ckpt, (-budget + boundary_b - 1) // boundary_b)
+        plan: list[str] = []
+        offloaded = 0
+        for flag in call_gc_flags:
+            if not flag:
+                plan.append("none")
+            elif offloaded < need_offload:
+                plan.append("offload")
+                offloaded += 1
             else:
-                all_none_z += moe_noloop_b + (attn_full_b if is_full else attn_slide_b)
-        if all_none_z <= budget:
-            plan = ["none"] * n_calls
-            plan_key = (tokens, (("none", n_calls),))
-            if getattr(text_model, "_inkling2_last_logged_plan", None) != plan_key:
-                text_model._inkling2_last_logged_plan = plan_key
-                logger.info(
-                    f"Inkling2 selective GC plan (tokens={tokens}, alloc={alloc_bytes / (1024**3):.2f} GiB, "
-                    f"zerom_all_none=True, save_fm={save_fm}): {{'none': {n_calls}}}"
-                )
-            return plan
-
-    # Start with all calls full-checkpointed; greedily uncheckpoint sublayers by measured H100 ms saved per GiB.
-    attn_ckpt = [True] * n_calls
-    moe_ckpt = [True] * n_calls
-    eff_seq = int(seq_len) if seq_len is not None else tokens
-    long_full = eff_seq > 4 * extent
-
-    def _attn_cost(is_full: bool, has_msg: bool) -> int:
-        if is_full:
-            return attn_full_loop_b if has_msg else attn_full_b
-        return attn_loop_b if has_msg else attn_slide_b
-
-    def _try_unckpt_attn(want_full: bool, want_msg: bool) -> None:
-        nonlocal budget
-        for i in range(n_calls - 1, -1, -1):
-            is_full, has_msg = call_specs[i]
-            if is_full == want_full and has_msg == want_msg and attn_ckpt[i]:
-                c = _attn_cost(is_full, has_msg) - (msg_boundary_b if (has_msg and not moe_ckpt[i]) else 0)
-                if budget >= c:
-                    attn_ckpt[i] = False
-                    budget -= c
-
-    def _try_unckpt_moe(want_msg: bool) -> None:
-        nonlocal budget
-        for i in range(n_calls - 1, -1, -1):
-            _, has_msg = call_specs[i]
-            if has_msg == want_msg and moe_ckpt[i]:
-                base_c = moe_loop_b if has_msg else moe_noloop_b
-                c = base_c + (msg_boundary_b if (has_msg and attn_ckpt[i]) else 0)
-                if budget >= c:
-                    moe_ckpt[i] = False
-                    budget -= c
-
-    # With circular rb_skew attention, weight-read-bound MoE recompute beats sliding/short-full attention for
-    # seq <= 4*extent; for seq > 4*extent quadratic full-attention recompute leads ahead of MoE and sliding.
-    if long_full:
-        _try_unckpt_attn(True, False)
-        _try_unckpt_attn(True, True)
-        _try_unckpt_attn(False, False)
-        _try_unckpt_moe(False)
-        _try_unckpt_moe(True)
-        _try_unckpt_attn(False, True)
-    else:
-        _try_unckpt_moe(False)
-        _try_unckpt_moe(True)
-        _try_unckpt_attn(True, False)
-        _try_unckpt_attn(False, False)
-        _try_unckpt_attn(True, True)
-        _try_unckpt_attn(False, True)
-
-    plan = []
-    for ac, mc in zip(attn_ckpt, moe_ckpt, strict=True):
-        if not ac and not mc:
-            plan.append("none")
-        elif ac and not mc:
-            plan.append("attn_only")
-        elif not ac and mc:
-            plan.append("moe_only")
-        else:
-            plan.append("full")
-    counts = {m: plan.count(m) for m in ("none", "attn_only", "moe_only", "full", "offload") if m in plan}
-    plan_key = (tokens, tuple(counts.items()))
-    if getattr(text_model, "_inkling2_last_logged_plan", None) != plan_key:
-        text_model._inkling2_last_logged_plan = plan_key
-        logger.info(
-            f"Inkling2 selective GC plan (tokens={tokens}, alloc={alloc_bytes / (1024**3):.2f} GiB): {counts}"
-        )
-    return plan
+                plan.append("full")
+        return plan
+    return ["full" if flag else "none" for flag in call_gc_flags]
 
 
 def _text_model_forward(upstream):
     """Zero-cat block-state loop backbone placing ``message_input`` inside each loop layer's checkpoint frame and
-    applying logical-call-indexed selective GC on single-GPU CUDA BF16/FP16 runs."""
+    honoring per-layer ``gradient_checkpointing`` with paired 1-GPU CUDA Graph capture."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -1340,6 +1358,11 @@ def _text_model_forward(upstream):
         use_cache: bool | None = None,
         **kwargs,
     ):
+        cg_state = getattr(self, "_inkling2_cg_state", None)
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if not self.training and cg_state is not None and cg_state["entries"] and not capturing:
+            _release_cg_state(cg_state)
+
         if (
             cache is not None
             or use_cache
@@ -1351,13 +1374,7 @@ def _text_model_forward(upstream):
             or (input_ids is None) ^ (inputs_embeds is not None)
             or getattr(self.config, "is_varloop", False)
             or getattr(getattr(self.config, "loop_config", None), "is_varloop", False)
-            or any(
-                hasattr(layer, "unshard")
-                or layer._forward_hooks
-                or layer._forward_pre_hooks
-                or layer._backward_hooks
-                for layer in self.layers
-            )
+            or any(hasattr(layer, "unshard") or _has_disallowed_module_hooks(layer) for layer in self.layers)
         ):
             return upstream(
                 self,
@@ -1436,7 +1453,7 @@ def _text_model_forward(upstream):
         any_gc = any(getattr(layer, "gradient_checkpointing", False) for layer in self.layers)
         emb_hooks = getattr(self.embed_tokens, "_forward_hooks", None)
         has_peft_req_grad_hook = bool(emb_hooks) and any(
-            getattr(hk, "__name__", "") == "make_inputs_require_grad" for hk in emb_hooks.values()
+            getattr(hk, "__name__", "") in _EMBED_INPUT_GRAD_HOOK_NAMES for hk in emb_hooks.values()
         )
         cg_use_embeds = (
             inputs_embeds is not None
@@ -1446,7 +1463,7 @@ def _text_model_forward(upstream):
                 or (
                     not self.embed_tokens.weight.requires_grad
                     and inputs_embeds.grad_fn is None
-                    and bool(emb_hooks)
+                    and has_peft_req_grad_hook
                 )
             )
         )
@@ -1463,11 +1480,13 @@ def _text_model_forward(upstream):
             attention_mask.get(k) is None for k in ("full_attention", "sliding_attention", "linear_attention")
         )
         cg_mask_ok = empty_dict_masks or (not dict_masks and (attention_mask is None or use_fast_masks))
-        cg_pos_ok = (not has_custom_pos) or position_ids.is_cuda
+        cg_pos_ok = True
         cg_pos_plain = False
         cg_pos_no_restart = False
-        if has_custom_pos and position_ids.is_cuda and position_ids.dim() == 2:
-            if _is_plain_causal_positions(position_ids, seq_len):
+        if has_custom_pos:
+            if not position_ids.is_cuda or position_ids.dim() != 2:
+                cg_pos_ok = False
+            elif _is_plain_causal_positions(position_ids, seq_len):
                 cg_pos_plain = True
                 cg_pos_no_restart = True
             elif batch != 1 or position_ids.shape[0] != 1:
@@ -1477,6 +1496,8 @@ def _text_model_forward(upstream):
                     cg_pos_no_restart = True
         tokens = batch * seq_len
         pos_shape = tuple(position_ids.shape) if has_custom_pos else None
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
         cg_key = (
             batch,
             seq_len,
@@ -1488,12 +1509,16 @@ def _text_model_forward(upstream):
             dtype,
             device,
             any_gc,
+            autocast_enabled,
+            autocast_dtype,
         )
-        cg_state = getattr(self, "_inkling2_cg_state", None)
-        capturing = torch.cuda.is_current_stream_capturing()
-        # Fast-path CUDAGraph replay before walking parameters or planning selective GC.
+        any_pending = cg_state is not None and any(e.pending_backward for e in cg_state["entries"].values())
+        cg_allowed = inkling2_cuda_graph_enabled() and int(os.environ.get("WORLD_SIZE", "1")) == 1
+        # Fast-path CUDAGraph replay before planning GC (skipped whenever a prior forward's backward is still pending).
         if (
-            cg_state is not None
+            cg_allowed
+            and cg_state is not None
+            and not any_pending
             and self.training
             and torch.is_grad_enabled()
             and cg_input_ok
@@ -1503,7 +1528,7 @@ def _text_model_forward(upstream):
         ):
             entries: dict = cg_state["entries"]
             hit: _CUDAGraphEntry | None = entries.get(cg_key)
-            if hit is not None and all(p.data_ptr() == ptr for p, ptr in zip(hit.trainable, hit.param_ptrs, strict=True)):
+            if hit is not None and hit.is_valid(self):
                 if len(entries) > 1:
                     entries.pop(cg_key)
                     entries[cg_key] = hit
@@ -1522,16 +1547,16 @@ def _text_model_forward(upstream):
         loop_end = cfg.loop_layer_index_end
         num_passes = cfg.loop_num_passes
 
-        call_specs: list[tuple[bool, bool]] = []
+        call_gc_flags: list[bool] = []
         for layer in self.layers[:loop_start]:
-            call_specs.append((layer.attention_type == "full_attention", False))
-        for pass_idx in range(num_passes):
+            call_gc_flags.append(bool(getattr(layer, "gradient_checkpointing", False)))
+        for _pass_idx in range(num_passes):
             for layer in self.layers[loop_start:loop_end]:
-                call_specs.append((layer.attention_type == "full_attention", pass_idx > 0))
+                call_gc_flags.append(bool(getattr(layer, "gradient_checkpointing", False)))
         for layer in self.layers[loop_end:]:
-            call_specs.append((layer.attention_type == "full_attention", False))
+            call_gc_flags.append(bool(getattr(layer, "gradient_checkpointing", False)))
 
-        plan = _plan_inkling2_selective_gc(self, call_specs, tokens, device, seq_len=seq_len, dtype=dtype)
+        plan = _plan_inkling2_gc(self, call_gc_flags, tokens, device, dtype=dtype)
         offload_boxes: list[dict] = getattr(self, "_inkling2_offload_boxes", None)
         if any(m == "offload" for m in plan) and (offload_boxes is None or len(offload_boxes) != len(plan)):
             offload_boxes = [{} for _ in range(len(plan))]
@@ -1634,40 +1659,6 @@ def _text_model_forward(upstream):
                         msg_pass=msg_pass, loop_layer_idx=loop_layer_idx,
                     )
 
-                if mode == "moe_only":
-                    residual, mlp_msg = _run_attn_sublayer(
-                        layer, h_in, cur_blocks, msg_mod, loop_layer_idx, prev_blocks, prev_hidden,
-                        amask, conv_m, pos, msg_pass=msg_pass,
-                    )
-                    mlp_blocks = (*cur_blocks, h_in) if layer.is_block_boundary else cur_blocks
-                    return _run_mlp_sublayer(
-                        layer, residual, mlp_blocks, mlp_msg, conv_m, pos, dtype, ckpt_mlp=True,
-                        preserve_rng_state=preserve_rng, msg_pass=msg_pass, loop_layer_idx=loop_layer_idx,
-                    )
-
-                if mode == "attn_only":
-                    if msg_mod is not None:
-                        def _attn_fn_msg(hx, *rest):
-                            cb = rest[:nb]
-                            pb = rest[nb : nb + npb]
-                            ph = rest[nb + npb]
-                            return _run_attn_sublayer(
-                                layer, hx, cb, msg_mod, loop_layer_idx, pb, ph, amask, conv_m, pos
-                            )
-
-                        residual, mlp_msg = ckpt_fn(
-                            _attn_fn_msg, h_in, *cur_blocks, *prev_blocks, prev_hidden
-                        )
-                    else:
-                        def _attn_fn_plain(hx, *cb):
-                            res, _ = _run_attn_sublayer(layer, hx, cb, None, 0, (), None, amask, conv_m, pos)
-                            return res
-
-                        residual = ckpt_fn(_attn_fn_plain, h_in, *cur_blocks)
-                        mlp_msg = None
-                    mlp_blocks = (*cur_blocks, h_in) if layer.is_block_boundary else cur_blocks
-                    return _run_mlp_sublayer(layer, residual, mlp_blocks, mlp_msg, conv_m, pos, dtype)
-
                 def _full_fn(hx, *rest):
                     cb = rest[:nb]
                     if msg_mod is not None:
@@ -1717,8 +1708,9 @@ def _text_model_forward(upstream):
                 msg_pass = (
                     begin_hoisted_message_pass(self.message_input, core_layers, prev_blocks, prev_hidden)
                     if (
-                        dtype == torch.bfloat16
-                        and all(m in ("none", "moe_only") for m in pass_modes)
+                        not any_gc
+                        and dtype == torch.bfloat16
+                        and all(m == "none" for m in pass_modes)
                         and can_hoist_message_pass(self.message_input, core_layers, prev_blocks, prev_hidden)
                     )
                     else None
@@ -1745,9 +1737,11 @@ def _text_model_forward(upstream):
         total_mem = torch.cuda.get_device_properties(device).total_memory
         alloc_mem = torch.cuda.memory_allocated(device)
         cg_max_tokens = 16384 if alloc_mem <= int(total_mem * 0.55) else 8192
-        cg_ckpt_ok = all(m != "offload" for m in plan) and (not preserve_rng or all(m == "none" for m in plan))
+        cg_ckpt_ok = all(m != "offload" for m in plan)
         cg_eligible = (
-            self.training
+            cg_allowed
+            and not any_pending
+            and self.training
             and torch.is_grad_enabled()
             and cg_input_ok
             and cg_mask_ok
@@ -1763,27 +1757,21 @@ def _text_model_forward(upstream):
             entries = cg_state["entries"]
             if entries and cg_state["pool_tokens"] != tokens:
                 # Release pinned graph pool when switching total token count (e.g. across sweep shapes).
-                entries.clear()
-                cg_state["pool"] = None
-                cg_state["pool_tokens"] = None
-                torch.cuda.empty_cache()
+                _release_cg_state(cg_state)
             if cg_key not in cg_state["disabled"] and cg_key not in entries:
                 seen = cg_state["counts"].get(cg_key, 0)
                 cg_state["counts"][cg_key] = seen + 1
                 if seen >= 1:
-                    trainable = tuple(p for p in self.parameters() if p.requires_grad)
-                    if (
-                        trainable
-                        and all(p.is_cuda and _is_plain_tensor(p) and p.dtype == trainable[0].dtype for p in trainable)
-                        and sum(p.numel() * p.element_size() for p in trainable) <= (256 << 20)
-                    ):
+                    safe, trainable = _cg_backbone_is_safe(self)
+                    if safe:
                         if len(entries) >= 2:
                             entries.pop(next(iter(entries)), None)
                         orig_grads = [p.grad for p in trainable]
                         h_cap = g_fwd = g_bwd = s_grad_flat = s_grads = None
                         s_ids = s_emb = s_vk = s_pos = s_dh = None
                         try:
-                            # Return cached default-stream blocks before side-stream warmup to avoid peak double-reserve.
+                            # Collect lingering step-1 AccumulateGrad nodes and return default-stream blocks before capture.
+                            gc.collect()
                             torch.cuda.synchronize(device)
                             torch.cuda.empty_cache()
                             total_elems = sum(p.numel() for p in trainable)
@@ -1854,6 +1842,7 @@ def _text_model_forward(upstream):
                             for p, og in zip(trainable, orig_grads, strict=True):
                                 p.grad = og
                             torch.cuda.synchronize(device)
+                            peft_modules = _collect_peft_modules(self)
                             entry = _CUDAGraphEntry(
                                 cg_key,
                                 pool,
@@ -1869,6 +1858,8 @@ def _text_model_forward(upstream):
                                 s_grad_flat,
                                 tuple(grad_slices),
                                 s_grads,
+                                peft_modules=peft_modules,
+                                peft_state=_peft_state_snapshot(peft_modules),
                             )
                             entries[cg_key] = entry
                             logger.info(
@@ -1900,11 +1891,8 @@ def _text_model_forward(upstream):
                     else:
                         cg_state["disabled"].add(cg_key)
         else:
-            if cg_state is not None and cg_state["entries"] and not capturing:
-                cg_state["entries"].clear()
-                cg_state["pool"] = None
-                cg_state["pool_tokens"] = None
-                torch.cuda.empty_cache()
+            if cg_state is not None and cg_state["entries"] and not capturing and not any_pending:
+                _release_cg_state(cg_state)
             if (
                 self.training
                 and torch.is_grad_enabled()

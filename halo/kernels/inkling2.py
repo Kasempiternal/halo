@@ -5,7 +5,6 @@ sigmoid output gating, dropout-free shared-input LoRA projections, and sigmoid b
 from __future__ import annotations
 
 import math
-import os
 import weakref
 
 import torch
@@ -1185,7 +1184,6 @@ class _FusedRMSNorm(torch.autograd.Function):
                     and (x2d.data_ptr() & 15) == 0
                     and (x2d.stride(0) & 7) == 0
                     and (w1d.data_ptr() & 15) == 0
-                    and os.environ.get("HALO_CUDA_RMS_FWD", "1") != "0"
                 )
                 else None
             )
@@ -1240,7 +1238,6 @@ class _FusedRMSNorm(torch.autograd.Function):
                     and (w1d.data_ptr() & 15) == 0
                     and (x2d.stride(0) * x2d.element_size() & 15) == 0
                     and (dy2d.stride(0) * dy2d.element_size() & 15) == 0
-                    and os.environ.get("HALO_CUDA_RMS_BWD", "1") != "0"
                     and (ext := _get_ink2_fused_ext()) is not None
                 ):
                     ext.rms_norm_bwd_dx_2304(x2d, w1d, dy2d, rstd, dx)
@@ -1692,7 +1689,6 @@ class _FusedShortConv(torch.autograd.Function):
             and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
             and (not has_res or (res_c.dtype in (torch.bfloat16, torch.float32) and (res_c.data_ptr() & 15) == 0))
             and (batch * seq_len <= 1024)
-            and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
         ):
             ext = _get_ink2_fused_ext()
             if ext is not None:
@@ -1794,7 +1790,6 @@ class _FusedShortConv(torch.autograd.Function):
                     and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
                     and (not fuse_dres or ctx.res_dtype in (torch.bfloat16, torch.float32))
                     and (batch * seq_len <= 1024)
-                    and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
                 ):
                     ext = _get_ink2_fused_ext()
                     if ext is not None:
@@ -3528,7 +3523,6 @@ class _FusedHeadNorm(torch.autograd.Function):
                     and (x_c.stride(2) & 7) == 0
                     and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
                     and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
-                    and os.environ.get("HALO_CUDA_HEAD_NORM", "1") != "0"
                 )
                 else None
             )
@@ -3618,7 +3612,6 @@ class _FusedHeadNorm(torch.autograd.Function):
                     and (sdys & 7) == 0
                     and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
                     and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
-                    and os.environ.get("HALO_CUDA_HEAD_NORM", "1") != "0"
                 )
                 else None
             )
@@ -3822,7 +3815,6 @@ class _FusedSigmoidGate(torch.autograd.Function):
                         and (g2d.data_ptr() & 15) == 0
                         and (a2d.stride(0) & 7) == 0
                         and (g2d.stride(0) & 7) == 0
-                        and os.environ.get("HALO_CUDA_SIGMOID_GATE", "1") != "0"
                     )
                     else None
                 )
@@ -3880,7 +3872,6 @@ class _FusedSigmoidGate(torch.autograd.Function):
                         and (a2d.stride(0) & 7) == 0
                         and (g2d.stride(0) & 7) == 0
                         and (dy2d.stride(0) & 7) == 0
-                        and os.environ.get("HALO_CUDA_SIGMOID_GATE", "1") != "0"
                     )
                     else None
                 )
@@ -3930,11 +3921,11 @@ def _scaled_mm(a: torch.Tensor, b: torch.Tensor, scale: float) -> torch.Tensor:
 _lora_side_streams: dict[int, torch.cuda.Stream] = {}
 
 
+_LORA_STREAM_MAX_T = 6144
+
+
 def _get_lora_side_stream(x2d: torch.Tensor) -> torch.cuda.Stream | None:
-    max_t = int(os.environ.get("HALO_LORA_STREAM_MAX_T", "6144"))
-    if not x2d.is_cuda or x2d.shape[0] == 0 or x2d.shape[0] > max_t:
-        return None
-    if os.environ.get("HALO_LORA_WGRAD_STREAM", "1") == "0":
+    if not x2d.is_cuda or x2d.shape[0] == 0 or x2d.shape[0] > _LORA_STREAM_MAX_T:
         return None
     dev = x2d.get_device()
     side = _lora_side_streams.get(dev)
@@ -4040,7 +4031,7 @@ class _FusedSharedLoraN(torch.autograd.Function):
         shape = x.shape
         x2d = _as_2d_rows(x, shape[-1])
         ranks = tuple(a.shape[0] for a in a_list)
-        side = _get_lora_side_stream(x2d) if (n > 0 and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0") else None
+        side = _get_lora_side_stream(x2d) if n > 0 else None
         if side is not None:
             main = torch.cuda.current_stream(x2d.device)
             side.wait_stream(main)
@@ -4087,7 +4078,7 @@ class _FusedSharedLoraN(torch.autograd.Function):
         da_list: list[torch.Tensor | None] = [None] * n
         db_list: list[torch.Tensor | None] = [None] * n
         active = [(i, _as_2d_rows(dys[i], ws[i].shape[0])) for i in range(n) if dys[i] is not None]
-        side = _get_lora_side_stream(x2d) if (need_x and active and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0") else None
+        side = _get_lora_side_stream(x2d) if (need_x and active) else None
         dh_x_list: list[torch.Tensor] = []
         a_x_list: list[torch.Tensor] = []
         dh_a_list: list[torch.Tensor] = []
@@ -4210,11 +4201,7 @@ class _FusedSharedLoraPacked(torch.autograd.Function):
         b_list = ab_tensors[n_lora : 2 * n_lora]
         shape = x.shape
         x2d = _as_2d_rows(x, shape[-1])
-        side = (
-            _get_lora_side_stream(x2d)
-            if (n_lora > 0 and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0")
-            else None
-        )
+        side = _get_lora_side_stream(x2d) if n_lora > 0 else None
         if side is not None:
             main = torch.cuda.current_stream(x2d.device)
             side.wait_stream(main)
@@ -4306,11 +4293,7 @@ class _FusedSharedLoraPacked(torch.autograd.Function):
                 return dh_x[0], a_x[0]
             return None, None
 
-        side = (
-            _get_lora_side_stream(x2d)
-            if (need_x and active_lora and os.environ.get("HALO_LORA_PACKED_STREAM", "1") != "0")
-            else None
-        )
+        side = _get_lora_side_stream(x2d) if (need_x and active_lora) else None
         if side is not None:
             main = torch.cuda.current_stream(x2d.device)
             side.wait_stream(main)
@@ -4809,7 +4792,7 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
         w_c = weight if weight.is_contiguous() else weight.contiguous()
         e_pad = triton.next_power_of_2(n_experts)
         if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
-            use_fast_router = os.environ.get("HALO_ROUTER_BF16X3", "1") != "0" and hidden % 256 == 0
+            use_fast_router = hidden % 256 == 0
             if use_fast_router and x_c.dtype == torch.bfloat16 and w_c.dtype == torch.bfloat16:
                 block_m = 32 if n_rows <= 1024 else 64
                 split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 6144 and hidden % 192 == 0) else 1)

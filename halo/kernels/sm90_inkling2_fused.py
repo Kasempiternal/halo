@@ -18,6 +18,8 @@ from typing import Any
 import torch
 from torch.utils.cpp_extension import load as _load_cpp_extension
 
+from halo.env import env_flag
+
 logger = logging.getLogger(__name__)
 
 _CU_PATH = Path(__file__).with_name("sm90_inkling2_fused.cu")
@@ -28,10 +30,8 @@ _DEFAULT_SAVE_FM_MAX_TOKENS = 6144
 
 
 def _save_fm_enabled(n_rows: int) -> bool:
-    if os.environ.get("HALO_SAVE_MSG_FM", "1") == "0":
-        return False
-    limit = int(os.environ.get("HALO_SAVE_MSG_FM_MAX_TOK", str(_DEFAULT_SAVE_FM_MAX_TOKENS)))
-    return n_rows <= limit
+    return n_rows <= _DEFAULT_SAVE_FM_MAX_TOKENS
+
 
 _load_lock = threading.Lock()
 _ext: Any = None
@@ -41,10 +41,10 @@ _w_pack_cache: dict[tuple[int, ...], tuple[tuple[weakref.ref[torch.Tensor], ...]
 
 def get_fused_ext() -> Any:
     global _ext, _load_failed
+    if _load_failed or not env_flag("HALO_SM90_INKLING2_FUSED", True) or torch.are_deterministic_algorithms_enabled():
+        return None
     if _ext is not None:
         return _ext
-    if _load_failed or os.environ.get("HALO_SM90_INKLING2_FUSED", "1") == "0":
-        return None
     if not torch.cuda.is_available():
         return None
     if torch.cuda.is_current_stream_capturing():
@@ -117,7 +117,7 @@ def _aligned16(t: torch.Tensor) -> bool:
 
 
 def can_use_cuda_bar_2304(xs: tuple[torch.Tensor, ...], query: torch.Tensor) -> bool:
-    if _load_failed or os.environ.get("HALO_SM90_INKLING2_FUSED", "1") == "0":
+    if _load_failed or not env_flag("HALO_SM90_INKLING2_FUSED", True) or torch.are_deterministic_algorithms_enabled():
         return False
     k, q = len(xs), query.shape[0]
     if not (1 <= k <= 5 and 1 <= q <= 4):
@@ -227,7 +227,7 @@ class _MessagePassBegin(torch.autograd.Function):
             q_bf = q_all if q_all.dtype == torch.bfloat16 else q_all.to(torch.bfloat16)
             scores = torch.mm(u_bf16.view(k * t, _HIDDEN), q_bf.t()).float().view(k, t, g_cnt)
             pu = torch.mm(u_bf16.view(k * t, _HIDDEN), w_dm_all.t()).view(k, t, g_cnt, _RANK)
-        u_mix = u_bf16 if os.environ.get("HALO_ZEROM_UBF16", "0") == "1" else u_f32
+        u_mix = u_f32
         del u_bf16
         c_all, rstd_m_all = ext.msg_softmax_rstdm(scores, gram, _INV_SQRT_H, float(gate_eps))
         del scores
@@ -503,9 +503,7 @@ def can_hoist_message_pass(
     prev_blocks: tuple[torch.Tensor, ...],
     prev_hidden: torch.Tensor | None,
 ) -> bool:
-    if _load_failed or os.environ.get("HALO_SM90_INKLING2_FUSED", "1") == "0":
-        return False
-    if os.environ.get("HALO_HOIST_MSG_PASS", "1") == "0":
+    if _load_failed or not env_flag("HALO_SM90_INKLING2_FUSED", True) or torch.are_deterministic_algorithms_enabled():
         return False
     if msg_mod is None or prev_hidden is None or not prev_hidden.is_cuda:
         return False

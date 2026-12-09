@@ -18,6 +18,8 @@ from typing import Any
 import torch
 from torch.utils.cpp_extension import load as _load_cpp_extension
 
+from halo.env import env_flag
+
 logger = logging.getLogger(__name__)
 
 _CU_PATH = Path(__file__).with_name("sm90_inkling2_fa3.cu")
@@ -45,10 +47,10 @@ def is_hopper_device(device: torch.device | None = None) -> bool:
 
 def get_fa3_ext() -> Any:
     global _ext, _load_failed
+    if _load_failed or not env_flag("HALO_SM90_INKLING2_FA3", True) or torch.are_deterministic_algorithms_enabled():
+        return None
     if _ext is not None:
         return _ext
-    if _load_failed or os.environ.get("HALO_SM90_INKLING2_FA3", "1") == "0":
-        return None
     with _load_lock:
         if _ext is not None:
             return _ext
@@ -133,7 +135,7 @@ def supports_sm90_fa3_rel_attn(
     rp: torch.Tensor,
     sinks: torch.Tensor,
 ) -> bool:
-    if _load_failed or os.environ.get("HALO_SM90_INKLING2_FA3", "1") == "0":
+    if _load_failed or not env_flag("HALO_SM90_INKLING2_FA3", True) or torch.are_deterministic_algorithms_enabled():
         return False
     if not (q.is_cuda and q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16):
         return False

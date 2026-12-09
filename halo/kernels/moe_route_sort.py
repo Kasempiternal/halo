@@ -3,8 +3,6 @@ the dispatch's host-side receive counts or, at ``ep_size`` 1, by every slot; off
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn.functional as F
 import triton
@@ -151,7 +149,6 @@ class _CountingSort(torch.autograd.Function):
             and experts.is_cuda
             and experts.dtype in (torch.int64, torch.int32)
             and weights.element_size() in (2, 4)
-            and os.environ.get("HALO_CUDA_MOE_SORT", "1") != "0"
         ):
             ext = _get_ink2_fused_ext()
             if ext is not None:

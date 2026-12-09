@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.utils.cpp_extension import load as _load_cpp_extension
 
+from halo.env import env_flag
+
 if TYPE_CHECKING:
     from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 
@@ -75,11 +77,15 @@ def _bank_shape_eligible(bank: FrozenExpertBank) -> bool:
     return True
 
 
-def _get_ext() -> Any:
+def _get_ext(*, ignore_env: bool = False) -> Any:
     global _ext, _load_failed
+    if not ignore_env and (
+        not env_flag("HALO_SM90_LOWP_GROUPED_MM", True) or torch.are_deterministic_algorithms_enabled()
+    ):
+        return None
     if _ext is not None:
         return _ext
-    if _load_failed or os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") == "0":
+    if _load_failed:
         return None
     with _load_lock:
         if _ext is not None:
@@ -150,8 +156,6 @@ def prepack_sm90_bank(bank: FrozenExpertBank) -> bool:
 
 
 def _get_nvfp4_scales_bf16(ext: Any, scales: torch.Tensor, m_tot: int) -> torch.Tensor | None:
-    if os.environ.get("HALO_SM90_LOWP_SBF16", "1") == "0":
-        return None
     if m_tot > _SBF16_MAX_M_TOT:
         if _s_bf16_cache and not torch.cuda.is_current_stream_capturing():
             _s_bf16_cache.clear()
@@ -183,7 +187,7 @@ def _evict_fwd_contig(m_tot: int) -> None:
 def _get_fwd_contig(
     ext: Any, data: torch.Tensor, scales: torch.Tensor, tm: int, m_tot: int, *, is_nvfp4: bool, max_m_tot: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if os.environ.get("HALO_SM90_LOWP_WFWD", "1") == "0" or tm not in (192, 256):
+    if tm not in (192, 256):
         return None
     if (data.shape[1] % tm) != 0 or m_tot > max_m_tot:
         return None
@@ -209,26 +213,167 @@ def _get_fwd_contig(
     return wf, sf
 
 
+def _pack_sm90_tensors_torch(
+    w_raw: torch.Tensor, s_raw: torch.Tensor, quant_format: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch bit-exact reference matching ``repack_{nvfp4,mxfp8}_kernel<IS_UNPACK=false>``."""
+    e_dim, n_dim = int(w_raw.shape[0]), int(w_raw.shape[1])
+    nb = n_dim // 64
+    if quant_format == "nvfp4":
+        k_dim = int(w_raw.shape[2]) * 2
+        kb = k_dim // 64
+        w_v = w_raw.contiguous().view(e_dim, nb, 4, 2, 8, kb, 4, 2, 4).permute(0, 1, 5, 2, 6, 4, 8, 3, 7).to(torch.int32)
+        b0 = w_v[..., 0, 0]
+        b2 = w_v[..., 0, 1]
+        b1 = w_v[..., 1, 0]
+        b3 = w_v[..., 1, 1]
+
+        def _pack4(n0: torch.Tensor, n2: torch.Tensor, n1: torch.Tensor, n3: torch.Tensor) -> torch.Tensor:
+            return (
+                (n0 & 7)
+                | ((n2 & 7) << 3)
+                | ((n1 & 7) << 6)
+                | ((n3 & 7) << 9)
+                | ((n2 >> 3) << 12)
+                | ((n0 >> 3) << 13)
+                | ((n3 >> 3) << 14)
+                | ((n1 >> 3) << 15)
+            )
+
+        lo = _pack4(b0 & 0xF, b2 & 0xF, b1 & 0xF, b3 & 0xF)
+        hi = _pack4((b0 >> 4) & 0xF, (b2 >> 4) & 0xF, (b1 >> 4) & 0xF, (b3 >> 4) & 0xF)
+        packed_u32 = (lo | (hi << 16)).contiguous()
+        w_pack = packed_u32.view(torch.uint8).reshape(w_raw.shape)
+        s_u8 = s_raw.view(torch.uint8).contiguous()
+        s_pack = (
+            s_u8.view(e_dim, nb, 4, 2, 8, kb, 4)
+            .permute(0, 1, 5, 2, 4, 6, 3)
+            .contiguous()
+            .view(s_raw.dtype)
+            .reshape(s_raw.shape)
+        )
+        return w_pack, s_pack
+
+    k_dim = int(w_raw.shape[2])
+    kb = k_dim // 64
+    w_u8 = w_raw.view(torch.uint8).contiguous()
+    w_pack = (
+        w_u8.view(e_dim, nb, 4, 2, 8, kb, 4, 2, 4, 2)
+        .permute(0, 1, 5, 2, 6, 4, 8, 7, 3, 9)
+        .contiguous()
+        .view(w_raw.dtype)
+        .reshape(w_raw.shape)
+    )
+    s_u8 = s_raw.view(torch.uint8).contiguous()
+    s_pack = (
+        s_u8.view(e_dim, nb, 4, 2, 8, kb, 2)
+        .permute(0, 1, 5, 2, 4, 6, 3)
+        .contiguous()
+        .view(s_raw.dtype)
+        .reshape(s_raw.shape)
+    )
+    return w_pack, s_pack
+
+
+def _unpack_sm90_tensors_torch(
+    w_pack: torch.Tensor, s_pack: torch.Tensor, quant_format: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch bit-exact inverse of ``repack_{nvfp4,mxfp8}_kernel`` (works on CPU & non-Hopper GPUs)."""
+    e_dim, n_dim = int(w_pack.shape[0]), int(w_pack.shape[1])
+    nb = n_dim // 64
+    if quant_format == "nvfp4":
+        k_dim = int(w_pack.shape[2]) * 2
+        kb = k_dim // 64
+        p = w_pack.contiguous().view(torch.int32).view(e_dim, nb, kb, 4, 4, 8, 4)
+        lo = p & 0xFFFF
+        hi = (p >> 16) & 0xFFFF
+
+        def _unpack4(half: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            n0 = (half & 7) | (((half >> 13) & 1) << 3)
+            n2 = ((half >> 3) & 7) | (((half >> 12) & 1) << 3)
+            n1 = ((half >> 6) & 7) | (((half >> 15) & 1) << 3)
+            n3 = ((half >> 9) & 7) | (((half >> 14) & 1) << 3)
+            return n0, n2, n1, n3
+
+        l0, l2, l1, l3 = _unpack4(lo)
+        h0, h2, h1, h3 = _unpack4(hi)
+        b0 = (l0 | (h0 << 4)).to(torch.uint8)
+        b2 = (l2 | (h2 << 4)).to(torch.uint8)
+        b1 = (l1 | (h1 << 4)).to(torch.uint8)
+        b3 = (l3 | (h3 << 4)).to(torch.uint8)
+        row0 = torch.stack((b0, b2), dim=-2)
+        row8 = torch.stack((b1, b3), dim=-2)
+        w_raw = (
+            torch.stack((row0, row8), dim=5)
+            .permute(0, 1, 3, 5, 6, 2, 4, 7, 8)
+            .contiguous()
+            .reshape(w_pack.shape)
+        )
+        s_u8 = s_pack.view(torch.uint8).contiguous()
+        s_raw = (
+            s_u8.view(e_dim, nb, kb, 4, 8, 4, 2)
+            .permute(0, 1, 3, 6, 4, 2, 5)
+            .contiguous()
+            .view(s_pack.dtype)
+            .reshape(s_pack.shape)
+        )
+        return w_raw, s_raw
+
+    k_dim = int(w_pack.shape[2])
+    kb = k_dim // 64
+    w_u8 = w_pack.view(torch.uint8).contiguous()
+    w_raw = (
+        w_u8.view(e_dim, nb, kb, 4, 4, 8, 4, 2, 2, 2)
+        .permute(0, 1, 3, 8, 5, 2, 4, 7, 6, 9)
+        .contiguous()
+        .view(w_pack.dtype)
+        .reshape(w_pack.shape)
+    )
+    s_u8 = s_pack.view(torch.uint8).contiguous()
+    s_raw = (
+        s_u8.view(e_dim, nb, kb, 4, 8, 2, 2)
+        .permute(0, 1, 3, 6, 4, 2, 5)
+        .contiguous()
+        .view(s_pack.dtype)
+        .reshape(s_pack.shape)
+    )
+    return w_raw, s_raw
+
+
+def unpack_sm90_bank_in_place(bank: FrozenExpertBank) -> None:
+    """Restore a prepacked ``FrozenExpertBank`` back to original row-major release layout in place."""
+    w_raw, s_raw = unpack_sm90_bank_slice(bank, 0, bank.num_experts)
+    bank.data.copy_(w_raw)
+    bank.scales.copy_(s_raw)
+    _s_bf16_cache.pop(bank.scales.data_ptr(), None)
+    w_ptr = bank.data.data_ptr()
+    for k in [k for k in _w_fwd_cache if k[0] == w_ptr]:
+        _w_fwd_cache.pop(k, None)
+    if hasattr(bank.data, "_halo_sm90_layout"):
+        delattr(bank.data, "_halo_sm90_layout")
+
+
 def unpack_sm90_bank_slice(
     bank: FrozenExpertBank, start: int, end: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return unpacked ``(data[start:end], scales[start:end])`` in original row-major release layout."""
-    ext = _get_ext()
-    if ext is None:
-        raise RuntimeError("SM90 grouped GEMM extension unavailable to unpack a prepacked bank")
     is_nvfp4 = bank.quant_format == "nvfp4"
     w_sl = bank.data[start:end].contiguous()
     s_sl = bank.scales[start:end].contiguous()
-    w_u8 = w_sl if is_nvfp4 else w_sl.view(torch.uint8)
-    s_u8 = s_sl.view(torch.uint8) if is_nvfp4 else s_sl
-    w_raw, s_raw = ext.repack_bank(w_u8, s_u8, is_nvfp4, True)
-    return w_raw.view(bank.data.dtype), s_raw.view(bank.scales.dtype)
+    if w_sl.is_cuda and is_hopper_device(w_sl.device):
+        ext = _get_ext(ignore_env=True)
+        if ext is not None:
+            w_u8 = w_sl if is_nvfp4 else w_sl.view(torch.uint8)
+            s_u8 = s_sl.view(torch.uint8) if is_nvfp4 else s_sl
+            w_raw, s_raw = ext.repack_bank(w_u8, s_u8, is_nvfp4, True)
+            return w_raw.view(bank.data.dtype), s_raw.view(bank.scales.dtype)
+    return _unpack_sm90_tensors_torch(w_sl, s_sl, bank.quant_format)
 
 
 def supports_sm90_lowp_grouped_mm(
     mat: torch.Tensor, bank: FrozenExpertBank, offs: torch.Tensor | None
 ) -> bool:
-    if _load_failed or os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") == "0":
+    if _load_failed or not env_flag("HALO_SM90_LOWP_GROUPED_MM", True) or torch.are_deterministic_algorithms_enabled():
         return False
     if offs is None or not mat.is_cuda or mat.dtype != torch.bfloat16 or mat.ndim != 2:
         return False
@@ -299,7 +444,6 @@ def _gather_bf16_rows(mat: torch.Tensor, gather_idx: torch.Tensor) -> torch.Tens
         and mat.is_contiguous()
         and (mat.data_ptr() & 15) == 0
         and gather_idx.dtype in (torch.int64, torch.int32)
-        and os.environ.get("HALO_CUDA_GATHER_CS", "1") != "0"
     ):
         from halo.kernels.sm90_inkling2_fused import get_fused_ext  # noqa: PLC0415
 
@@ -335,12 +479,7 @@ def sm90_lowp_grouped_mm(
     _evict_fwd_contig(m_tot)
     m_avg = m_tot / max(1, bank.num_experts)
     max_wfwd = (65536 if k_in < 2304 else 49152) if is_nvfp4 else 16384
-    wfwd_ok = (
-        (s_bf16 is not None or not is_nvfp4)
-        and not is_dgrad
-        and m_tot <= max_wfwd
-        and os.environ.get("HALO_SM90_LOWP_WFWD", "1") != "0"
-    )
+    wfwd_ok = (s_bf16 is not None or not is_nvfp4) and not is_dgrad and m_tot <= max_wfwd
     cfg = _select_cfg(
         m_tot, bank.num_experts, m_out, is_dgrad=is_dgrad, is_nvfp4=is_nvfp4, k_in=k_in, wfwd_ok=wfwd_ok
     )
@@ -369,6 +508,10 @@ def sm90_lowp_grouped_mm(
 
 def warm_sm90_lowp_grouped_mm(device: torch.device | None = None) -> bool:
     """Trigger JIT build/load of the SM90 grouped GEMM module once at model load (outside CUDAGraph capture)."""
-    if os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") == "0" or not is_hopper_device(device):
+    if (
+        not env_flag("HALO_SM90_LOWP_GROUPED_MM", True)
+        or torch.are_deterministic_algorithms_enabled()
+        or not is_hopper_device(device)
+    ):
         return False
     return _get_ext() is not None

@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -338,15 +339,15 @@ def load_model_and_tokenizer(
     # would train on fresh random weights. A Path-A resume draws, and the trainer restores the checkpoint over it.
     # Either way the run stays a from-scratch run for its GptOss sinks.
     # Auto-enable native EP=1 frozen NVFP4/MXFP8 expert banks on Hopper (SM90) where our fused TMA+WGMMA kernel
-    # beats/matches bf16 grouped_mm while saving ~33 GiB HBM (eliminating activation recompute). Override via env.
-    _auto_frozen_env = os.environ.get("HALO_AUTO_FROZEN_EP1_EXPERTS")
+    # beats/matches bf16 grouped_mm while saving ~33 GiB HBM. Override via HALO_AUTO_FROZEN_EP1_EXPERTS.
     _auto_frozen_default = (
         torch.cuda.is_available()
         and torch.cuda.get_device_capability() == (9, 0)
-        and os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") != "0"
+        and env_flag("HALO_SM90_LOWP_GROUPED_MM", True)
+        and not torch.are_deterministic_algorithms_enabled()
     )
     auto_frozen_experts = (
-        (_auto_frozen_default if _auto_frozen_env is None else _auto_frozen_env == "1")
+        env_flag("HALO_AUTO_FROZEN_EP1_EXPERTS", _auto_frozen_default)
         and wraps_in_peft_model(model_config)
         and context.parallelism_config.expert_lora is None
         and not getattr(model_config, "lora_modules_to_save", None)

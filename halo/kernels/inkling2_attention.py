@@ -5,7 +5,6 @@ fused query-conditioned sinks inside the softmax normalizer, packed-document and
 
 from __future__ import annotations
 
-import os
 import weakref
 
 import torch
@@ -942,9 +941,6 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
 
 def _q_chunk_len(batch: int, seq_len: int, num_heads: int, extent: int, elem_bytes: int) -> int:
-    override = os.environ.get("HALO_INKLING2_ATTN_Q_CHUNK")
-    if override:
-        return min(seq_len, max(64, int(override)))
     per_pos = max(1, batch * num_heads * extent * elem_bytes)
     max_q = max(64, (_REL_BIAS_BUDGET_BYTES // per_pos // 64) * 64)
     return min(seq_len, max_q)

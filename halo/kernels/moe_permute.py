@@ -3,8 +3,6 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -118,20 +116,6 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    if (
-        hidden == 2304
-        and top_k == 8
-        and src.dtype == torch.bfloat16
-        and inv_map.dtype == torch.int64
-        and (weight is None or weight.dtype == torch.bfloat16)
-        and (src.data_ptr() & 15) == 0
-        and os.environ.get("HALO_CUDA_GATHER_REDUCE", "0") == "1"
-    ):
-        ext = _get_ink2_fused_ext()
-        if ext is not None:
-            return ext.gather_reduce_2304_k8(
-                src, inv_map.contiguous(), weight.contiguous() if weight is not None else None
-            )
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
@@ -178,12 +162,10 @@ class MoEGatherPermute(torch.autograd.Function):
             and sorted_token_idx.is_cuda
             and sorted_token_idx.ndim == 1
             and sorted_token_idx.dtype in (torch.int64, torch.int32)
-            and os.environ.get("HALO_CUDA_GATHER_CS", "1") != "0"
         ):
             ext = _get_ink2_fused_ext()
             if ext is not None:
-                fn = ext.gather_2304_bf16_l2 if os.environ.get("HALO_CUDA_GATHER_L2", "0") == "1" else ext.gather_2304_bf16_cs
-                return fn(tokens, sorted_token_idx.contiguous())
+                return ext.gather_2304_bf16_cs(tokens, sorted_token_idx.contiguous())
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
