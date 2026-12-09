@@ -1,7 +1,8 @@
-"""Lazy JIT loader & dispatcher for Hopper (SM90a) fused NVFP4 (W4A16) and MXFP8 (W8A16) grouped GEMMs.
+"""Lazy JIT loader & dispatcher for Hopper (SM90a) unified RS-WGMMA NVFP4 (W4A16) and MXFP8 (W8A16) grouped GEMMs.
 
-Compiles strictly into ``TORCH_EXTENSIONS_DIR`` (or ``$TMPDIR``), never modifying ``site-packages``. Falls back
-cleanly to ``dequantize_linear() + F.grouped_mm`` on non-Hopper GPUs, CPU, or if compilation is unavailable."""
+Compiles strictly into ``TORCH_EXTENSIONS_DIR`` (or ``$TMPDIR``), never modifying ``site-packages``. Prepacks
+registered bank tensors in-place while preserving exact 3D ``[E, N, K/2|K]`` and ``[E, N, K/16|K/32]`` views and
+providing a bijective inverse unpack for ``dequantize_linear`` fallbacks."""
 
 from __future__ import annotations
 
@@ -23,11 +24,11 @@ logger = logging.getLogger(__name__)
 
 _CU_PATH = Path(__file__).with_name("sm90_lowp_grouped_mm.cu")
 _MAX_EXPERTS = 256
+_SM90_LAYOUT_TAG = "sm90_rs_v1"
+
 _load_lock = threading.Lock()
 _ext: Any = None
 _load_failed = False
-
-
 _hopper_cache: dict[int, bool] = {}
 
 
@@ -41,6 +42,30 @@ def is_hopper_device(device: torch.device | None = None) -> bool:
     ok = torch.cuda.get_device_capability(idx) == (9, 0)
     _hopper_cache[idx] = ok
     return ok
+
+
+def is_sm90_prepacked(bank: FrozenExpertBank) -> bool:
+    return getattr(bank.data, "_halo_sm90_layout", None) == _SM90_LAYOUT_TAG
+
+
+def _bank_shape_eligible(bank: FrozenExpertBank) -> bool:
+    if not (bank.data.is_cuda and bank.scales.is_cuda):
+        return False
+    if bank.quant_format not in ("nvfp4", "mxfp8"):
+        return False
+    if bank.num_experts <= 0 or bank.num_experts > _MAX_EXPERTS:
+        return False
+    if bank.out_features % 128 != 0 or bank.in_features % 128 != 0:
+        return False
+    if not (bank.data.is_contiguous() and bank.scales.is_contiguous()):
+        return False
+    if (bank.data.data_ptr() & 15) != 0 or (bank.scales.data_ptr() & 15) != 0:
+        return False
+    if bank.quant_format == "nvfp4":
+        gs = bank.global_scale
+        if gs is None or gs.ndim != 1 or gs.dtype != torch.float32 or not gs.is_contiguous():
+            return False
+    return True
 
 
 def _get_ext() -> Any:
@@ -93,50 +118,70 @@ def _get_ext() -> Any:
         return _ext
 
 
+def prepack_sm90_bank(bank: FrozenExpertBank) -> bool:
+    """In-place bijective repack of ``bank.data`` and ``bank.scales`` into ``sm90_rs_v1`` (exact 3D shapes kept)."""
+    if is_sm90_prepacked(bank):
+        return True
+    if not _bank_shape_eligible(bank) or not is_hopper_device(bank.data.device):
+        return False
+    ext = _get_ext()
+    if ext is None:
+        return False
+    is_nvfp4 = bank.quant_format == "nvfp4"
+    w_u8 = bank.data if is_nvfp4 else bank.data.view(torch.uint8)
+    s_u8 = bank.scales.view(torch.uint8) if is_nvfp4 else bank.scales
+    w_pack, s_pack = ext.repack_bank(w_u8, s_u8, is_nvfp4, False)
+    w_u8.copy_(w_pack)
+    s_u8.copy_(s_pack)
+    del w_pack, s_pack
+    bank.data._halo_sm90_layout = _SM90_LAYOUT_TAG  # type: ignore[attr-defined]
+    return True
+
+
+def unpack_sm90_bank_slice(
+    bank: FrozenExpertBank, start: int, end: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return unpacked ``(data[start:end], scales[start:end])`` in original row-major release layout."""
+    ext = _get_ext()
+    if ext is None:
+        raise RuntimeError("SM90 grouped GEMM extension unavailable to unpack a prepacked bank")
+    is_nvfp4 = bank.quant_format == "nvfp4"
+    w_sl = bank.data[start:end].contiguous()
+    s_sl = bank.scales[start:end].contiguous()
+    w_u8 = w_sl if is_nvfp4 else w_sl.view(torch.uint8)
+    s_u8 = s_sl.view(torch.uint8) if is_nvfp4 else s_sl
+    w_raw, s_raw = ext.repack_bank(w_u8, s_u8, is_nvfp4, True)
+    return w_raw.view(bank.data.dtype), s_raw.view(bank.scales.dtype)
+
+
 def supports_sm90_lowp_grouped_mm(
     mat: torch.Tensor, bank: FrozenExpertBank, offs: torch.Tensor | None
 ) -> bool:
     if _load_failed or os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") == "0":
         return False
-    if offs is None or not (mat.is_cuda and bank.data.is_cuda and bank.scales.is_cuda):
+    if offs is None or not mat.is_cuda or mat.dtype != torch.bfloat16 or mat.ndim != 2:
         return False
-    if mat.dtype != torch.bfloat16 or mat.ndim != 2:
+    if not _bank_shape_eligible(bank) or not is_hopper_device(mat.device):
         return False
-    if bank.quant_format not in ("nvfp4", "mxfp8"):
-        return False
-    if bank.num_experts <= 0 or bank.num_experts > _MAX_EXPERTS:
-        return False
-    if bank.out_features % 128 != 0 or bank.in_features % 128 != 0:
-        return False
-    if not (bank.data.is_contiguous() and bank.scales.is_contiguous()):
-        return False
-    if (bank.data.data_ptr() & 15) != 0:
-        return False
-    if bank.quant_format == "nvfp4":
-        gs = bank.global_scale
-        if gs is None or gs.ndim != 1 or gs.dtype != torch.float32 or not gs.is_contiguous():
+    if not is_sm90_prepacked(bank):
+        if torch.cuda.is_current_stream_capturing():
             return False
-    return is_hopper_device(mat.device)
+        if not prepack_sm90_bank(bank):
+            return False
+    return True
 
 
-def _select_cfg_id(
-    m_tot: int, num_experts: int, out_dim: int, *, is_nvfp4: bool, is_dgrad: bool
-) -> int:
-    # Configs: 0=64x64x2cta, 1=128x64, 2=128x128, 3=128x192, 4=128x256.
-    # Tuned for real skewed MoE routing (std ~ 0.45 * m_avg) so hot experts avoid spilling into an extra tile:
-    #   m_avg=64  -> 128x128 (1.22x FWD / 1.09x DGRAD vs bf16, beats 128x64 by 16-18%)
-    #   m_avg=128 -> 128x192 (1.19x FWD / 1.16x DGRAD vs bf16, beats 128x128 by 9-12%)
-    #   m_avg=256 -> 128x256 FWD, 128x192 DGRAD
-    #   m_avg>=384 -> 128x256 (avoids 3-tile split on 385..512-token experts)
-    del out_dim, is_nvfp4
+def _select_tn_max(m_tot: int, num_experts: int, *, is_dgrad: bool) -> int:
+    # Each launch uses 2-way pipelined native variable TN: {64,128} ST=8, {96,192} ST=6, or {128,256} ST=5.
+    # DGRAD favors ST=6 (192) on medium/large skewed batches; FWD favors 256 past ~180 tokens/expert.
     m_avg = m_tot / max(1, num_experts)
-    if m_avg <= 85.0:
-        return 2
-    if m_avg <= 170.0:
-        return 3
-    if m_avg <= 300.0:
-        return 3 if is_dgrad else 4
-    return 4
+    if m_avg <= 90.0:
+        return 128
+    if is_dgrad:
+        return 192
+    if m_avg <= 180.0:
+        return 192
+    return 256
 
 
 def sm90_lowp_grouped_mm(
@@ -145,23 +190,24 @@ def sm90_lowp_grouped_mm(
     *,
     offs: torch.Tensor,
     is_dgrad: bool,
+    gather_idx: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Run the fused SM90 TMA+WGMMA grouped GEMM, or return ``None`` if unavailable (caller falls back)."""
+    """Run the fused SM90 v7 RS-WGMMA grouped GEMM (materializing ``gather_idx`` via fast index_select for TMA 2D)."""
     ext = _get_ext()
     if ext is None:
         return None
+    if gather_idx is not None:
+        mat = mat.index_select(0, gather_idx)
     x_c = mat if (mat.is_contiguous() and (mat.data_ptr() & 15) == 0) else mat.contiguous()
     if (x_c.data_ptr() & 15) != 0:
         return None
     offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
-    is_nvfp4 = bank.quant_format == "nvfp4"
-    out_dim = bank.in_features if is_dgrad else bank.out_features
-    cfg_id = _select_cfg_id(x_c.shape[0], bank.num_experts, out_dim, is_nvfp4=is_nvfp4, is_dgrad=is_dgrad)
-    if is_nvfp4:
-        return ext.nvfp4_grouped_mm(
-            x_c, bank.data, bank.scales.view(torch.uint8), bank.global_scale, offs_i32, is_dgrad, cfg_id
+    tn_max = _select_tn_max(x_c.shape[0], bank.num_experts, is_dgrad=is_dgrad)
+    if bank.quant_format == "nvfp4":
+        return ext.nvfp4_grouped_mm_v7(
+            x_c, None, bank.data, bank.scales.view(torch.uint8), bank.global_scale, offs_i32, is_dgrad, tn_max
         )
-    return ext.mxfp8_grouped_mm(x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, is_dgrad, cfg_id)
+    return ext.mxfp8_grouped_mm_v7(x_c, None, bank.data.view(torch.uint8), bank.scales, offs_i32, is_dgrad, tn_max)
 
 
 def warm_sm90_lowp_grouped_mm(device: torch.device | None = None) -> bool:

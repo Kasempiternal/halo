@@ -5,11 +5,14 @@ fused query-conditioned sinks inside the softmax normalizer, packed-document and
 
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
 import triton
 import triton.language as tl
+
+from halo.kernels.sm90_inkling2_fa3 import get_fa3_ext, get_rp_core_padded, supports_sm90_fa3_rel_attn
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 # Cap transient [B, q_chunk, H, extent] relative bias buffer at ~384 MiB (or L2-tuned below).
@@ -939,6 +942,9 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
 
 def _q_chunk_len(batch: int, seq_len: int, num_heads: int, extent: int, elem_bytes: int) -> int:
+    override = os.environ.get("HALO_INKLING2_ATTN_Q_CHUNK")
+    if override:
+        return min(seq_len, max(64, int(override)))
     per_pos = max(1, batch * num_heads * extent * elem_bytes)
     max_q = max(64, (_REL_BIAS_BUDGET_BYTES // per_pos // 64) * 64)
     return min(seq_len, max_q)
@@ -1040,6 +1046,41 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
 
         out = torch.empty((batch, seq_len, num_heads, head_dim), device=q.device, dtype=q.dtype)
         lse = torch.empty((batch, num_heads, seq_len), device=q.device, dtype=torch.float32)
+
+        use_fa3 = False
+        if supports_sm90_fa3_rel_attn(q_c, k_c, v_c, rs_c, rp_c, sinks):
+            fa3_ext = get_fa3_ext()
+            if fa3_ext is not None:
+                rp_core = get_rp_core_padded(rp_c)
+                fk_opt = fk_c if has_first else None
+                vk_opt = vk_c if has_pad else None
+                fa3_ext.fa3_fwd(
+                    q_c, k_c, v_c, rs_c, rp_core, sinks_3d, fk_opt, vk_opt, out, lse,
+                    float(scaling), extent, win_val, is_sliding,
+                )
+                use_fa3 = True
+                ctx.save_for_backward(
+                    q_c,
+                    k_c,
+                    v_c,
+                    rs_c,
+                    rp_core,
+                    sinks_3d,
+                    out,
+                    lse,
+                    fk_opt,
+                    doc_end.contiguous() if doc_end is not None else None,
+                    vk_opt,
+                )
+                ctx.sinks_shape = sinks.shape
+                ctx.sinks_is_bsh = sinks_is_bsh
+                ctx.sinks_strides = (ssb, ssh, sss)
+                ctx.scaling = float(scaling)
+                ctx.sliding_window = sliding_window
+                ctx.q_chunk = seq_len
+                ctx.use_fa3 = True
+                ctx.extent = extent
+                return out
 
         q_chunk = _q_chunk_len(batch, seq_len, num_heads, extent, rs_c.element_size())
         # Flat 1D backing keeps rb_view contiguous even when batch > 1 and ql < q_chunk (last tail chunk).
@@ -1180,6 +1221,8 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         ctx.scaling = float(scaling)
         ctx.sliding_window = sliding_window
         ctx.q_chunk = q_chunk
+        ctx.use_fa3 = use_fa3
+        ctx.extent = extent
         return out
 
     @staticmethod
@@ -1188,7 +1231,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         batch, num_heads, seq_len, head_dim = q_c.shape
         num_kv_heads = k_c.shape[1]
         group_size = num_heads // num_kv_heads
-        d_rel, extent = rp_c.shape
+        d_rel, extent = (16, ctx.extent) if ctx.use_fa3 else rp_c.shape
         do_c = dout if dout.is_contiguous() else dout.contiguous()
 
         need_q, need_k, need_v, need_rs, need_rp, need_sink = ctx.needs_input_grad[:6]
@@ -1239,6 +1282,37 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
             num_warps=4,
         )
 
+        if ctx.use_fa3:
+            fa3_ext = get_fa3_ext()
+            extent_fa3 = ctx.extent
+            dk = torch.empty_like(k_c) if (need_k or need_v) else None
+            dv = torch.empty_like(v_c) if (need_k or need_v) else None
+            if need_k or need_v:
+                fa3_ext.fa3_bwd_dkv(
+                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, de_c, vk_c, dk, dv,
+                    ctx.scaling, extent_fa3, win_val, is_sliding,
+                )
+            dq = torch.empty_like(q_c) if (need_q or need_rs) else None
+            drs = torch.empty_like(rs_c) if need_rs else None
+            if need_q or need_rs:
+                fa3_ext.fa3_bwd_dq_drs(
+                    q_c, k_c, v_c, do_c, rs_c, rp_c, lse, delta, fk_c, vk_c, dq, drs,
+                    ctx.scaling, extent_fa3, win_val, is_sliding,
+                )
+            return (
+                dq if need_q else None,
+                dk if need_k else None,
+                dv if need_v else None,
+                drs,
+                None,
+                dsinks_3d.view(ctx.sinks_shape) if need_sink else None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
         q_chunk = ctx.q_chunk
         multi_chunk = q_chunk < seq_len
         dq = torch.empty_like(q_c) if (need_q or need_dbias) else None
@@ -1273,7 +1347,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         vk_arg = vk_c if has_pad else q_c
         if use_skew and extent >= 128 and head_dim == 128:
             if is_sliding:
-                bm_kv, bn_kv, nw_kv, ns_kv = (32, 128, 8, 2) if (batch * seq_len >= 4096) else (64, 64, 8, 2)
+                bm_kv, bn_kv, nw_kv, ns_kv = (64, 64, 8, 2)
                 bm_q, bn_q, nw_q, ns_q = 64, 128, 8, 2
             else:
                 bm_kv, bn_kv, nw_kv, ns_kv = 64, 64, 8, 3

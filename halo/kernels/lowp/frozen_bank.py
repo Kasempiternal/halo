@@ -20,8 +20,11 @@ from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.sm90_lowp_grouped_mm import (
+    is_sm90_prepacked,
+    prepack_sm90_bank,
     sm90_lowp_grouped_mm,
     supports_sm90_lowp_grouped_mm,
+    unpack_sm90_bank_slice,
     warm_sm90_lowp_grouped_mm,
 )
 from halo.kernels.lowp.spec import QuantFormat
@@ -88,6 +91,10 @@ class FrozenExpertBank:
     def dequantize_linear(self, start: int = 0, end: int | None = None) -> torch.Tensor:
         """Experts ``[start, end)`` as bf16 ``[E, N, K]``."""
         end = self.num_experts if end is None else end
+        if is_sm90_prepacked(self):
+            raw_data, raw_scales = unpack_sm90_bank_slice(self, start, end)
+            raw_gs = None if self.global_scale is None else self.global_scale[start:end]
+            return FrozenExpertBank(self.quant_format, raw_data, raw_scales, raw_gs).dequantize_linear()
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
@@ -146,7 +153,7 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
         ):
             if sm90_ready is None:
                 sm90_ready = warm_sm90_lowp_grouped_mm(bank.data.device)
-            if sm90_ready:
+            if sm90_ready and prepack_sm90_bank(bank):
                 continue
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
@@ -178,28 +185,38 @@ def build_frozen_banks(
 
 
 def frozen_bank_forward(
-    mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None
+    mat_a: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor | None,
+    gather_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Forward grouped GEMM ``mat_a @ bank^T`` (no autograd wrapper; used by ``_FrozenBankGroupedMM`` and adjoint)."""
+    """Forward grouped GEMM ``mat_a @ bank^T`` (or ``mat_a[gather_idx] @ bank^T`` without materializing gathered rows)."""
     offs_i32 = None if offs is None else offs.to(torch.int32)
     if supports_sm90_lowp_grouped_mm(mat_a, bank, offs_i32):
-        out = sm90_lowp_grouped_mm(mat_a, bank, offs=offs_i32, is_dgrad=False)
+        out = sm90_lowp_grouped_mm(mat_a, bank, offs=offs_i32, is_dgrad=False, gather_idx=gather_idx)
         if out is not None:
             return out
-    return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs_i32)
+    x = mat_a if gather_idx is None else mat_a.index_select(0, gather_idx)
+    return F.grouped_mm(x, bank.dequantize_linear().to(x.dtype).transpose(1, 2), offs=offs_i32)
 
 
 def frozen_bank_dgrad(
-    grad_output: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None
+    grad_output: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor | None,
+    gather_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Input gradient ``grad_output @ bank`` for a frozen expert bank (no weight gradient)."""
+    """Input gradient ``grad_output @ bank`` (or ``grad_output[gather_idx] @ bank``) for a frozen expert bank."""
     offs_i32 = None if offs is None else offs.to(torch.int32)
     if supports_sm90_lowp_grouped_mm(grad_output, bank, offs_i32):
-        out = sm90_lowp_grouped_mm(grad_output, bank, offs=offs_i32, is_dgrad=True)
+        out = sm90_lowp_grouped_mm(grad_output, bank, offs=offs_i32, is_dgrad=True, gather_idx=gather_idx)
         if out is not None:
             return out
-    weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-    grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs_i32, needs_a=True, needs_b=False)
+    dy = grad_output if gather_idx is None else grad_output.index_select(0, gather_idx)
+    weight = bank.dequantize_linear().to(dy.dtype).transpose(1, 2)
+    grad_a, _ = grouped_mm_grads(None, weight, dy, offs_i32, needs_a=True, needs_b=False)
     return grad_a
 
 

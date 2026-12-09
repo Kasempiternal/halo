@@ -22,6 +22,7 @@ from halo.kernels.fused_glu import (
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_grads
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_dgrad, frozen_bank_forward
+from halo.kernels.lowp.sm90_lowp_grouped_mm import supports_sm90_lowp_grouped_mm
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
@@ -90,12 +91,12 @@ class _FusedGluDownWeightedUnpermute(torch.autograd.Function):
         g_out = grad_out.to(ctx.output_dtype)
         if g_out.stride(-1) != 1:
             g_out = g_out.contiguous()
-        d_unweighted = g_out.index_select(0, idx_c)
         if ctx.bank is not None:
-            u_grad = frozen_bank_dgrad(d_unweighted, ctx.bank, offs=offs_i32)
+            u_grad = frozen_bank_dgrad(g_out, ctx.bank, offs=offs_i32, gather_idx=idx_c)
         else:
+            d_unweighted = g_out.index_select(0, idx_c)
             u_grad, _ = grouped_mm_grads(None, down_proj, d_unweighted, offs_i32, needs_a=True, needs_b=False)
-        del d_unweighted
+            del d_unweighted
         d_gu = torch.empty(gu2d.shape, device=gu2d.device, dtype=gu2d.dtype) if need_gu else None
         dw = torch.empty((n_rows,), device=gu2d.device, dtype=torch.float32) if need_w else None
         glu_backward_adjoint(
@@ -119,6 +120,34 @@ class _FusedGluDownWeightedUnpermute(torch.autograd.Function):
             None,
             None,
         )
+
+
+class _FusedGatherFrozenBankGroupedMM(torch.autograd.Function):
+    """Fuses ``tokens[sorted_token_idx]`` gather into SM90 frozen grouped GEMM forward (reading L2-resident
+    unpermuted ``tokens`` directly) with atomic-free ``gather_reduce_rows`` backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+        bank: FrozenExpertBank,
+    ) -> torch.Tensor:
+        offs_i32 = offs.to(torch.int32)
+        out = frozen_bank_forward(tokens, bank, offs=offs_i32, gather_idx=sorted_token_idx)
+        ctx.bank = bank
+        ctx.save_for_backward(offs_i32, inv_map)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        offs_i32, inv_map = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None
+        grad_sorted = frozen_bank_dgrad(grad_output, ctx.bank, offs=offs_i32)
+        return gather_reduce_rows(grad_sorted, inv_map), None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -401,6 +430,38 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        is_bank = getattr(self, "has_frozen_banks", False)
+        if (
+            is_bank
+            and not self._expert_adapters_enabled
+            and self._can_use_adjoint_down_unpermute(tokens.device, output_dtype)
+            and (tokens.requires_grad or weights.requires_grad)
+        ):
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
+            tok_c = tokens.to(output_dtype)
+            gu_bank = self.build_frozen_bank("gate_up_proj")
+            offs_i32 = offs.to(torch.int32)
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                if supports_sm90_lowp_grouped_mm(tok_c, gu_bank, offs_i32):
+                    gate_up = _FusedGatherFrozenBankGroupedMM.apply(tok_c, sorted_token_idx, inv_map, offs_i32, gu_bank)
+                else:
+                    sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+                    gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                return _FusedGluDownWeightedUnpermute.apply(
+                    gate_up,
+                    sorted_weights,
+                    None,
+                    offs,
+                    sorted_token_idx,
+                    inv_map,
+                    self._fused_glu_mul,
+                    output_dtype,
+                    self.build_frozen_bank("down_proj"),
+                )
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
@@ -410,7 +471,6 @@ class EPExpertComputeMixin:
         ):
             with torch.amp.autocast("cuda", dtype=output_dtype):
                 gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-                is_bank = getattr(self, "has_frozen_banks", False)
                 return _FusedGluDownWeightedUnpermute.apply(
                     gate_up,
                     sorted_weights,

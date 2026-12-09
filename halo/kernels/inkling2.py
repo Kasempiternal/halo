@@ -1628,7 +1628,7 @@ class _FusedShortConv(torch.autograd.Function):
                 ROUND_BF16_BEFORE_ADD=(has_res and x.dtype == torch.bfloat16),
                 BLOCK_T=block_t,
                 BLOCK_C=block_c,
-                num_warps=1,
+                num_warps=4,
             )
 
         # Save x ONLY if weight needs a gradient (saves 100% of conv input memory under frozen LoRA!).
@@ -1695,7 +1695,7 @@ class _FusedShortConv(torch.autograd.Function):
                     WRITE_DRES=fuse_dres,
                     BLOCK_T=block_t,
                     BLOCK_C=block_c,
-                    num_warps=1,
+                    num_warps=4,
                 )
         else:
             dres_fused = None
@@ -4039,6 +4039,38 @@ def fused_sigmoid_biased_topk(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
+def _router_fwd_tf32x3_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    part_ptr,
+    n_rows,
+    sx_m,
+    sw_e,
+    sp_k,
+    sp_m,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    re = tl.arange(0, E)
+    m_ok = rm < n_rows
+    k_per = H // SPLIT_K
+    k_start = pid_k * k_per
+    acc = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    for k_off in range(0, k_per, BLOCK_K):
+        rk = k_start + k_off + tl.arange(0, BLOCK_K)
+        x_t = tl.load(x_ptr + rm[:, None] * sx_m + rk[None, :], mask=m_ok[:, None], other=0.0).to(tl.float32)
+        w_t = tl.load(w_ptr + re[None, :] * sw_e + rk[:, None]).to(tl.float32)
+        acc = tl.dot(x_t, w_t, acc, input_precision="tf32x3")
+    tl.store(part_ptr + pid_k.to(tl.int64) * sp_k + rm[:, None] * sp_m + re[None, :], acc, mask=m_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _router_fwd_tf32x3_kernel(
     x_ptr,
     w_ptr,
@@ -4133,24 +4165,48 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
         w_c = weight if weight.is_contiguous() else weight.contiguous()
         e_pad = triton.next_power_of_2(n_experts)
         if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
-            logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
             # Keep tf32x3 on router projections to match upstream fp32 routing without top-k boundary flips.
-            _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
-                x_c,
-                w_c,
-                logits,
-                n_rows,
-                x_c.stride(0),
-                w_c.stride(0),
-                logits.stride(0),
-                H=hidden,
-                E=n_experts,
-                BLOCK_M=32,
-                BLOCK_K=64,
-                IS_BF16=False,
-                num_warps=4,
-                num_stages=2,
-            )
+            # At small n_rows (e.g. 1024 -> 32 CTAs), Split-K saturates all 132 H100 SMs deterministically.
+            split_k = 4 if (n_rows <= 2048 and hidden % 256 == 0) else (2 if (n_rows <= 4096 and hidden % 128 == 0) else 1)
+            if split_k > 1:
+                block_m = 16 if n_rows <= 1024 else 32
+                part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                _router_fwd_tf32x3_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
+                    x_c,
+                    w_c,
+                    part,
+                    n_rows,
+                    x_c.stride(0),
+                    w_c.stride(0),
+                    part.stride(0),
+                    part.stride(1),
+                    H=hidden,
+                    E=n_experts,
+                    SPLIT_K=split_k,
+                    BLOCK_M=block_m,
+                    BLOCK_K=64,
+                    num_warps=4,
+                    num_stages=4,
+                )
+                logits = part.sum(dim=0)
+            else:
+                logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
+                    x_c,
+                    w_c,
+                    logits,
+                    n_rows,
+                    x_c.stride(0),
+                    w_c.stride(0),
+                    logits.stride(0),
+                    H=hidden,
+                    E=n_experts,
+                    BLOCK_M=32,
+                    BLOCK_K=64,
+                    IS_BF16=False,
+                    num_warps=4,
+                    num_stages=4,
+                )
         else:
             with torch.amp.autocast("cuda", enabled=False):
                 logits = F.linear(x_c.float(), w_c.float())

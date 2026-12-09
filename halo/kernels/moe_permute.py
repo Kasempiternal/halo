@@ -115,7 +115,8 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    block_h = 256 if (hidden % 256 == 0 and hidden % _BLOCK_H != 0) else _BLOCK_H
+    grid = (n_out, triton.cdiv(hidden, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -125,7 +126,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
     )
     return out
 
@@ -202,7 +203,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 hidden,
                 grad_out.stride(0),
                 int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
+                BLOCK_H=256 if (hidden % 256 == 0 and hidden % _BLOCK_H != 0) else _BLOCK_H,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
