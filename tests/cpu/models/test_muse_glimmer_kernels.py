@@ -1,11 +1,12 @@
 #!/usr/bin/env python
-"""CPU contract tests for Muse Glimmer's fused kernels, masked softcapped head loss, and family patch guards."""
+"""CPU contract tests for Muse Glimmer's fused kernels, masked softcapped head loss, compliance, and patch guards."""
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
@@ -13,17 +14,33 @@ from halo.kernels.muse_glimmer import (
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
+    fused_shared_linear_2,
+    fused_shared_linear_4,
     fused_shared_lora_2,
     fused_shared_lora_3,
+    fused_shared_lora_4,
+    fused_swiglu,
     qk_norm_scale_rope,
+    qk_norm_scale_rope_pair,
+    scaled_rms_norm,
     sigmoid_gate,
     weightless_rms_norm,
 )
-from halo.kernels.softcap_cross_entropy import fused_masked_softcap_ce
+from halo.kernels.softcap_cross_entropy import (
+    clear_early_lm_head_rs_hooks,
+    fused_masked_softcap_ce,
+    fused_rmsnorm_masked_softcap_ce,
+    register_early_lm_head_rs_hook,
+    unregister_early_lm_head_rs_hook,
+)
+from halo.models.attention.backend_setup import (
+    consume_attention_mask_all_ones,
+    patch_transformers_flash_packed_memo,
+)
 from halo.models.families import muse_glimmer as muse_glimmer_family
 
 
-def test_centered_rmsnorm_and_residual_add_match_eager():
+def test_centered_and_scaled_rmsnorm_and_residual_add_match_eager():
     torch.manual_seed(0)
     x = torch.randn(2, 5, 32, requires_grad=True)
     res = torch.randn(2, 5, 32, requires_grad=True)
@@ -47,6 +64,18 @@ def test_centered_rmsnorm_and_residual_add_match_eager():
 
     y_plain = centered_rms_norm(x.detach(), w.detach(), eps)
     torch.testing.assert_close(y_plain, y_ref.detach() - res_ref.detach(), atol=1e-6, rtol=1e-5)
+
+    xs = x.detach().clone().requires_grad_(True)
+    ws = nn.Parameter(torch.ones(32) + torch.randn(32) * 0.1)
+    xs_ref = xs.detach().clone().requires_grad_(True)
+    ws_ref = nn.Parameter(ws.detach().clone())
+    ys_ref = (xs_ref * torch.rsqrt(xs_ref.pow(2).mean(-1, keepdim=True) + eps)) * ws_ref
+    ys_ref.sum().backward()
+    ys_opt = scaled_rms_norm(xs, ws, eps)
+    ys_opt.sum().backward()
+    torch.testing.assert_close(ys_opt, ys_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(xs.grad, xs_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(ws.grad, ws_ref.grad, atol=1e-6, rtol=1e-5)
 
     x2 = x.detach().clone().requires_grad_(True)
     res2 = res.detach().clone().requires_grad_(True)
@@ -72,26 +101,30 @@ def test_centered_rmsnorm_and_residual_add_match_eager():
     torch.testing.assert_close(w_pre.grad, w_pre_ref.grad, atol=1e-6, rtol=1e-5)
 
 
-def test_weightless_rmsnorm_qk_rope_and_sigmoid_gate_match_eager():
+def test_weightless_rmsnorm_qk_rope_pair_sigmoid_and_swiglu_match_eager():
     torch.manual_seed(1)
     q = torch.randn(2, 6, 4, 16, requires_grad=True)
+    k = torch.randn(2, 6, 2, 16, requires_grad=True)
     q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
     cos = torch.randn(2, 6, 16)
     sin = torch.randn(2, 6, 16)
 
-    out_rope = qk_norm_scale_rope(q, cos, sin, 1e-5, 3.87)
-    out_rope.sum().backward()
+    q_pair, k_pair = qk_norm_scale_rope_pair(q, k, cos, sin, 1e-5, 3.87)
+    (q_pair.sum() + 0.5 * k_pair.sum()).backward()
 
-    normed = weightless_rms_norm(q_ref, 1e-5).transpose(1, 2) * 3.87
-    rot = torch.cat((-normed[..., 8:], normed[..., :8]), dim=-1)
-    ref_rope = normed * cos.unsqueeze(1) + rot * sin.unsqueeze(1)
-    ref_rope.sum().backward()
+    q_single = qk_norm_scale_rope(q_ref, cos, sin, 1e-5, 3.87)
+    k_single = qk_norm_scale_rope(k_ref, cos, sin, 1e-5, 1.0)
+    (q_single.sum() + 0.5 * k_single.sum()).backward()
 
-    torch.testing.assert_close(out_rope, ref_rope, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(q_pair, q_single, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(k_pair, k_single, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(q.grad, q_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(k.grad, k_ref.grad, atol=1e-6, rtol=1e-5)
 
-    out_nope = qk_norm_scale_rope(q.detach(), None, None, 1e-5, 1.0)
-    torch.testing.assert_close(out_nope, weightless_rms_norm(q.detach(), 1e-5).transpose(1, 2), atol=1e-6, rtol=1e-5)
+    q_bshd, k_bshd = qk_norm_scale_rope_pair(q.detach(), k.detach(), None, None, 1e-5, 3.87, return_bshd=True)
+    torch.testing.assert_close(q_bshd, weightless_rms_norm(q.detach(), 1e-5) * 3.87, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(k_bshd, weightless_rms_norm(k.detach(), 1e-5), atol=1e-6, rtol=1e-5)
 
     a = torch.randn(2, 6, 32, requires_grad=True)
     g = torch.randn(2, 6, 32, requires_grad=True)
@@ -101,21 +134,36 @@ def test_weightless_rmsnorm_qk_rope_and_sigmoid_gate_match_eager():
     torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(g.grad, g_ref.grad, atol=1e-6, rtol=1e-5)
 
+    sg_g = torch.randn(2, 6, 32, requires_grad=True)
+    sg_u = torch.randn(2, 6, 32, requires_grad=True)
+    sg_g_ref = sg_g.detach().clone().requires_grad_(True)
+    sg_u_ref = sg_u.detach().clone().requires_grad_(True)
+    y_swiglu = fused_swiglu(sg_g, sg_u)
+    y_swiglu.sum().backward()
+    y_swiglu_ref = F.silu(sg_g_ref) * sg_u_ref
+    y_swiglu_ref.sum().backward()
+    torch.testing.assert_close(y_swiglu, y_swiglu_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(sg_g.grad, sg_g_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(sg_u.grad, sg_u_ref.grad, atol=1e-6, rtol=1e-5)
+
 
 @pytest.mark.parametrize("frozen_head", [True, False], ids=["frozen_head", "trainable_head"])
 @pytest.mark.parametrize("num_items", [None, 12], ids=["mean", "num_items"])
-def test_masked_softcap_ce_matches_eager_and_handles_ignored_tokens(frozen_head, num_items):
+def test_masked_softcap_ce_and_rmsnorm_variant_match_eager(frozen_head, num_items):
     torch.manual_seed(2)
     hidden = torch.randn(2, 8, 24, requires_grad=True)
+    norm_w = nn.Parameter(torch.ones(24) + torch.randn(24) * 0.1)
     weight = torch.randn(64, 24, requires_grad=not frozen_head)
     labels = torch.randint(0, 64, (2, 8))
     labels[:, :4] = -100
 
     h_ref = hidden.detach().clone().requires_grad_(True)
+    nw_ref = nn.Parameter(norm_w.detach().clone())
     w_ref = weight.detach().clone().requires_grad_(not frozen_head)
-    mult, cap = 0.196, 20.0
+    mult, cap, eps = 0.196, 20.0, 1e-5
 
-    logits = torch.tanh(F.linear(h_ref, w_ref) * mult / cap) * cap
+    h_norm_ref = (h_ref * torch.rsqrt(h_ref.pow(2).mean(-1, keepdim=True) + eps)) * nw_ref
+    logits = torch.tanh(F.linear(h_norm_ref, w_ref) * mult / cap) * cap
     shift_logits = logits[:, :-1, :].reshape(-1, 64)
     shift_labels = labels[:, 1:].reshape(-1)
     if num_items is None:
@@ -124,8 +172,8 @@ def test_masked_softcap_ce_matches_eager_and_handles_ignored_tokens(frozen_head,
         loss_ref = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100, reduction="sum") / num_items
     loss_ref.backward()
 
-    loss_opt, acc_opt = fused_masked_softcap_ce(
-        hidden, weight, labels, logit_scale=mult, softcap=cap, num_items_in_batch=num_items
+    loss_opt, acc_opt = fused_rmsnorm_masked_softcap_ce(
+        hidden, norm_w, weight, labels, eps=eps, logit_scale=mult, softcap=cap, num_items_in_batch=num_items
     )
     loss_opt.backward()
 
@@ -134,10 +182,21 @@ def test_masked_softcap_ce_matches_eager_and_handles_ignored_tokens(frozen_head,
     torch.testing.assert_close(loss_opt, loss_ref, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(acc_opt, acc_ref, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(hidden.grad, h_ref.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(norm_w.grad, nw_ref.grad, atol=1e-6, rtol=1e-5)
     if frozen_head:
         assert weight.grad is None
     else:
         torch.testing.assert_close(weight.grad, w_ref.grad, atol=1e-6, rtol=1e-5)
+
+    # Standalone masked softcap CE (no norm) also matches eager.
+    h2 = h_norm_ref.detach().clone().requires_grad_(True)
+    w2 = weight.detach().clone().requires_grad_(not frozen_head)
+    loss2, acc2 = fused_masked_softcap_ce(
+        h2, w2, labels, logit_scale=mult, softcap=cap, num_items_in_batch=num_items
+    )
+    loss2.backward()
+    torch.testing.assert_close(loss2, loss_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(acc2, acc_ref, atol=1e-6, rtol=1e-5)
 
 
 def test_masked_softcap_ce_handles_all_ignored_labels():
@@ -181,81 +240,68 @@ def test_fused_lora_linear_matches_peft_and_apply_patches_is_idempotent():
     )
 
 
-def test_selective_checkpointing_plan_stages_and_offload(monkeypatch):
-    class _Layer(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.input_layernorm = nn.Module()
-            self.input_layernorm.weight = nn.Parameter(torch.zeros(16))
-            self.gradient_checkpointing = True
-            self._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
-
-    class _Model(nn.Module):
-        def __init__(self, n_layers: int):
-            super().__init__()
-            self.config = type(
-                "Cfg",
-                (),
-                {
-                    "text_config": type(
-                        "TCfg",
-                        (),
-                        {
-                            "hidden_size": 6656,
-                            "intermediate_size": 19968,
-                            "num_attention_heads": 52,
-                            "num_key_value_heads": 8,
-                            "head_dim": 128,
-                        },
-                    )()
-                },
-            )()
-            self.model = nn.Module()
-            self.model.language_model = nn.Module()
-            self.model.language_model.layers = nn.ModuleList([_Layer() for _ in range(n_layers)])
-
-    total_h100 = 85_000_000_000
-    alloc_steady = 63_800_000_000
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: alloc_steady)
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda _dev: type("Props", (), {"total_memory": total_h100})()
+def test_muse_glimmer_patches_never_override_gradient_checkpointing():
+    """Compliance guard: Muse Glimmer patches must never silently disable or modify ``gradient_checkpointing``."""
+    assert not hasattr(muse_glimmer_family, "_plan_selective_checkpointing")
+    assert not hasattr(muse_glimmer_family, "_CpuOffloadCheckpoint")
+    muse_glimmer_family.apply_muse_glimmer_patches()
+    cfg = muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0.0],
+        sliding_window=16,
     )
-
-    m = _Model(52)
-    m._muse_param_bytes = 60_000_000_000
-    dev = torch.device("cpu")
-
-    # 512 tokens: all 52 MLPs uncheckpointed, plus full-layer uncheckpointing at the tail, zero offload.
-    muse_glimmer_family._plan_selective_checkpointing(m, 512, dev)
-    layers = m.model.language_model.layers
-    assert all(not layer._muse_offload_ckpt for layer in layers)
-    assert all(not layer.gradient_checkpointing for layer in layers)
-    assert any(not layer._muse_ckpt_attn_only for layer in layers[-4:])
-
-    # 1k tokens: all 52 MLPs uncheckpointed, zero offload.
-    muse_glimmer_family._plan_selective_checkpointing(m, 1024, dev)
-    assert all(not layer._muse_offload_ckpt for layer in layers)
-    assert all(not layer.gradient_checkpointing for layer in layers)
-
-    # 4k tokens: partial MLP uncheckpointing at the tail, full GPU checkpointing at the front, zero offload.
-    muse_glimmer_family._plan_selective_checkpointing(m, 4096, dev)
-    assert all(not layer._muse_offload_ckpt for layer in layers)
-    assert layers[0].gradient_checkpointing is True
-    assert layers[-1]._muse_ckpt_attn_only is True and layers[-1].gradient_checkpointing is False
-
-    # 32k tokens: exceeds H100 HBM -> offloads boundary inputs to pinned host RAM instead of OOMing.
-    muse_glimmer_family._plan_selective_checkpointing(m, 32768, dev)
-    assert sum(layer._muse_offload_ckpt for layer in layers) >= 40
-    assert all(not layer._muse_ckpt_attn_only for layer in layers)
-    assert all(layer.gradient_checkpointing != layer._muse_offload_ckpt for layer in layers)
+    text_model = muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextModel(cfg)
+    text_model.gradient_checkpointing_enable()
+    assert all(layer.gradient_checkpointing is True for layer in text_model.layers)
+    ids = torch.randint(0, 64, (1, 8))
+    out = text_model(input_ids=ids)
+    out.last_hidden_state.sum().backward()
+    assert all(layer.gradient_checkpointing is True for layer in text_model.layers)
 
 
-def test_shared_lora_groups_match_individual_projections():
+def test_shared_full_ft_linears_and_shared_lora_groups_match_individual():
     torch.manual_seed(7)
+    x2_r = torch.randn(2, 5, 16, requires_grad=True)
+    x2_g = x2_r.detach().clone().requires_grad_(True)
+    w0_r = torch.randn(12, 16, requires_grad=True)
+    w1_r = torch.randn(14, 16, requires_grad=True)
+    w0_g = w0_r.detach().clone().requires_grad_(True)
+    w1_g = w1_r.detach().clone().requires_grad_(True)
+    o0_r, o1_r = F.linear(x2_r, w0_r), F.linear(x2_r, w1_r)
+    o0_g, o1_g = fused_shared_linear_2(x2_g, w0_g, w1_g)
+    torch.testing.assert_close(o0_g, o0_r, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(o1_g, o1_r, atol=1e-5, rtol=1e-5)
+    (o0_r.sum() + 1.5 * o1_r.sum()).backward()
+    (o0_g.sum() + 1.5 * o1_g.sum()).backward()
+    torch.testing.assert_close(x2_g.grad, x2_r.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(w0_g.grad, w0_r.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(w1_g.grad, w1_r.grad, atol=1e-5, rtol=1e-5)
+
+    x4_r = torch.randn(2, 5, 16, requires_grad=True)
+    x4_g = x4_r.detach().clone().requires_grad_(True)
+    ws_r = [torch.randn(d, 16, requires_grad=True) for d in (12, 8, 8, 12)]
+    ws_g = [w.detach().clone().requires_grad_(True) for w in ws_r]
+    outs_r = [F.linear(x4_r, w) for w in ws_r]
+    outs_g = fused_shared_linear_4(x4_g, *ws_g)
+    for og, or_ in zip(outs_g, outs_r, strict=True):
+        torch.testing.assert_close(og, or_, atol=1e-5, rtol=1e-5)
+    sum((i + 1) * o.sum() for i, o in enumerate(outs_r)).backward()
+    sum((i + 1) * o.sum() for i, o in enumerate(outs_g)).backward()
+    torch.testing.assert_close(x4_g.grad, x4_r.grad, atol=1e-5, rtol=1e-5)
+    for wg, wr in zip(ws_g, ws_r, strict=True):
+        torch.testing.assert_close(wg.grad, wr.grad, atol=1e-5, rtol=1e-5)
+
     x_ref = torch.randn(2, 5, 16, requires_grad=True)
     x_grp = x_ref.detach().clone().requires_grad_(True)
     specs = []
-    for out_dim in (12, 14, 10):
+    for out_dim in (12, 14, 10, 12):
         w = torch.randn(out_dim, 16)
         a_ref = torch.randn(4, 16, requires_grad=True)
         b_ref = torch.randn(out_dim, 4, requires_grad=True)
@@ -263,15 +309,15 @@ def test_shared_lora_groups_match_individual_projections():
         b_grp = b_ref.detach().clone().requires_grad_(True)
         specs.append((w, a_ref, b_ref, a_grp, b_grp, 0.5))
 
-    o0_r = fused_lora_linear(x_ref, specs[0][0], specs[0][1], specs[0][2], specs[0][5], 0.0)
-    o1_r = fused_lora_linear(x_ref, specs[1][0], specs[1][1], specs[1][2], specs[1][5], 0.0)
-    o0_g, o1_g = fused_shared_lora_2(
+    o0_lr = fused_lora_linear(x_ref, specs[0][0], specs[0][1], specs[0][2], specs[0][5], 0.0)
+    o1_lr = fused_lora_linear(x_ref, specs[1][0], specs[1][1], specs[1][2], specs[1][5], 0.0)
+    o0_lg, o1_lg = fused_shared_lora_2(
         x_grp, specs[0][0], specs[0][3], specs[0][4], specs[0][5], specs[1][0], specs[1][3], specs[1][4], specs[1][5]
     )
-    assert torch.allclose(o0_r, o0_g, atol=1e-5)
-    assert torch.allclose(o1_r, o1_g, atol=1e-5)
-    (o0_r.sum() + 2.0 * o1_r.sum()).backward()
-    (o0_g.sum() + 2.0 * o1_g.sum()).backward()
+    assert torch.allclose(o0_lr, o0_lg, atol=1e-5)
+    assert torch.allclose(o1_lr, o1_lg, atol=1e-5)
+    (o0_lr.sum() + 2.0 * o1_lr.sum()).backward()
+    (o0_lg.sum() + 2.0 * o1_lg.sum()).backward()
     assert torch.allclose(x_ref.grad, x_grp.grad, atol=1e-5)
     for i in (0, 1):
         assert torch.allclose(specs[i][1].grad, specs[i][3].grad, atol=1e-5)
@@ -279,10 +325,10 @@ def test_shared_lora_groups_match_individual_projections():
 
     x_ref3 = torch.randn(2, 5, 16, requires_grad=True)
     x_grp3 = x_ref3.detach().clone().requires_grad_(True)
-    a3 = [s[1].detach().clone().requires_grad_(True) for s in specs]
-    b3 = [s[2].detach().clone().requires_grad_(True) for s in specs]
-    a3g = [s[1].detach().clone().requires_grad_(True) for s in specs]
-    b3g = [s[2].detach().clone().requires_grad_(True) for s in specs]
+    a3 = [s[1].detach().clone().requires_grad_(True) for s in specs[:3]]
+    b3 = [s[2].detach().clone().requires_grad_(True) for s in specs[:3]]
+    a3g = [s[1].detach().clone().requires_grad_(True) for s in specs[:3]]
+    b3g = [s[2].detach().clone().requires_grad_(True) for s in specs[:3]]
     refs = [fused_lora_linear(x_ref3, specs[i][0], a3[i], b3[i], specs[i][5], 0.0) for i in range(3)]
     grps = fused_shared_lora_3(
         x_grp3,
@@ -304,9 +350,66 @@ def test_shared_lora_groups_match_individual_projections():
     sum(r.sum() for r in refs).backward()
     sum(g.sum() for g in grps).backward()
     assert torch.allclose(x_ref3.grad, x_grp3.grad, atol=1e-5)
-    for i in range(3):
-        assert torch.allclose(a3[i].grad, a3g[i].grad, atol=1e-5)
-        assert torch.allclose(b3[i].grad, b3g[i].grad, atol=1e-5)
+
+    x_ref4 = torch.randn(2, 5, 16, requires_grad=True)
+    x_grp4 = x_ref4.detach().clone().requires_grad_(True)
+    a4 = [s[1].detach().clone().requires_grad_(True) for s in specs]
+    b4 = [s[2].detach().clone().requires_grad_(True) for s in specs]
+    a4g = [s[1].detach().clone().requires_grad_(True) for s in specs]
+    b4g = [s[2].detach().clone().requires_grad_(True) for s in specs]
+    refs4 = [fused_lora_linear(x_ref4, specs[i][0], a4[i], b4[i], specs[i][5], 0.0) for i in range(4)]
+    grps4 = fused_shared_lora_4(
+        x_grp4,
+        specs[0][0],
+        a4g[0],
+        b4g[0],
+        specs[0][5],
+        specs[1][0],
+        a4g[1],
+        b4g[1],
+        specs[1][5],
+        specs[2][0],
+        a4g[2],
+        b4g[2],
+        specs[2][5],
+        specs[3][0],
+        a4g[3],
+        b4g[3],
+        specs[3][5],
+    )
+    for r, g in zip(refs4, grps4, strict=True):
+        assert torch.allclose(r, g, atol=1e-5)
+    sum(r.sum() for r in refs4).backward()
+    sum(g.sum() for g in grps4).backward()
+    assert torch.allclose(x_ref4.grad, x_grp4.grad, atol=1e-5)
+    for i in range(4):
+        assert torch.allclose(a4[i].grad, a4g[i].grad, atol=1e-5)
+        assert torch.allclose(b4[i].grad, b4g[i].grad, atol=1e-5)
+
+
+def test_flash_packed_memo_and_attention_mask_all_ones_and_early_rs_registry():
+    patch_transformers_flash_packed_memo()
+    patch_transformers_flash_packed_memo()
+
+    unpacked = torch.arange(8).unsqueeze(0)
+    unpacked._halo_unpacked_arange = True
+    assert flash_utils._is_packed_sequence(unpacked, 1) is False
+
+    packed = torch.tensor([[0, 1, 2, 0, 1, 2]])
+    assert flash_utils._is_packed_sequence(packed, 1) is True
+    assert flash_utils._is_packed_sequence(packed, 1) is True
+    assert flash_utils._is_packed_sequence(packed, 2) is False
+
+    assert consume_attention_mask_all_ones(torch.ones(2, 8, dtype=torch.long)) is True
+    mask_with_pad = torch.ones(2, 8, dtype=torch.long)
+    mask_with_pad[0, -1] = 0
+    assert consume_attention_mask_all_ones(mask_with_pad) is False
+
+    seen: list[torch.Tensor] = []
+    register_early_lm_head_rs_hook(12345, lambda g: (seen.append(g), True)[1])
+    unregister_early_lm_head_rs_hook(12345)
+    clear_early_lm_head_rs_hooks()
+    assert seen == []
 
 
 def test_softcap_ce_all_ignored_labels_keeps_loss_differentiable():

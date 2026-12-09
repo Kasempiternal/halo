@@ -1,6 +1,6 @@
-"""Fused CUDA forwards and load-time kernel warm-ups for Muse Glimmer: centered RMSNorm, post-norm residual add,
-QK-norm with query scale and RoPE, sigmoid attention gating, fused SwiGLU, epilogue-fused LoRA linears, and masked
-chunked softcapped causal-LM cross-entropy."""
+"""Fused CUDA forwards and load-time kernel warm-ups for Muse Glimmer: centered/scaled RMSNorm, post-norm residual
+and pre-norm fusion, paired QK-norm/RoPE, direct Flash Attention dispatch, streaming sigmoid/SwiGLU, shared-input
+Full-FT/LoRA linears, sync-free text/mask prep, and fused RMSNorm + softcapped causal-LM cross-entropy."""
 
 from __future__ import annotations
 
@@ -10,21 +10,40 @@ import torch
 import torch.nn as nn
 import transformers.models.muse_glimmer.modeling_muse_glimmer as muse_glimmer_modeling
 from peft.tuners.lora.layer import Linear as LoraLinear
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations.flash_attention import flash_attention_forward as _upstream_flash_attention_forward
 
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
+from halo.env import env_flag
+from halo.kernels.fused_glu import fused_glu_enabled, is_silu_activation
+from halo.kernels.grad_norm import warm_grad_norm_kernels
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_pre_norm,
     fused_lora_linear,
+    fused_shared_linear_2,
+    fused_shared_linear_4,
     fused_shared_lora_2,
     fused_shared_lora_3,
-    qk_norm_scale_rope,
+    fused_shared_lora_4,
+    fused_swiglu,
+    qk_norm_scale_rope_pair,
+    scaled_rms_norm,
     sigmoid_gate,
     warm_muse_glimmer_kernels,
     weightless_rms_norm,
 )
-from halo.kernels.softcap_cross_entropy import fused_masked_softcap_ce, warm_softcap_ce_kernel
+from halo.kernels.softcap_cross_entropy import (
+    cancel_async_valid_idx_d2h,
+    finish_async_valid_idx_d2h,
+    fused_masked_softcap_ce,
+    fused_rmsnorm_masked_softcap_ce,
+    start_async_valid_idx_d2h,
+    warm_softcap_ce_kernel,
+)
+from halo.models.attention.backend_setup import consume_attention_mask_all_ones
+from halo.models.attention.selection import is_flash_attn_implementation
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches, text_config
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -36,18 +55,22 @@ UPSTREAM_CENTERED_RMSNORM_FORWARD = muse_glimmer_modeling.MuseGlimmerTextCentere
 UPSTREAM_MLP_FORWARD = muse_glimmer_modeling.MuseGlimmerTextMLP.forward
 UPSTREAM_ATTENTION_FORWARD = muse_glimmer_modeling.MuseGlimmerTextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = muse_glimmer_modeling.MuseGlimmerTextDecoderLayer.forward
+UPSTREAM_TEXT_MODEL_FORWARD = muse_glimmer_modeling.MuseGlimmerTextModel.forward
+UPSTREAM_MODEL_FORWARD = muse_glimmer_modeling.MuseGlimmerModel.forward
 UPSTREAM_FOR_CONDITIONAL_GEN_FORWARD = muse_glimmer_modeling.MuseGlimmerForConditionalGeneration.forward
 
-_SILU_COMBINE = GluCombine.silu()
-_OFFLOAD_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
-
-
-def _get_offload_stream(device: torch.device) -> torch.cuda.Stream:
-    stream = _OFFLOAD_STREAMS.get(device)
-    if stream is None:
-        stream = torch.cuda.Stream(device=device)
-        _OFFLOAD_STREAMS[device] = stream
-    return stream
+_UNPACKED_ARANGE_ATTR = "_halo_unpacked_arange"
+_VARLEN_OR_PAGED_KEYS = (
+    "cu_seq_lens_q",
+    "cu_seq_lens_k",
+    "max_length_q",
+    "max_length_k",
+    "block_table",
+    "k_cache",
+    "v_cache",
+)
+_pos_ids_cache: dict[tuple[int, int], torch.Tensor] = {}
+_flash_dispatch_cache: dict[str, tuple | None] = {}
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -55,12 +78,31 @@ def _is_plain_tensor(tensor: torch.Tensor) -> bool:
     return type(tensor.data) is torch.Tensor
 
 
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
+def _extract_plain_linear_weight(module: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Plain CUDA biasless ``nn.Linear`` weight matching ``x.dtype`` with no hooks attached."""
+    if type(module) is not nn.Linear or module.bias is not None or not x.is_cuda or _has_hooks(module):
+        return None
+    w = module.weight
+    if not (_is_plain_tensor(w) and w.is_cuda and w.dtype == x.dtype):
+        return None
+    return w
+
+
 def _extract_single_lora(
     module: nn.Module, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float] | None:
     """``(weight, lora_a, lora_b, scaling, dropout_p)`` when ``module`` is an eligible frozen-base single-adapter
     ``LoraLinear``, else ``None``."""
-    if not isinstance(module, LoraLinear) or not x.is_cuda:
+    if not isinstance(module, LoraLinear) or not x.is_cuda or _has_hooks(module):
         return None
     if module.merged or module.disable_adapters or len(module.active_adapters) != 1:
         return None
@@ -68,7 +110,7 @@ def _extract_single_lora(
     if adapter not in module.lora_A or adapter in module.lora_variant:
         return None
     base = module.get_base_layer()
-    if type(base) is not nn.Linear or base.bias is not None or base.weight.requires_grad:
+    if type(base) is not nn.Linear or base.bias is not None or base.weight.requires_grad or _has_hooks(base):
         return None
     dropout = module.lora_dropout[adapter]
     if not isinstance(dropout, (nn.Dropout, nn.Identity)):
@@ -78,7 +120,7 @@ def _extract_single_lora(
         return None
     lora_a = module.lora_A[adapter]
     lora_b = module.lora_B[adapter]
-    if lora_a.bias is not None or lora_b.bias is not None:
+    if lora_a.bias is not None or lora_b.bias is not None or _has_hooks(lora_a) or _has_hooks(lora_b):
         return None
     weight, wa, wb = base.weight, lora_a.weight, lora_b.weight
     if not (_is_plain_tensor(weight) and _is_plain_tensor(wa) and _is_plain_tensor(wb)):
@@ -101,8 +143,11 @@ def _rms_norm_eps(module: nn.Module) -> float:
 
 
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    if not self.with_scale and hidden_states.is_cuda and _is_plain_tensor(hidden_states):
-        return weightless_rms_norm(hidden_states, _rms_norm_eps(self))
+    if hidden_states.is_cuda and _is_plain_tensor(hidden_states):
+        if not self.with_scale:
+            return weightless_rms_norm(hidden_states, _rms_norm_eps(self))
+        if _is_plain_tensor(self.weight) and self.weight.is_cuda:
+            return scaled_rms_norm(hidden_states, self.weight, _rms_norm_eps(self))
     return UPSTREAM_RMSNORM_FORWARD(self, hidden_states)
 
 
@@ -125,12 +170,69 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     u_spec = _extract_single_lora(self.up_proj, x)
     if g_spec is not None and u_spec is not None and g_spec[4] == u_spec[4]:
         gate, up = fused_shared_lora_2(x, *g_spec[:4], *u_spec[:4], g_spec[4])
+    elif g_spec is None and u_spec is None:
+        wg = _extract_plain_linear_weight(self.gate_proj, x)
+        wu = _extract_plain_linear_weight(self.up_proj, x)
+        if wg is not None and wu is not None:
+            gate, up = fused_shared_linear_2(x, wg, wu)
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
     else:
         gate = fused_lora_linear(x, *g_spec) if g_spec is not None else self.gate_proj(x)
         up = fused_lora_linear(x, *u_spec) if u_spec is not None else self.up_proj(x)
-    mid = _SILU_COMBINE(gate, up)
+    mid = fused_swiglu(gate, up)
     del gate, up
     return _call_linear(self.down_proj, mid)
+
+
+def _get_direct_flash_dispatch(impl: str) -> tuple | None:
+    """Resolve and cache ``(flash_fn, process_flash_kwargs_fn)`` when ``impl`` maps to upstream flash attention."""
+    if not is_flash_attn_implementation(impl):
+        return None
+    if muse_glimmer_modeling.ALL_ATTENTION_FUNCTIONS.get(impl) is not _upstream_flash_attention_forward:
+        return None
+    cached = _flash_dispatch_cache.get(impl)
+    if cached is not None or impl in _flash_dispatch_cache:
+        return cached
+    try:
+        (flash_fn, *_rest), (process_flash_kwargs_fn, _paged) = flash_utils.lazy_import_flash_attention(impl)
+        res = (flash_fn, process_flash_kwargs_fn) if flash_fn is not None else None
+    except Exception:
+        res = None
+    _flash_dispatch_cache[impl] = res
+    return res
+
+
+def _can_use_direct_flash(
+    self,
+    q_dtype: torch.dtype,
+    batch_size: int,
+    seq_len: int,
+    attention_mask: torch.Tensor | None,
+    cache,
+    kwargs: dict,
+) -> tuple | None:
+    if (
+        attention_mask is not None
+        or cache is not None
+        or seq_len <= 0
+        or q_dtype not in (torch.bfloat16, torch.float16)
+        or kwargs.get("output_attentions", False)
+    ):
+        return None
+    for key in _VARLEN_OR_PAGED_KEYS:
+        if kwargs.get(key) is not None:
+            return None
+    pos_ids = kwargs.get("position_ids")
+    if (
+        batch_size == 1
+        and seq_len > 1
+        and pos_ids is not None
+        and not getattr(pos_ids, _UNPACKED_ARANGE_ATTR, False)
+    ):
+        return None
+    return _get_direct_flash_dispatch(str(self.config._attn_implementation))
 
 
 def _attention_forward(upstream):
@@ -155,12 +257,29 @@ def _attention_forward(upstream):
             )
 
         input_shape = hidden_states.shape[:-1]
+        batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
         q_spec = _extract_single_lora(self.q_proj, hidden_states)
         k_spec = _extract_single_lora(self.k_proj, hidden_states)
         v_spec = _extract_single_lora(self.v_proj, hidden_states)
+        g_spec = _extract_single_lora(self.gate_proj, hidden_states)
+        gate: torch.Tensor | None = None
+
         if (
+            q_spec is not None
+            and k_spec is not None
+            and v_spec is not None
+            and g_spec is not None
+            and q_spec[4] == k_spec[4] == v_spec[4] == g_spec[4]
+        ):
+            q_lin, k_lin, v_lin, gate = fused_shared_lora_4(
+                hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], *g_spec[:4], q_spec[4]
+            )
+            q_raw = q_lin.view(hidden_shape)
+            k_raw = k_lin.view(hidden_shape)
+            v_bshd = v_lin.view(hidden_shape)
+        elif (
             q_spec is not None
             and k_spec is not None
             and v_spec is not None
@@ -169,7 +288,21 @@ def _attention_forward(upstream):
             q_lin, k_lin, v_lin = fused_shared_lora_3(hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], q_spec[4])
             q_raw = q_lin.view(hidden_shape)
             k_raw = k_lin.view(hidden_shape)
-            value_states = v_lin.view(hidden_shape).transpose(1, 2)
+            v_bshd = v_lin.view(hidden_shape)
+        elif q_spec is None and k_spec is None and v_spec is None and g_spec is None:
+            wq = _extract_plain_linear_weight(self.q_proj, hidden_states)
+            wk = _extract_plain_linear_weight(self.k_proj, hidden_states)
+            wv = _extract_plain_linear_weight(self.v_proj, hidden_states)
+            wg = _extract_plain_linear_weight(self.gate_proj, hidden_states)
+            if wq is not None and wk is not None and wv is not None and wg is not None:
+                q_lin, k_lin, v_lin, gate = fused_shared_linear_4(hidden_states, wq, wk, wv, wg)
+                q_raw = q_lin.view(hidden_shape)
+                k_raw = k_lin.view(hidden_shape)
+                v_bshd = v_lin.view(hidden_shape)
+            else:
+                q_raw = self.q_proj(hidden_states).view(hidden_shape)
+                k_raw = self.k_proj(hidden_states).view(hidden_shape)
+                v_bshd = self.v_proj(hidden_states).view(hidden_shape)
         else:
             q_raw = (
                 fused_lora_linear(hidden_states, *q_spec) if q_spec is not None else self.q_proj(hidden_states)
@@ -177,38 +310,62 @@ def _attention_forward(upstream):
             k_raw = (
                 fused_lora_linear(hidden_states, *k_spec) if k_spec is not None else self.k_proj(hidden_states)
             ).view(hidden_shape)
-            value_states = (
-                (fused_lora_linear(hidden_states, *v_spec) if v_spec is not None else self.v_proj(hidden_states))
-                .view(hidden_shape)
-                .transpose(1, 2)
-            )
+            v_bshd = (
+                fused_lora_linear(hidden_states, *v_spec) if v_spec is not None else self.v_proj(hidden_states)
+            ).view(hidden_shape)
 
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         eps = _rms_norm_eps(self.qk_norm)
-        bshd_layout = "flash" in str(self.config._attn_implementation)
-        query_states = qk_norm_scale_rope(q_raw, cos, sin, eps, float(self.qk_scale_factor), bshd_layout=bshd_layout)
-        key_states = qk_norm_scale_rope(k_raw, cos, sin, eps, 1.0, bshd_layout=bshd_layout)
+        direct_flash = _can_use_direct_flash(self, q_raw.dtype, batch_size, seq_len, attention_mask, cache, kwargs)
 
-        if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+        if direct_flash is not None:
+            flash_fn, process_flash_kwargs_fn = direct_flash
+            query_bshd, key_bshd = qk_norm_scale_rope_pair(
+                q_raw, k_raw, cos, sin, eps, float(self.qk_scale_factor), return_bshd=True
+            )
+            is_causal_arg = kwargs.get("is_causal")
+            flash_kwargs = process_flash_kwargs_fn(
+                query_length=seq_len,
+                key_length=seq_len,
+                is_causal=self.is_causal if is_causal_arg is None else is_causal_arg,
+                dropout=self.attention_dropout if self.training else 0.0,
+                softmax_scale=self.scaling,
+                sliding_window=self.sliding_window,
+                use_top_left_mask=flash_utils._use_top_left_mask,
+                softcap=None,
+                deterministic=kwargs.get("deterministic"),
+            )
+            attn_output = flash_fn(query_bshd, key_bshd, v_bshd, **flash_kwargs)
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+            attn_weights = None
+        else:
+            bshd_layout = "flash" in str(self.config._attn_implementation)
+            query_states, key_states = qk_norm_scale_rope_pair(
+                q_raw, k_raw, cos, sin, eps, float(self.qk_scale_factor), bshd_layout=bshd_layout
+            )
+            value_states = v_bshd.transpose(1, 2)
+            if cache is not None:
+                key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
-        attention_interface = muse_glimmer_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, muse_glimmer_modeling.eager_attention_forward
-        )
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
+            attention_interface = muse_glimmer_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, muse_glimmer_modeling.eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=self.attention_dropout if self.training else 0.0,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
 
         attn_output = attn_output.reshape(*input_shape, -1)
-        gate = _call_linear(self.gate_proj, hidden_states)
+        if gate is None:
+            gate = _call_linear(self.gate_proj, hidden_states)
         attn_output = sigmoid_gate(attn_output, gate)
         attn_output = _call_linear(self.o_proj, attn_output)
         return attn_output, attn_weights
@@ -225,187 +382,6 @@ def _can_fuse_centered_post_norm(norm: nn.Module, x: torch.Tensor, residual: tor
         and _is_plain_tensor(residual)
         and _is_plain_tensor(norm.weight)
     )
-
-
-def _decoder_layer_body(
-    layer: nn.Module,
-    hidden_states: torch.Tensor,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-    attention_mask: torch.Tensor | None,
-    position_ids: torch.LongTensor | None,
-    cache,
-    kwargs: dict,
-) -> torch.Tensor:
-    residual = hidden_states
-    if (
-        getattr(layer, "_muse_ckpt_attn_only", False)
-        and cache is None
-        and layer.training
-        and torch.is_grad_enabled()
-        and hidden_states.requires_grad
-    ):
-
-        def _attn_sublayer(h: torch.Tensor) -> torch.Tensor:
-            h_norm = layer.input_layernorm(h)
-            attn_out, _ = layer.self_attn(
-                hidden_states=h_norm,
-                position_embeddings=position_embeddings,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                **kwargs,
-            )
-            return attn_out
-
-        hidden_states = layer._gradient_checkpointing_func(_attn_sublayer, hidden_states)
-    else:
-        hidden_states = layer.input_layernorm(hidden_states)
-        hidden_states, _ = layer.self_attn(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
-    if _can_fuse_centered_post_norm(
-        layer.post_attention_layernorm, hidden_states, residual
-    ) and _can_fuse_centered_post_norm(layer.pre_feedforward_layernorm, hidden_states, residual):
-        residual, hidden_states = centered_rms_norm_residual_pre_norm(
-            hidden_states,
-            residual,
-            layer.post_attention_layernorm.weight,
-            layer.pre_feedforward_layernorm.weight,
-            layer.post_attention_layernorm.eps,
-            layer.pre_feedforward_layernorm.eps,
-        )
-    else:
-        if _can_fuse_centered_post_norm(layer.post_attention_layernorm, hidden_states, residual):
-            hidden_states = centered_rms_norm_residual_add(
-                hidden_states, residual, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps
-            )
-        else:
-            hidden_states = residual + layer.post_attention_layernorm(hidden_states)
-        residual = hidden_states
-        hidden_states = layer.pre_feedforward_layernorm(hidden_states)
-
-    hidden_states = layer.mlp(hidden_states)
-    if _can_fuse_centered_post_norm(layer.post_feedforward_layernorm, hidden_states, residual):
-        hidden_states = centered_rms_norm_residual_add(
-            hidden_states, residual, layer.post_feedforward_layernorm.weight, layer.post_feedforward_layernorm.eps
-        )
-    else:
-        hidden_states = residual + layer.post_feedforward_layernorm(hidden_states)
-    return hidden_states
-
-
-class _CpuOffloadCheckpoint(torch.autograd.Function):
-    """Bit-exact activation checkpoint holding layer boundary inputs in reusable pinned RAM with async copy-stream
-    D2H overlap and 1-layer-ahead backward H2D prefetch."""
-
-    @staticmethod
-    def forward(ctx, h_gpu: torch.Tensor, layer: nn.Module, pos_emb, attn_mask, pos_ids, cache, kwargs: dict):
-        ctx.layer = layer
-        ctx.pos_emb = pos_emb
-        ctx.attn_mask = attn_mask
-        ctx.pos_ids = pos_ids
-        ctx.cache = cache
-        ctx.kwargs = kwargs
-        device = h_gpu.device
-        ctx.device = device
-        ctx.autocast_enabled = torch.is_autocast_enabled("cuda")
-        ctx.autocast_dtype = torch.get_autocast_dtype("cuda")
-        ctx.rng_cpu = torch.get_rng_state()
-        ctx.rng_cuda = torch.cuda.get_rng_state(device)
-        ctx._prefetched = None
-
-        pool = getattr(layer, "_muse_offload_pool", None)
-        buf = pool.pop() if pool else None
-        if buf is None or buf.shape != h_gpu.shape or buf.dtype != h_gpu.dtype:
-            buf = torch.empty(h_gpu.shape, dtype=h_gpu.dtype, pin_memory=True)
-
-        compute_stream = torch.cuda.current_stream(device)
-        copy_stream = _get_offload_stream(device)
-        fwd_evt = torch.cuda.Event()
-        fwd_evt.record(compute_stream)
-        with torch.cuda.stream(copy_stream):
-            copy_stream.wait_event(fwd_evt)
-            buf.copy_(h_gpu, non_blocking=True)
-            d2h_evt = torch.cuda.Event()
-            d2h_evt.record(copy_stream)
-        h_gpu.record_stream(copy_stream)
-
-        ctx.h_cpu = buf
-        ctx.d2h_evt = d2h_evt
-
-        # Link to the previous offloaded layer's context so backward can prefetch it while this layer recomputes.
-        chain = getattr(layer, "_muse_offload_chain", None)
-        if chain is not None:
-            ctx._prev_offload_ctx = chain[0]
-            chain[0] = ctx
-        else:
-            ctx._prev_offload_ctx = None
-
-        with torch.no_grad():
-            return _decoder_layer_body(layer, h_gpu, pos_emb, attn_mask, pos_ids, cache, kwargs)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        device = ctx.device
-        compute_stream = torch.cuda.current_stream(device)
-        copy_stream = _get_offload_stream(device)
-
-        buf = ctx.h_cpu
-        ctx.h_cpu = None
-        prefetched = ctx._prefetched
-        ctx._prefetched = None
-        if prefetched is not None:
-            h_gpu, h2d_evt = prefetched
-            compute_stream.wait_event(h2d_evt)
-        else:
-            with torch.cuda.stream(copy_stream):
-                copy_stream.wait_event(ctx.d2h_evt)
-                h_gpu = buf.to(device, non_blocking=True)
-                h2d_evt = torch.cuda.Event()
-                h2d_evt.record(copy_stream)
-            h_gpu.record_stream(compute_stream)
-            compute_stream.wait_event(h2d_evt)
-        h_gpu = h_gpu.detach().requires_grad_(True)
-
-        if buf is not None and getattr(ctx.layer, "_muse_offload_ckpt", False):
-            pool = getattr(ctx.layer, "_muse_offload_pool", None)
-            if pool is None:
-                ctx.layer._muse_offload_pool = [buf]
-            else:
-                pool.append(buf)
-        del buf
-
-        # Prefetch the preceding offloaded layer's input over PCIe while this layer runs recompute + backward.
-        prev_ctx = ctx._prev_offload_ctx
-        ctx._prev_offload_ctx = None
-        if prev_ctx is not None and prev_ctx.h_cpu is not None and prev_ctx._prefetched is None:
-            with torch.cuda.stream(copy_stream):
-                copy_stream.wait_event(prev_ctx.d2h_evt)
-                prev_h = prev_ctx.h_cpu.to(device, non_blocking=True)
-                prev_evt = torch.cuda.Event()
-                prev_evt.record(copy_stream)
-            prev_h.record_stream(compute_stream)
-            prev_ctx._prefetched = (prev_h, prev_evt)
-
-        cur_cpu = torch.get_rng_state()
-        cur_cuda = torch.cuda.get_rng_state(device)
-        try:
-            torch.set_rng_state(ctx.rng_cpu)
-            torch.cuda.set_rng_state(ctx.rng_cuda, device)
-            with torch.enable_grad(), torch.amp.autocast("cuda", enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype):
-                out = _decoder_layer_body(
-                    ctx.layer, h_gpu, ctx.pos_emb, ctx.attn_mask, ctx.pos_ids, ctx.cache, ctx.kwargs
-                )
-            torch.autograd.backward(out, grad_out)
-        finally:
-            torch.set_rng_state(cur_cpu)
-            torch.cuda.set_rng_state(cur_cuda, device)
-        return h_gpu.grad, None, None, None, None, None, None
 
 
 def _decoder_layer_forward(upstream):
@@ -431,18 +407,224 @@ def _decoder_layer_forward(upstream):
                 **kwargs,
             )
 
-        if (
-            getattr(self, "_muse_offload_ckpt", False)
-            and cache is None
-            and self.training
-            and torch.is_grad_enabled()
-            and hidden_states.requires_grad
-        ):
-            return _CpuOffloadCheckpoint.apply(
-                hidden_states, self, position_embeddings, attention_mask, position_ids, cache, kwargs
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        if _can_fuse_centered_post_norm(
+            self.post_attention_layernorm, hidden_states, residual
+        ) and _can_fuse_centered_post_norm(self.pre_feedforward_layernorm, hidden_states, residual):
+            residual, hidden_states = centered_rms_norm_residual_pre_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.eps,
+                self.pre_feedforward_layernorm.eps,
             )
-        return _decoder_layer_body(
-            self, hidden_states, position_embeddings, attention_mask, position_ids, cache, kwargs
+        else:
+            if _can_fuse_centered_post_norm(self.post_attention_layernorm, hidden_states, residual):
+                hidden_states = centered_rms_norm_residual_add(
+                    hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+                )
+            else:
+                hidden_states = residual + self.post_attention_layernorm(hidden_states)
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
+
+        hidden_states = self.mlp(hidden_states)
+        if _can_fuse_centered_post_norm(self.post_feedforward_layernorm, hidden_states, residual):
+            hidden_states = centered_rms_norm_residual_add(
+                hidden_states, residual, self.post_feedforward_layernorm.weight, self.post_feedforward_layernorm.eps
+            )
+        else:
+            hidden_states = residual + self.post_feedforward_layernorm(hidden_states)
+        return hidden_states
+
+    return forward
+
+
+def _get_cached_unpacked_position_ids(seq_len: int, device: torch.device) -> torch.Tensor:
+    dev_idx = (0 if device.index is None else device.index) if device.type == "cuda" else -1
+    key = (seq_len, dev_idx)
+    pos = _pos_ids_cache.get(key)
+    if pos is None or pos.device != device:
+        if len(_pos_ids_cache) >= 16:
+            _pos_ids_cache.clear()
+        pos = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+        setattr(pos, _UNPACKED_ARANGE_ATTR, True)
+        _pos_ids_cache[key] = pos
+    return pos
+
+
+def _text_model_forward(upstream):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        defer_norm = bool(getattr(self, "_muse_defer_final_norm", False))
+        # Fall back to upstream whenever outputs need capture hooks (output_hidden_states / output_attentions)
+        # or on non-CUDA / cache-enabled calls.
+        src = inputs_embeds if inputs_embeds is not None else input_ids
+        if (
+            src is None
+            or not src.is_cuda
+            or cache is not None
+            or use_cache
+            or kwargs.get("output_hidden_states", False)
+            or getattr(self.config, "output_hidden_states", False)
+            or kwargs.get("output_attentions", False)
+            or getattr(self.config, "output_attentions", False)
+            or kwargs.get("return_dict", True) is False
+        ):
+            if defer_norm:
+                self._muse_defer_final_norm = False
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        seq_len = inputs_embeds.shape[1]
+        if position_ids is None:
+            position_ids = _get_cached_unpacked_position_ids(seq_len, inputs_embeds.device)
+
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            impl = str(getattr(self.config, "_attn_implementation", ""))
+            if is_flash_attn_implementation(impl) and (
+                attention_mask is None
+                or (
+                    isinstance(attention_mask, torch.Tensor)
+                    and attention_mask.ndim == 2
+                    and attention_mask.shape == (inputs_embeds.shape[0], seq_len)
+                    and consume_attention_mask_all_ones(attention_mask)
+                )
+            ):
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": muse_glimmer_modeling.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": muse_glimmer_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                }
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        layer_types = self.config.layer_types
+        layer_rope_theta = self.config.layer_rope_theta
+        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=causal_mask_mapping[layer_types[i]],
+                position_embeddings=position_embeddings if layer_rope_theta[i] else None,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+        if not defer_norm:
+            hidden_states = self.norm(hidden_states)
+
+        return muse_glimmer_modeling.BaseModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=cache,
+        )
+
+    return forward
+
+
+def _model_forward(upstream):
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        mm_encoder_outputs: dict | None = None,
+        **kwargs,
+    ):
+        # Replace upstream's boolean-mask ``llm_input_ids[multimodal_mask] = 0`` (which triggers a GPU->CPU
+        # nonzero sync right before Layer 0) with a bit-exact sync-free ``torch.where`` on CUDA text batches.
+        if (
+            inputs_embeds is None
+            and input_ids is not None
+            and input_ids.is_cuda
+            and pixel_values is None
+            and pixel_values_videos is None
+            and not mm_encoder_outputs
+        ):
+            multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
+            llm_input_ids = torch.where(multimodal_mask, 0, input_ids)
+            inputs_embeds = self.get_input_embeddings()(llm_input_ids)
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                pixel_values=None,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=None,
+                video_grid_thw=video_grid_thw,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+        return upstream(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
         )
 
     return forward
@@ -473,98 +655,15 @@ def _can_use_fused_head_ce(
     )
 
 
-def _plan_selective_checkpointing(model: nn.Module, tokens: int, device: torch.device) -> None:
-    """Trade VRAM freed by fused softcapped CE for MLP-first / full-layer uncheckpointing on non-sharded CUDA runs,
-    keeping strict headroom so large sequences and ``batch=max`` probes stay fully checkpointed."""
-    lang = getattr(getattr(model, "model", None), "language_model", None)
-    layers = getattr(lang, "layers", None)
-    if not layers or not isinstance(layers, nn.ModuleList):
-        return
-    first = layers[0]
-    if getattr(first, "_gradient_checkpointing_func", None) is None or getattr(first, "_is_fsdp_managed_module", False):
-        return
-    if not _is_plain_tensor(first.input_layernorm.weight):
-        return
-    orig_gc = getattr(model, "_muse_orig_gc", None)
-    if orig_gc is None:
-        orig_gc = bool(first.gradient_checkpointing)
-        model._muse_orig_gc = orig_gc
-    if not orig_gc:
-        return
-
-    param_bytes = getattr(model, "_muse_param_bytes", None)
-    if param_bytes is None:
-        param_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.is_cuda)
-        model._muse_param_bytes = param_bytes
-
-    # Reset async-offload prefetch chain at the start of every forward pass so contexts never leak across steps.
-    offload_chain: list = [None]
-    for layer in layers:
-        layer._muse_offload_chain = offload_chain
-
-    step_count = getattr(model, "_muse_gc_steps", 0)
-    alloc_bytes = torch.cuda.memory_allocated(device)
-    opt_allocated = alloc_bytes > param_bytes + (1 << 30)
-    plan_key = (tokens, opt_allocated)
-    if step_count >= 3 and getattr(model, "_muse_gc_plan_key", None) == plan_key:
-        return
-    model._muse_gc_steps = step_count + 1
-    model._muse_gc_plan_key = plan_key
-
-    total_bytes = torch.cuda.get_device_properties(device).total_memory
-    trainable_bytes = getattr(model, "_muse_trainable_bytes", None)
-    if trainable_bytes is None:
-        trainable_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.is_cuda and p.requires_grad)
-        model._muse_trainable_bytes = trainable_bytes
-    # AdamWBF16 holds 2x bf16 moments + 1x bf16 grad = 3x trainable_bytes (plus ~256 MiB workspace).
-    opt_reserve = 0 if opt_allocated else max(1 << 30, 3 * trainable_bytes + (256 << 20))
-    cfg = model.config.text_config
-    h = int(cfg.hidden_size)
-    inter = int(cfg.intermediate_size)
-    hq_d = int(cfg.num_attention_heads) * int(cfg.head_dim)
-    hk_d = int(cfg.num_key_value_heads) * int(cfg.head_dim)
-    n_layers = len(layers)
-
-    boundary_bytes = max(1, tokens * h * 2)
-    # Shared-input Gate+Up and Q+K+V LoRA share one dropout buffer/mask instead of 2x / 3x:
-    # MLP saves ~200 KB/tok (9*h + 7*inter), Attention saves ~115 KB/tok (9*h + 13*hq_d + 6*hk_d).
-    mlp_layer_bytes = max(1, int(tokens * (9 * h + 7 * inter) * 1.08))
-    attn_layer_bytes = max(1, int(tokens * (9 * h + 13 * hq_d + 6 * hk_d) * 1.08))
-    # Peak transient scratch during one full checkpointed layer's backward recompute (+ 1 prefetched boundary).
-    transient_bytes = (1 << 30) + mlp_layer_bytes + attn_layer_bytes + boundary_bytes
-    safety_floor = 2_400_000_000
-    budget = total_bytes - alloc_bytes - opt_reserve - n_layers * boundary_bytes - transient_bytes - safety_floor
-
-    if budget < 0:
-        # Full GPU checkpointing would exceed device memory: offload only the earliest boundary inputs to pinned RAM.
-        n_offload = min(n_layers, (-budget + boundary_bytes - 1) // boundary_bytes)
-        for idx, layer in enumerate(layers):
-            offload = idx < n_offload
-            layer.gradient_checkpointing = not offload
-            layer._muse_ckpt_attn_only = False
-            layer._muse_offload_ckpt = offload
-            if not offload and hasattr(layer, "_muse_offload_pool"):
-                layer._muse_offload_pool.clear()
-        return
-
-    n_mlp = min(n_layers, budget // mlp_layer_bytes) if budget >= 2 * mlp_layer_bytes else 0
-    rem_budget = max(0, budget - n_mlp * mlp_layer_bytes)
-    n_full = min(n_mlp, rem_budget // attn_layer_bytes) if n_mlp == n_layers else 0
-
-    for idx, layer in enumerate(layers):
-        from_end = n_layers - 1 - idx
-        layer._muse_offload_ckpt = False
-        if hasattr(layer, "_muse_offload_pool"):
-            layer._muse_offload_pool.clear()
-        if from_end < n_full:
-            layer.gradient_checkpointing = False
-            layer._muse_ckpt_attn_only = False
-        elif from_end < n_mlp:
-            layer.gradient_checkpointing = False
-            layer._muse_ckpt_attn_only = True
-        else:
-            layer.gradient_checkpointing = True
-            layer._muse_ckpt_attn_only = False
+def _backbone_keeps_norm_unsharded(backbone: nn.Module) -> bool:
+    """True when ``backbone`` is non-FSDP or FSDP2 ZeRO-2 (``reshard_after_forward=False``)."""
+    get_state = getattr(backbone, "_get_fsdp_state", None)
+    if get_state is None:
+        return True
+    group = getattr(get_state(), "_fsdp_param_group", None)
+    if group is None:
+        return True
+    return not getattr(group, "_reshard_after_forward", True)
 
 
 def _for_conditional_generation_forward(upstream):
@@ -595,6 +694,7 @@ def _for_conditional_generation_forward(upstream):
             or self.lm_head.bias is not None
             or not self.lm_head.weight.is_cuda
             or not _is_plain_tensor(self.lm_head.weight)
+            or not env_flag("HALO_MASKED_SOFTCAP_CE", True)
         ):
             return upstream(
                 self,
@@ -614,24 +714,52 @@ def _for_conditional_generation_forward(upstream):
             )
 
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
-        if torch.is_grad_enabled():
-            tokens = int(labels.numel())
-            _plan_selective_checkpointing(self, tokens, self.lm_head.weight.device)
-        outputs = self.model(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            pixel_values_videos=pixel_values_videos,
-            video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
+        pending_valid_idx = None
+        if labels.ndim == 2 and labels.shape[1] > 1 and labels.is_cuda:
+            pending_valid_idx = start_async_valid_idx_d2h(labels[:, 1:])
+
+        lang = getattr(self.model, "language_model", None)
+        lang_norm = getattr(lang, "norm", None) if lang is not None else None
+        defer_norm = (
+            lang is not None
+            and isinstance(lang_norm, muse_glimmer_modeling.MuseGlimmerRMSNorm)
+            and getattr(lang_norm, "with_scale", False)
+            and not _has_hooks(lang_norm)
+            and not kwargs.get("output_hidden_states", False)
+            and not kwargs.get("output_attentions", False)
+            and cache is None
+            and not use_cache
+            and _backbone_keeps_norm_unsharded(self.model)
         )
+        if defer_norm:
+            lang._muse_defer_final_norm = True
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+            norm_was_deferred = bool(defer_norm and getattr(lang, "_muse_defer_final_norm", False))
+        except Exception:
+            cancel_async_valid_idx_d2h(pending_valid_idx)
+            raise
+        finally:
+            if defer_norm and lang is not None:
+                lang._muse_defer_final_norm = False
+
         hidden_states = outputs.last_hidden_state
         if not _can_use_fused_head_ce(self, hidden_states, labels, logits_to_keep, kwargs):
+            cancel_async_valid_idx_d2h(pending_valid_idx)
+            if norm_was_deferred and lang_norm is not None:
+                hidden_states = lang_norm(hidden_states)
             logits = self.lm_head(hidden_states)
             cfg = self.config.text_config
             logits = logits * cfg.output_multiplier
@@ -653,15 +781,49 @@ def _for_conditional_generation_forward(upstream):
                 video_outputs=outputs.video_outputs,
             )
 
+        precomputed_valid_idx = None
+        if pending_valid_idx is not None:
+            if hidden_states.ndim == 3 and hidden_states.shape[:2] == labels.shape[:2]:
+                precomputed_valid_idx = finish_async_valid_idx_d2h(
+                    pending_valid_idx, LABEL_IGNORE_INDEX, hidden_states.device
+                )
+            else:
+                cancel_async_valid_idx_d2h(pending_valid_idx)
+
         cfg = self.config.text_config
-        loss, token_accuracy = fused_masked_softcap_ce(
-            hidden_states,
-            self.lm_head.weight,
-            labels,
-            logit_scale=cfg.output_multiplier,
-            softcap=cfg.final_logit_softcapping,
-            num_items_in_batch=num_items_in_batch,
-        )
+        head_owner_id = id(self.lm_head)
+        if (
+            norm_was_deferred
+            and lang_norm is not None
+            and _is_plain_tensor(lang_norm.weight)
+            and lang_norm.weight.is_cuda
+            and lang_norm.weight.shape == (hidden_states.shape[-1],)
+        ):
+            loss, token_accuracy = fused_rmsnorm_masked_softcap_ce(
+                hidden_states,
+                lang_norm.weight,
+                self.lm_head.weight,
+                labels,
+                eps=_rms_norm_eps(lang_norm),
+                logit_scale=cfg.output_multiplier,
+                softcap=cfg.final_logit_softcapping,
+                num_items_in_batch=num_items_in_batch,
+                valid_idx=precomputed_valid_idx,
+                weight_owner_id=head_owner_id,
+            )
+        else:
+            if norm_was_deferred and lang_norm is not None:
+                hidden_states = lang_norm(hidden_states)
+            loss, token_accuracy = fused_masked_softcap_ce(
+                hidden_states,
+                self.lm_head.weight,
+                labels,
+                logit_scale=cfg.output_multiplier,
+                softcap=cfg.final_logit_softcapping,
+                num_items_in_batch=num_items_in_batch,
+                valid_idx=precomputed_valid_idx,
+                weight_owner_id=head_owner_id,
+            )
         result = muse_glimmer_modeling.MuseGlimmerCausalLMOutputWithPast(
             loss=loss,
             logits=None,
@@ -687,20 +849,17 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
     text = text_config(config)
     hidden_size = getattr(text, "hidden_size", None)
     head_dim = getattr(text, "head_dim", None)
-    intermediate_size = getattr(text, "intermediate_size", None)
     if hidden_size is None or head_dim is None:
         return
     warm_muse_glimmer_kernels(param.device, param.dtype, int(hidden_size), int(head_dim))
     warm_softcap_ce_kernel(
         param.device,
         param.dtype,
+        hidden_size=int(hidden_size),
         has_scale=getattr(text, "output_multiplier", None) not in (None, 1.0),
         has_softcap=bool(getattr(text, "final_logit_softcapping", None)),
     )
-    if intermediate_size is not None and fused_glu_enabled():
-        g = torch.zeros((2, int(intermediate_size)), device=param.device, dtype=param.dtype, requires_grad=True)
-        u = torch.zeros((2, int(intermediate_size)), device=param.device, dtype=param.dtype, requires_grad=True)
-        _SILU_COMBINE(g, u).sum().backward()
+    warm_grad_norm_kernels(param.device, param.dtype)
 
 
 def apply_muse_glimmer_patches() -> None:
@@ -710,6 +869,8 @@ def apply_muse_glimmer_patches() -> None:
     mlp = muse_glimmer_modeling.MuseGlimmerTextMLP
     attn = muse_glimmer_modeling.MuseGlimmerTextAttention
     layer = muse_glimmer_modeling.MuseGlimmerTextDecoderLayer
+    text_model = muse_glimmer_modeling.MuseGlimmerTextModel
+    vlm_model = muse_glimmer_modeling.MuseGlimmerModel
     causal = muse_glimmer_modeling.MuseGlimmerForConditionalGeneration
 
     if centered.forward is _centered_rms_norm_forward:
@@ -724,5 +885,7 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(mlp, _mlp_forward)
     patch_layer_forward(attn, _attention_forward(UPSTREAM_ATTENTION_FORWARD))
     patch_layer_forward(layer, _decoder_layer_forward(UPSTREAM_DECODER_LAYER_FORWARD))
+    patch_layer_forward(text_model, _text_model_forward(UPSTREAM_TEXT_MODEL_FORWARD))
+    patch_layer_forward(vlm_model, _model_forward(UPSTREAM_MODEL_FORWARD))
     patch_layer_forward(causal, _for_conditional_generation_forward(UPSTREAM_FOR_CONDITIONAL_GEN_FORWARD))
     register_kernel_warmup(_warm_muse_glimmer)

@@ -13,6 +13,7 @@ from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
+    has_pending_fsdp2_post_backward,
     reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
@@ -101,7 +102,7 @@ class GradientSyncMixin:
         if cached_model is not model:
             groups = fsdp2_param_groups(model)
             self._fsdp2_groups_of = (model, groups)
-        if not groups:
+        if not groups or not has_pending_fsdp2_post_backward(groups):
             return
         reduced = complete_fsdp2_post_backward(groups)
         reject_unfinished_fsdp2_backward(groups)
@@ -176,12 +177,28 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            unscaled_params = [p for p in expert_params if p.grad is not None]
+            self._deferred_expert_divisor = None
+            if unscaled_params and expert_divisor != 1:
+                if expert_divisor > 0 and (expert_divisor & (expert_divisor - 1)) == 0:
+                    inv_div = 1.0 / expert_divisor
+                    opt = getattr(self, "optimizer", None)
+                    opt = getattr(opt, "optimizer", opt)
+                    if (
+                        opt is not None
+                        and hasattr(opt, "defer_param_grad_scale")
+                        and all(p.grad.is_cuda for p in unscaled_params)
+                    ):
+                        expert_with_grad_ids = frozenset(id(p) for p in unscaled_params)
+                        stepped_ids = {id(p) for group in opt.param_groups for p in group["params"]}
+                        if expert_with_grad_ids <= stepped_ids:
+                            opt.defer_param_grad_scale(expert_with_grad_ids, inv_div)
+                            self._deferred_expert_divisor = (self.state, self.state.global_step, float(expert_divisor))
+                            return
+                    torch._foreach_mul_([p.grad for p in unscaled_params], inv_div)
+                else:
+                    for param in unscaled_params:
+                        param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -213,12 +230,16 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG)."""
+        model = self._top_level_model()
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        cache = getattr(self, "_deferred_params_cache", None)
+        if cache is not None and cache[0] is model and cache[1] is ep_cfg and cache[2] is expert_ids and cache[3] is ep_ids:
+            return cache[4]
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +256,10 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        result = (expert_params, world_params, replica_params)
+        if isinstance(model, nn.Module):
+            self._deferred_params_cache = (model, ep_cfg, expert_ids, ep_ids, result)
+        return result
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from halo.env import env_positive_int
+from halo.kernels.grad_norm import invalidate_precomputed_l2_norm_sq
 from halo.runtime.collectives import collective_device
 
 # Flat-buffer cap for bucketed reduction: bounds the transient cat allocation while keeping collectives few.
@@ -53,6 +54,8 @@ def reduce_grad(
     _scale_and_write_back(buf, t, divisor)
     if t is not grad:
         grad.copy_(t)
+    if grad.is_cuda:
+        invalidate_precomputed_l2_norm_sq((grad,))
 
 
 class SumAcrossGroup(torch.autograd.Function):
@@ -179,3 +182,4 @@ def reduce_grads_bucketed(
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
+    invalidate_precomputed_l2_norm_sq(grads)

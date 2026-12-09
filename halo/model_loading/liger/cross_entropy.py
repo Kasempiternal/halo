@@ -4,17 +4,22 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
+from liger_kernel.ops import fused_linear_cross_entropy as _liger_flce_ops
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -23,6 +28,114 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_FLCE_CHUNK_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
+_FLCE_TIGHT_VRAM_THRESHOLD_BYTES = 6 * 1024 * 1024 * 1024
+_FLCE_MIN_TIGHT_BUDGET_BYTES = 256 * 1024 * 1024
+_FLCE_MAX_FUSED_SIZE = 32768
+_SYNC_FREE_FLCE_ATTR = "_halo_sync_free_flce_backward"
+_cache_name_cache: dict[tuple[type, object], str] = {}
+
+
+def _cached_cache_name(backbone: nn.Module) -> str:
+    """Resolve ``backbone.forward``'s cache kwarg once per (class, function) instead of calling inspect.signature per step."""
+    fwd = backbone.forward
+    key = (type(backbone), getattr(fwd, "__func__", fwd))
+    name = _cache_name_cache.get(key)
+    if name is None:
+        name = resolve_cache_name(fwd)
+        _cache_name_cache[key] = name
+    return name
+
+
+@triton.jit
+def _element_mul_if_not_one_kernel(
+    x_ptr,
+    x_stride,
+    grad_output_ptr,
+    n_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Scale rows of ``x_ptr`` in-place by scalar ``*grad_output_ptr`` unless that scalar equals 1.0."""
+    grad_output = tl.load(grad_output_ptr)
+    if grad_output == 1.0:
+        return
+    program_id = tl.program_id(0).to(tl.int64)
+    row_ptr = x_ptr + program_id * x_stride
+    for i in range(0, n_cols, BLOCK_SIZE):
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        block = tl.load(row_ptr + offsets, mask=mask)
+        tl.store(row_ptr + offsets, block * grad_output, mask=mask)
+
+
+def _install_sync_free_flce_backward() -> None:
+    """Replace upstream Liger's host-syncing ``torch.equal(grad_output, 1.0)`` check with an on-device guard."""
+    if not env_flag("HALO_SYNC_FREE_FLCE_BWD", True):
+        return
+    orig = _liger_flce_ops.fused_linear_cross_entropy_backward
+    if getattr(orig, _SYNC_FREE_FLCE_ATTR, False):
+        return
+
+    @functools.wraps(orig)
+    def sync_free_flce_backward(grad_output, grad_input, grad_weight, grad_bias):
+        if grad_input is None or not grad_input.is_cuda or grad_output.numel() != 1:
+            return orig(grad_output, grad_input, grad_weight, grad_bias)
+        _bt, hidden = grad_input.shape
+        block_size = min(_FLCE_MAX_FUSED_SIZE, triton.next_power_of_2(hidden))
+        _element_mul_if_not_one_kernel[(grad_input.shape[0],)](
+            grad_input,
+            grad_input.stride(-2),
+            grad_output,
+            hidden,
+            BLOCK_SIZE=block_size,
+            num_warps=32,
+        )
+        if grad_weight is not None:
+            _element_mul_if_not_one_kernel[(grad_weight.shape[0],)](
+                grad_weight,
+                grad_weight.stride(-2),
+                grad_output,
+                grad_weight.shape[1],
+                BLOCK_SIZE=block_size,
+                num_warps=32,
+            )
+        if grad_bias is not None:
+            _element_mul_if_not_one_kernel[(grad_bias.shape[0],)](
+                grad_bias,
+                grad_bias.stride(-1),
+                grad_output,
+                1,
+                BLOCK_SIZE=1,
+                num_warps=1,
+            )
+        return grad_input, grad_weight, grad_bias
+
+    setattr(sync_free_flce_backward, _SYNC_FREE_FLCE_ATTR, True)
+    _liger_flce_ops.fused_linear_cross_entropy_backward = sync_free_flce_backward
+
+
+def _flce_chunk_mem_const(
+    num_tokens: int,
+    hidden_size: int,
+    vocab_size: int,
+    element_size: int,
+    budget_bytes: int = _FLCE_CHUNK_BUDGET_BYTES,
+) -> int:
+    """``chunk_mem_const`` for ``liger_fused_linear_cross_entropy`` targeting up to ``budget_bytes`` of
+    transient logits, eliminating small-chunk weight re-streaming on wide vocabularies."""
+    target_rows = max(256, budget_bytes // max(1, vocab_size * max(1, element_size)))
+    eff_rows = min(max(1, num_tokens), target_rows)
+    desired_chunks = max(1, math.ceil(num_tokens / eff_rows))
+    return max(1, math.ceil(vocab_size / max(1, hidden_size * desired_chunks)))
+
+
+def _cuda_flce_chunk_budget_bytes(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return _FLCE_CHUNK_BUDGET_BYTES
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes >= _FLCE_TIGHT_VRAM_THRESHOLD_BYTES:
+        return _FLCE_CHUNK_BUDGET_BYTES
+    return max(_FLCE_MIN_TIGHT_BUDGET_BYTES, min(_FLCE_CHUNK_BUDGET_BYTES, free_bytes // 3))
 
 
 @functools.lru_cache(maxsize=1)
@@ -189,7 +302,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
-        cache_name = resolve_cache_name(self.model.forward)
+        cache_name = _cached_cache_name(self.model)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -254,6 +367,8 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if fused_hidden.is_cuda:
+        _install_sync_free_flce_backward()
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -264,6 +379,13 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=_flce_chunk_mem_const(
+            fused_hidden.shape[0],
+            weight.shape[1],
+            weight.shape[0],
+            fused_hidden.element_size(),
+            budget_bytes=_cuda_flce_chunk_budget_bytes(fused_hidden.device),
+        ),
     )
     return result.loss, result.predicted_tokens
 

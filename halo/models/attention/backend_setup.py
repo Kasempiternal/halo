@@ -7,6 +7,8 @@ import functools
 import inspect
 import logging
 import os
+import weakref
+from typing import Any
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -43,6 +45,13 @@ FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+# On ``position_ids``, as ``(version, batch_size, bool)``, or synthetic-arange stamp.
+_PACKED_MEMO_ATTR = "_halo_is_packed_seq"
+_UNPACKED_ARANGE_ATTR = "_halo_unpacked_arange"
+_mask_check_buffers: dict[int, list[Any]] = {}
+_pending_mask_check: dict[
+    int, tuple[weakref.ReferenceType[torch.Tensor], int, int, torch.cuda.Event, torch.Tensor]
+] = {}
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
@@ -100,6 +109,103 @@ def patch_transformers_flash_unpad_memo() -> None:
 
     memoized._halo_unpad_memo = True
     flash_utils._get_unpad_data = memoized
+
+
+def patch_transformers_flash_packed_memo() -> None:
+    """Memoize ``flash_utils._is_packed_sequence`` on ``position_ids`` keyed by ``(version, batch_size)``,
+    returning ``False`` immediately for synthetic ``arange`` positions stamped by the backbone. Eliminates per-layer
+    ``torch.arange`` + ``.bool()`` GPU-to-CPU syncs at ``batch_size == 1``."""
+    fn = flash_utils._is_packed_sequence
+    if getattr(fn, "_halo_packed_memo", False):
+        return
+    if "_is_packed_sequence" not in flash_utils._flash_attention_forward.__code__.co_names:
+        raise RuntimeError(
+            "transformers' _flash_attention_forward no longer calls _is_packed_sequence; "
+            "update patch_transformers_flash_packed_memo."
+        )
+
+    @torch.compiler.disable
+    @functools.wraps(fn)
+    def memoized(position_ids, batch_size):
+        if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
+            return False
+        if getattr(position_ids, _UNPACKED_ARANGE_ATTR, False):
+            return False
+        if position_ids.is_inference():
+            return fn(position_ids, batch_size)
+        memo = getattr(position_ids, _PACKED_MEMO_ATTR, None)
+        ver = position_ids._version
+        if memo is None or memo[0] != ver or memo[1] != batch_size:
+            res = bool(fn(position_ids, batch_size))
+            memo = (ver, batch_size, res)
+            setattr(position_ids, _PACKED_MEMO_ATTR, memo)
+        return memo[2]
+
+    memoized._halo_packed_memo = True
+    flash_utils._is_packed_sequence = memoized
+
+
+def clear_pending_attention_mask_check(device: torch.device | None = None) -> None:
+    """Drop any unconsumed prefetched ``attention_mask.bool().all()`` check."""
+    if device is None:
+        _pending_mask_check.clear()
+        return
+    _pending_mask_check.pop(device.index or 0, None)
+
+
+def prefetch_attention_mask_all_ones(attention_mask: torch.Tensor | None) -> None:
+    """Overlap a 1-byte ``attention_mask.bool().all()`` D2H check on a side stream ahead of backbone forward."""
+    if not (
+        isinstance(attention_mask, torch.Tensor)
+        and attention_mask.is_cuda
+        and attention_mask.ndim == 2
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    dev_idx = attention_mask.device.index or 0
+    bufs = _mask_check_buffers.get(dev_idx)
+    if bufs is None:
+        dev = attention_mask.device
+        bufs = [
+            torch.empty((), dtype=torch.bool, pin_memory=True),
+            torch.cuda.Stream(device=dev),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        ]
+        _mask_check_buffers[dev_idx] = bufs
+    host_pin, d2h_stream, ready_ev, done_ev = bufs
+    cur = torch.cuda.current_stream(attention_mask.device)
+    dev_flag = attention_mask.bool().all()
+    ready_ev.record(cur)
+    d2h_stream.wait_event(ready_ev)
+    with torch.cuda.stream(d2h_stream):
+        host_pin.copy_(dev_flag, non_blocking=True)
+        done_ev.record(d2h_stream)
+    dev_flag.record_stream(d2h_stream)
+    _pending_mask_check[dev_idx] = (
+        weakref.ref(attention_mask),
+        attention_mask.data_ptr(),
+        attention_mask.numel(),
+        done_ev,
+        host_pin,
+    )
+
+
+def consume_attention_mask_all_ones(attention_mask: torch.Tensor) -> bool:
+    """Return whether 2D ``attention_mask`` is all-ones, reusing any prefetched side-stream D2H result."""
+    if not attention_mask.is_cuda:
+        return bool(attention_mask.bool().all().item())
+    dev_idx = attention_mask.device.index or 0
+    pending = _pending_mask_check.pop(dev_idx, None)
+    if (
+        pending is not None
+        and pending[0]() is attention_mask
+        and pending[1] == attention_mask.data_ptr()
+        and pending[2] == attention_mask.numel()
+    ):
+        pending[3].synchronize()
+        return bool(pending[4].item())
+    return bool(attention_mask.bool().all().item())
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):

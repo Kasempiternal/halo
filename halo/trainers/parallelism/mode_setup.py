@@ -121,6 +121,8 @@ class ModeSetupMixin:
         elif config.is_cp_mode:
             self._adopt_cp_wrapper()
             self._apply_cp_fsdp2()
+            if self._fsdp_wrapped and getattr(self.accelerator, "scaler", None) is None:
+                self._install_dp_clip()
             mode = "CP"
         elif config.is_tp_mode:
             self._device_mesh = require_tp_mesh(getattr(self._top_level_model(), "_device_mesh", None), config.tp_size)
@@ -146,6 +148,10 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+                if self._fsdp_wrapped and getattr(self.accelerator, "scaler", None) is None:
+                    self._install_dp_clip()
+        elif getattr(self.accelerator, "scaler", None) is None and torch.cuda.is_available():
+            self._install_dp_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

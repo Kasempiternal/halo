@@ -247,7 +247,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
+        bundle = getattr(self, "_coalesced_step_log", None)
+        state = getattr(self, "state", None)
+        if (
+            mode == "train"
+            and bundle is not None
+            and state is not None
+            and bundle["step"] == state.global_step
+            and bundle["wm_world"] is not None
+        ):
+            world = bundle["wm_world"]
+            bundle["wm_world"] = None
+        else:
+            world = self._loss_metrics[mode].flush()
         if not world:
             return
         # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.

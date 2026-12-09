@@ -17,6 +17,7 @@ from halo.config_validation import differs_from_default
 from halo.models.introspection.module_tree import embedding_module
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_fp8_sqrtv import box_fp8_state_dict
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.optimizers.stochastic_rounding import (
@@ -262,16 +263,22 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
         return sd
 
     def load_state_dict(self, state_dict: dict) -> None:
-        super().load_state_dict(state_dict)
+        super().load_state_dict(box_fp8_state_dict(state_dict))
         # Upstream's ``param_groups`` property shadows the slot the base restore writes, so restored hyperparameters
         # land in an unread attribute.
         for live, saved in zip(self.param_groups, state_dict["param_groups"], strict=True):
             live.update({k: v for k, v in saved.items() if k != "params"})
         if self.scalar_optimizer is None:
             return
+        self.scalar_optimizer._fused_meta_cache.clear()
+        self.scalar_optimizer._fp8_meta_cache.clear()
+        fp8_dev_cache: dict[torch.device, bool] = {}
         scalar_ids = {id(p) for g in self.scalar_optimizer.param_groups for p in g["params"]}
         for p in [p for p in self.state if id(p) in scalar_ids]:
-            self.scalar_optimizer.state[p] = self.state.pop(p)
+            entry = self.state.pop(p)
+            if isinstance(entry, dict):
+                self.scalar_optimizer._restore_state_entry(p, entry, fp8_dev_cache)
+            self.scalar_optimizer.state[p] = entry
 
 
 def build_muon_optimizer(
