@@ -1218,9 +1218,12 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
             loss_sum = hidden.new_zeros((), dtype=torch.float32)
             correct_sum = hidden.new_zeros((), dtype=torch.int64)
             inv_denom_arg = inv_denom_t if has_inv_denom_ptr else empty
-            use_cuda_ce = env_flag("HALO_CUDA_SOFTCAP_CE", True)
+            deterministic = torch.are_deterministic_algorithms_enabled()
+            use_cuda_ce = env_flag("HALO_CUDA_SOFTCAP_CE", True) and not deterministic
             cuda_ext = get_softcap_ce_cuda_ext() if (device.type == "cuda" and use_cuda_ce) else None
-            use_mufu_ce = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
+            use_mufu_ce = (
+                device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9 and not deterministic
+            )
 
             for start in range(0, n_valid, chunk):
                 end_valid = min(start + chunk, n_valid)

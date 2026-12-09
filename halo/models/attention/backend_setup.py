@@ -50,7 +50,7 @@ _PACKED_MEMO_ATTR = "_halo_is_packed_seq"
 _UNPACKED_ARANGE_ATTR = "_halo_unpacked_arange"
 _mask_check_buffers: dict[int, list[Any]] = {}
 _pending_mask_check: dict[
-    int, tuple[weakref.ReferenceType[torch.Tensor], int, int, torch.cuda.Event, torch.Tensor]
+    int, tuple[weakref.ReferenceType[torch.Tensor], int, int, int, torch.cuda.Event, torch.Tensor]
 ] = {}
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
