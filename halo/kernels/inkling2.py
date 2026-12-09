@@ -1204,21 +1204,43 @@ class _FusedRMSNorm(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             dx = torch.empty_like(x2d)
             if n_rows > 0:
-                _rms_norm_bwd_dx_kernel[(n_rows,)](
-                    x2d,
-                    w1d,
-                    dy2d,
-                    rstd,
-                    dx,
-                    n_rows,
-                    x2d.stride(0),
-                    dy2d.stride(0),
-                    dx.stride(0),
-                    H=hidden,
-                    BLOCK_H=_BAR_BLOCK_H,
-                    EXACT_H=(hidden % _BAR_BLOCK_H == 0),
-                    num_warps=4,
-                )
+                if (
+                    hidden == 2304
+                    and x2d.is_cuda
+                    and x2d.dtype in (torch.bfloat16, torch.float32)
+                    and w1d.dtype in (torch.bfloat16, torch.float32)
+                    and dy2d.dtype in (torch.bfloat16, torch.float32)
+                    and rstd.dtype == torch.float32
+                    and rstd.is_contiguous()
+                    and x2d.stride(-1) == 1
+                    and dy2d.stride(-1) == 1
+                    and w1d.is_contiguous()
+                    and (x2d.data_ptr() & 15) == 0
+                    and (dy2d.data_ptr() & 15) == 0
+                    and (dx.data_ptr() & 15) == 0
+                    and (w1d.data_ptr() & 15) == 0
+                    and (x2d.stride(0) * x2d.element_size() & 15) == 0
+                    and (dy2d.stride(0) * dy2d.element_size() & 15) == 0
+                    and os.environ.get("HALO_CUDA_RMS_BWD", "1") != "0"
+                    and (ext := _get_ink2_fused_ext()) is not None
+                ):
+                    ext.rms_norm_bwd_dx_2304(x2d, w1d, dy2d, rstd, dx)
+                else:
+                    _rms_norm_bwd_dx_kernel[(n_rows,)](
+                        x2d,
+                        w1d,
+                        dy2d,
+                        rstd,
+                        dx,
+                        n_rows,
+                        x2d.stride(0),
+                        dy2d.stride(0),
+                        dx.stride(0),
+                        H=hidden,
+                        BLOCK_H=_BAR_BLOCK_H,
+                        EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                        num_warps=4,
+                    )
             dx = dx.view(ctx.shape)
         if ctx.needs_input_grad[1]:
             if n_rows > 0:
@@ -1650,6 +1672,7 @@ class _FusedShortConv(torch.autograd.Function):
             and (not has_mask or mask_c.element_size() == 1)
             and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
             and (not has_res or (res_c.dtype in (torch.bfloat16, torch.float32) and (res_c.data_ptr() & 15) == 0))
+            and (batch * seq_len <= 1024)
             and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
         ):
             ext = _get_ink2_fused_ext()
@@ -1751,6 +1774,7 @@ class _FusedShortConv(torch.autograd.Function):
                     and (not has_mask or mask_c.element_size() == 1)
                     and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
                     and (not fuse_dres or ctx.res_dtype in (torch.bfloat16, torch.float32))
+                    and (batch * seq_len <= 1024)
                     and os.environ.get("HALO_CUDA_SHORT_CONV", "1") != "0"
                 ):
                     ext = _get_ink2_fused_ext()
@@ -3778,7 +3802,8 @@ _lora_side_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def _get_lora_side_stream(x2d: torch.Tensor) -> torch.cuda.Stream | None:
-    if not x2d.is_cuda or x2d.shape[0] == 0 or x2d.shape[0] > 2048:
+    max_t = int(os.environ.get("HALO_LORA_STREAM_MAX_T", "6144"))
+    if not x2d.is_cuda or x2d.shape[0] == 0 or x2d.shape[0] > max_t:
         return None
     if os.environ.get("HALO_LORA_WGRAD_STREAM", "1") == "0":
         return None
@@ -4263,6 +4288,71 @@ def _router_fwd_tf32x3_splitk_kernel(
     tl.store(part_ptr + pid_k.to(tl.int64) * sp_k + rm[:, None] * sp_m + re[None, :], acc, mask=m_ok[:, None])
 
 
+_router_bf16x3_cache: dict[int, tuple[weakref.ref[torch.Tensor], int, int, tuple[int, ...], torch.device, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_router_bf16x3_slices(w_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if w_c.requires_grad or w_c.dtype != torch.float32:
+        return None
+    key = id(w_c)
+    ptr = w_c.data_ptr()
+    ver = w_c._version
+    shape = tuple(w_c.shape)
+    entry = _router_bf16x3_cache.get(key)
+    if entry is not None and entry[0]() is w_c and entry[1] == ptr and entry[2] == ver and entry[3] == shape and entry[4] == w_c.device:
+        return entry[5], entry[6], entry[7]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    w0 = w_c.to(torch.bfloat16).contiguous()
+    r1 = w_c - w0.float()
+    w1 = r1.to(torch.bfloat16).contiguous()
+    w2 = (r1 - w1.float()).to(torch.bfloat16).contiguous()
+    if len(_router_bf16x3_cache) > 128:
+        _router_bf16x3_cache.clear()
+    _router_bf16x3_cache[key] = (weakref.ref(w_c), ptr, ver, shape, w_c.device, w0, w1, w2)
+    return w0, w1, w2
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _router_fwd_bf16x3_splitk_kernel(
+    x_ptr,
+    w0_ptr,
+    w1_ptr,
+    w2_ptr,
+    out_ptr,
+    n_rows,
+    sx_m,
+    sw_e,
+    so_k,
+    so_m,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Exact 24-bit Ozaki bf16x3 router GEMM for exact bf16 inputs and decomposed fp32 frozen weights."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    re = tl.arange(0, E)
+    m_ok = rm < n_rows
+    k_per_split: tl.constexpr = H // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc0 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_M, E), dtype=tl.float32)
+    for k_off in range(0, k_per_split, BLOCK_K):
+        rk = k_start + k_off + tl.arange(0, BLOCK_K)
+        x_t = tl.load(x_ptr + rm[:, None] * sx_m + rk[None, :], mask=m_ok[:, None], other=0.0)
+        w_idx = re[None, :] * sw_e + rk[:, None]
+        acc0 = tl.dot(x_t, tl.load(w0_ptr + w_idx), acc0, out_dtype=tl.float32)
+        acc1 = tl.dot(x_t, tl.load(w1_ptr + w_idx), acc1, out_dtype=tl.float32)
+        acc2 = tl.dot(x_t, tl.load(w2_ptr + w_idx), acc2, out_dtype=tl.float32)
+    res = acc0 + (acc1 + acc2)
+    tl.store(out_ptr + pid_k * so_k + rm[:, None] * so_m + re[None, :], res, mask=m_ok[:, None])
+
+
 @triton.jit(do_not_specialize=["n_rows"])
 def _router_fwd_tf32x3_kernel(
     x_ptr,
@@ -4358,48 +4448,73 @@ class _FusedLinearSigmoidBiasedTopK(torch.autograd.Function):
         w_c = weight if weight.is_contiguous() else weight.contiguous()
         e_pad = triton.next_power_of_2(n_experts)
         if n_rows > 0 and n_experts == e_pad and n_experts >= 16 and hidden % 64 == 0:
-            # Keep tf32x3 on router projections to match upstream fp32 routing without top-k boundary flips.
-            # At small n_rows (e.g. 1024 -> 32 CTAs), Split-K saturates all 132 H100 SMs deterministically.
-            split_k = 4 if (n_rows <= 2048 and hidden % 256 == 0) else (2 if (n_rows <= 4096 and hidden % 128 == 0) else 1)
-            if split_k > 1:
-                block_m = 16 if n_rows <= 1024 else 32
-                part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
-                _router_fwd_tf32x3_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
-                    x_c,
-                    w_c,
-                    part,
-                    n_rows,
-                    x_c.stride(0),
-                    w_c.stride(0),
-                    part.stride(0),
-                    part.stride(1),
-                    H=hidden,
-                    E=n_experts,
-                    SPLIT_K=split_k,
-                    BLOCK_M=block_m,
-                    BLOCK_K=64,
-                    num_warps=4,
-                    num_stages=4,
-                )
-                logits = part.sum(dim=0)
+            bf16_slices = (
+                _get_router_bf16x3_slices(w_c)
+                if (x_c.dtype == torch.bfloat16 and os.environ.get("HALO_ROUTER_BF16X3", "1") != "0")
+                else None
+            )
+            if bf16_slices is not None and hidden % 256 == 0:
+                w0, w1, w2 = bf16_slices
+                block_m = 32 if n_rows <= 1024 else 64
+                split_k = 4 if n_rows <= 2048 else (3 if (n_rows <= 4096 and hidden % 192 == 0) else 2)
+                if split_k == 1:
+                    logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_bf16x3_splitk_kernel[(triton.cdiv(n_rows, block_m), 1)](
+                        x_c, w0, w1, w2, logits, n_rows, x_c.stride(0), w0.stride(0),
+                        0, logits.stride(0), H=hidden, E=n_experts, SPLIT_K=1, BLOCK_M=block_m, BLOCK_K=64,
+                        num_warps=4, num_stages=3,
+                    )
+                else:
+                    part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_bf16x3_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
+                        x_c, w0, w1, w2, part, n_rows, x_c.stride(0), w0.stride(0),
+                        part.stride(0), part.stride(1), H=hidden, E=n_experts, SPLIT_K=split_k,
+                        BLOCK_M=block_m, BLOCK_K=64, num_warps=4, num_stages=3,
+                    )
+                    logits = part.sum(dim=0)
             else:
-                logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
-                _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
-                    x_c,
-                    w_c,
-                    logits,
-                    n_rows,
-                    x_c.stride(0),
-                    w_c.stride(0),
-                    logits.stride(0),
-                    H=hidden,
-                    E=n_experts,
-                    BLOCK_M=32,
-                    BLOCK_K=64,
-                    IS_BF16=False,
-                    num_warps=4,
-                    num_stages=4,
-                )
+                # Keep tf32x3 on router projections to match upstream fp32 routing without top-k boundary flips.
+                # At small n_rows (e.g. 1024 -> 32 CTAs), Split-K saturates all 132 H100 SMs deterministically.
+                split_k = 4 if (n_rows <= 2048 and hidden % 256 == 0) else (2 if (n_rows <= 4096 and hidden % 128 == 0) else 1)
+                if split_k > 1:
+                    block_m = 16 if n_rows <= 1024 else 32
+                    part = torch.empty((split_k, n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_tf32x3_splitk_kernel[(triton.cdiv(n_rows, block_m), split_k)](
+                        x_c,
+                        w_c,
+                        part,
+                        n_rows,
+                        x_c.stride(0),
+                        w_c.stride(0),
+                        part.stride(0),
+                        part.stride(1),
+                        H=hidden,
+                        E=n_experts,
+                        SPLIT_K=split_k,
+                        BLOCK_M=block_m,
+                        BLOCK_K=64,
+                        num_warps=4,
+                        num_stages=4,
+                    )
+                    logits = part.sum(dim=0)
+                else:
+                    logits = torch.empty((n_rows, n_experts), device=flat.device, dtype=torch.float32)
+                    _router_fwd_tf32x3_kernel[(triton.cdiv(n_rows, 32),)](
+                        x_c,
+                        w_c,
+                        logits,
+                        n_rows,
+                        x_c.stride(0),
+                        w_c.stride(0),
+                        logits.stride(0),
+                        H=hidden,
+                        E=n_experts,
+                        BLOCK_M=32,
+                        BLOCK_K=64,
+                        IS_BF16=False,
+                        num_warps=4,
+                        num_stages=4,
+                    )
         else:
             with torch.amp.autocast("cuda", enabled=False):
                 logits = F.linear(x_c.float(), w_c.float())

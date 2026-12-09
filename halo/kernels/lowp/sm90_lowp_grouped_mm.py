@@ -33,8 +33,8 @@ _ext: Any = None
 _load_failed = False
 _hopper_cache: dict[int, bool] = {}
 _s_bf16_cache: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.device, torch.Tensor]] = {}
-_w_fwd_cache: dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.device, torch.Tensor, torch.Tensor]] = {}
-_WFWD_MAX_M_TOT = 16384  # Side-cache TM=256 contiguous FWD weights at mu<=128 (1024x1, 2048x1; >30 GiB headroom).
+_w_fwd_cache: dict[tuple[int, int, bool], tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.device, torch.Tensor, torch.Tensor]] = {}
+_WFWD_MAX_M_TOT = 49152  # Side-cache TM=256 contiguous gate/up FWD weights (set cap by env or caller).
 
 
 def is_hopper_device(device: torch.device | None = None) -> bool:
@@ -169,15 +169,16 @@ def _get_nvfp4_scales_bf16(ext: Any, scales: torch.Tensor, m_tot: int) -> torch.
 
 
 def _get_nvfp4_fwd_contig(
-    ext: Any, data: torch.Tensor, s_bf16: torch.Tensor, tm: int, m_tot: int
+    ext: Any, data: torch.Tensor, s_bf16: torch.Tensor, tm: int, m_tot: int, *, glu_paired: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if os.environ.get("HALO_SM90_LOWP_WFWD", "1") == "0" or tm != 256:
         return None
-    if (data.shape[1] % tm) != 0 or m_tot > _WFWD_MAX_M_TOT:
+    limit = _WFWD_MAX_M_TOT if glu_paired else 16384
+    if (data.shape[1] % tm) != 0 or m_tot > limit:
         if _w_fwd_cache and not torch.cuda.is_current_stream_capturing():
             _w_fwd_cache.clear()
         return None
-    key = (data.data_ptr(), tm)
+    key = (data.data_ptr(), tm, glu_paired)
     shape = tuple(data.shape)
     entry = _w_fwd_cache.get(key)
     if entry is not None:
@@ -186,7 +187,7 @@ def _get_nvfp4_fwd_contig(
             return wf, sf
     if torch.cuda.is_current_stream_capturing():
         return None
-    wf, sf = ext.pack_nvfp4_fwd_contig(data, s_bf16, tm)
+    wf, sf = ext.pack_nvfp4_fwd_contig_glu(data, s_bf16, tm) if glu_paired else ext.pack_nvfp4_fwd_contig(data, s_bf16, tm)
     _w_fwd_cache[key] = (weakref.ref(data), shape, data.device, wf, sf)
     return wf, sf
 
@@ -246,20 +247,22 @@ def _select_cfg(
             if can_256:
                 return 7
             return 4 if can_192 else 0
-        if m_avg <= 170.0 and can_256:
-            return 7
+        if m_avg <= 170.0 and m_out >= 2304 and can_192:
+            return 5
         return 2
     if m_avg <= 90.0:
         if can_256 and wfwd_ok:
             return 7
         return 4 if can_192 else 0
     if m_avg <= 170.0:
-        if can_256 and wfwd_ok and k_in < 2304:
+        if can_256 and wfwd_ok and k_in >= 2304:
             return 7
         return 5 if can_192 else 2
-    if m_avg <= 450.0:
+    if m_avg <= 220.0:
         return 5 if can_192 else 2
-    return 5 if (can_192 and m_out < 2304) else 2
+    if k_in < 2304:
+        return 2
+    return 5 if can_192 else 2
 
 
 def _gather_bf16_rows(mat: torch.Tensor, gather_idx: torch.Tensor) -> torch.Tensor:
@@ -317,11 +320,106 @@ def sm90_lowp_grouped_mm(
                 if wf_pair is not None:
                     wf, sf = wf_pair
                     return ext.nvfp4_grouped_mm_v9(x_c, wf, sf, bank.global_scale, offs_i32, False, cfg, True, 1)
-            return ext.nvfp4_grouped_mm_v9(x_c, bank.data, s_bf16, bank.global_scale, offs_i32, is_dgrad, cfg, True, 0)
+            m_avg = x_c.shape[0] / max(1, bank.num_experts)
+            l2_flag = 8 if (is_dgrad and 90.0 < m_avg <= 170.0 and cfg in (2, 5)) else 0
+            return ext.nvfp4_grouped_mm_v9(x_c, bank.data, s_bf16, bank.global_scale, offs_i32, is_dgrad, cfg, True, l2_flag)
         return ext.nvfp4_grouped_mm_v9(
             x_c, bank.data, bank.scales.view(torch.uint8), bank.global_scale, offs_i32, is_dgrad, cfg, False, 0
         )
     return ext.mxfp8_grouped_mm_v9(x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, is_dgrad, cfg)
+
+
+def sm90_lowp_grouped_mm_glu_fwd(
+    mat: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor,
+    gc: float,
+    uc: float,
+    gather_idx: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused gate_up forward + softcapped SiLU GLU epilogue (returns ``(gate_up, act)``)."""
+    if os.environ.get("HALO_SM90_FUSE_GLU_FWD", "0") != "1":
+        return None
+    ext = _get_ext()
+    if ext is None or (bank.out_features % 256) != 0:
+        return None
+    if not supports_sm90_lowp_grouped_mm(mat, bank, offs):
+        return None
+    if gather_idx is not None:
+        mat = _gather_bf16_rows(mat, gather_idx)
+    x_c = mat if (mat.is_contiguous() and (mat.data_ptr() & 15) == 0) else mat.contiguous()
+    if (x_c.data_ptr() & 15) != 0:
+        return None
+    offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+    m_avg = x_c.shape[0] / max(1, bank.num_experts)
+    if bank.quant_format == "nvfp4":
+        s_bf16 = _get_nvfp4_scales_bf16(ext, bank.scales, x_c.shape[0])
+        if s_bf16 is None:
+            return None
+        if m_avg <= 170.0 or m_avg >= 320.0:
+            wf_pair = _get_nvfp4_fwd_contig(ext, bank.data, s_bf16, 256, x_c.shape[0], glu_paired=True)
+            if wf_pair is not None:
+                wf, sf = wf_pair
+                return ext.nvfp4_grouped_mm_glu_fwd(x_c, wf, sf, bank.global_scale, offs_i32, 7, True, gc, uc)
+        cfg = 0 if m_avg <= 90.0 else 2
+        return ext.nvfp4_grouped_mm_glu_fwd(x_c, bank.data, s_bf16, bank.global_scale, offs_i32, cfg, False, gc, uc)
+    cfg = 0 if m_avg <= 90.0 else 2
+    return ext.mxfp8_grouped_mm_glu_fwd(x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, cfg, gc, uc)
+
+
+def sm90_lowp_grouped_mm_glu_bwd_adjoint(
+    grad_out: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor,
+    gate_up: torch.Tensor,
+    weights: torch.Tensor,
+    write_dgu: bool,
+    write_dw: bool,
+    gc: float,
+    uc: float,
+    gather_idx: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
+    """Fused down_proj dgrad + softcapped SiLU GLU adjoint backward (eliminates ``u_grad`` round-trip)."""
+    if os.environ.get("HALO_SM90_FUSE_GLU_BWD", "0") != "1":
+        return None
+    ext = _get_ext()
+    if ext is None or (bank.in_features % 64) != 0:
+        return None
+    if gate_up.dtype != torch.bfloat16 or weights.dtype != torch.bfloat16:
+        return None
+    if not (gate_up.is_contiguous() and (gate_up.data_ptr() & 15) == 0 and (bank.in_features & 7) == 0):
+        return None
+    if not supports_sm90_lowp_grouped_mm(grad_out, bank, offs):
+        return None
+    if gather_idx is not None:
+        grad_out = _gather_bf16_rows(grad_out, gather_idx)
+    x_c = grad_out if (grad_out.is_contiguous() and (grad_out.data_ptr() & 15) == 0) else grad_out.contiguous()
+    if (x_c.data_ptr() & 15) != 0:
+        return None
+    offs_i32 = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+    w_c = weights if weights.is_contiguous() else weights.contiguous()
+    m_avg = x_c.shape[0] / max(1, bank.num_experts)
+    can_192 = (bank.in_features % 192) == 0
+    can_256 = (bank.in_features % 256) == 0
+    if bank.quant_format == "nvfp4":
+        s_bf16 = _get_nvfp4_scales_bf16(ext, bank.scales, x_c.shape[0])
+        if s_bf16 is None:
+            return None
+        if m_avg <= 170.0 and can_256:
+            cfg = 7
+        elif m_avg <= 90.0:
+            cfg = 4 if can_192 else 0
+        else:
+            cfg = 2
+        return ext.nvfp4_grouped_mm_glu_bwd(
+            x_c, bank.data, s_bf16, bank.global_scale, offs_i32, gate_up, w_c, cfg, write_dgu, write_dw, gc, uc
+        )
+    cfg = (4 if can_192 else 0) if m_avg <= 90.0 else 2
+    return ext.mxfp8_grouped_mm_glu_bwd(
+        x_c, bank.data.view(torch.uint8), bank.scales, offs_i32, gate_up, w_c, cfg, write_dgu, write_dw, gc, uc
+    )
 
 
 def warm_sm90_lowp_grouped_mm(device: torch.device | None = None) -> bool:

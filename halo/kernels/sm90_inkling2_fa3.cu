@@ -825,7 +825,7 @@ void sm90_fa3_bwd_dkv_kernel(
   }
 
   if (wg == 0) {
-    setmaxnreg_dec<40>();
+    setmaxnreg_dec<24>();
     int stage = 0, ep = 1;
     for (int qi = 0; qi < total_q; ++qi) {
       if (qi >= STAGES) mbar_wait(ebar + stage * 8u, ep);
@@ -868,7 +868,7 @@ void sm90_fa3_bwd_dkv_kernel(
       if (++stage == STAGES) { stage = 0; ep = (qi + 1 >= STAGES) ? (ep ^ 1) : 0; }
     }
   } else {
-    setmaxnreg_inc<232>();
+    setmaxnreg_inc<240>();
     const int c_wg = wg - 1;
     const int warp = ltid >> 5;
     const int lane = ltid & 31;
@@ -1047,6 +1047,14 @@ void sm90_fa3_bwd_dkv_kernel(
 //    Fuses drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] directly in 8 FP32 regs!
 //    Deletes db_view + _drs_from_dbskew completely!
 // ============================================================================
+
+__device__ __forceinline__ void pin_p4x4(uint32_t p[4][4]) {
+  #pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+    asm volatile("" : "+r"(p[ks][0]), "+r"(p[ks][1]), "+r"(p[ks][2]), "+r"(p[ks][3]));
+  }
+}
+
 template <int STAGES, bool IS_SLIDING, bool HAS_FIRST_KEY, bool HAS_PADDING, bool WRITE_DRS>
 __global__ __launch_bounds__(384, 1)
 void sm90_fa3_bwd_dq_drs_kernel(
@@ -1189,7 +1197,6 @@ void sm90_fa3_bwd_dq_drs_kernel(
     const uint32_t my_sQ  = sQ_base  + uint32_t(c_wg) * kKVBytes;
     const uint32_t my_sdO = sdO_base + uint32_t(c_wg) * kKVBytes;
     const uint32_t my_sU  = sU_base  + uint32_t(c_wg) * kUBytes;
-    const int wg_bar = (c_wg == 0) ? 2 : 3;
 
     load_64x128_sw128(my_sQ,  Q  + int64_t(b) * sq_b  + int64_t(h_q) * sq_h,  sq_s,  q0, S, ltid);
     load_64x128_sw128(my_sdO, dO + int64_t(b) * sdo_b + int64_t(h_q) * sdo_h, sdo_s, q0, S, ltid);
@@ -1256,16 +1263,31 @@ void sm90_fa3_bwd_dq_drs_kernel(
       const uint32_t srp = sRP_base + stage * kRPBytes + uint32_t(c_wg) * 2048u;
       const bool is_near = (q0 - (kv0 + 63) < extent);
 
-      if (is_near) {
-        compute_u_rs_to_smem(my_sU, srp, rs0, rs1, rs2, rs3, r0, r8, t, wg_bar);
-      }
-
       float qk[32], dp[32];
-      mma_64x128_64x128_t(qk, my_sQ, sk);
-      mma_64x128_64x128_t(dp, my_sdO, sv);
-      wgmma_wait<0>();
+      if (is_near) {
+        // Overlap U_0 store behind Q@K^T, and U_1 store + bias add + exp2 behind dO@V^T!
+        float u[32];
+        wgmma_fence();
+        wgmma_rs_kk_64(u, rs0, rs1, rs2, rs3, desc_core_k16(srp), 0);
+        wgmma_commit();
+        mma_64x128_64x128_t(qk, my_sQ, sk);
+        wgmma_wait<1>();
+        fence_f32(u, 32);
+        store_u_half(my_sU, u, r0, r8, t, 0);
+        wgmma_fence();
+        wgmma_rs_kk_64(u, rs0, rs1, rs2, rs3, desc_core_k16(srp + 2048u), 0);
+        wgmma_commit();
+        mma_64x128_64x128_t(dp, my_sdO, sv);
+        wgmma_wait<1>(); // qk and u1 complete; dp = dO@V^T continues asynchronously!
+        fence_f32(u, 32);
+        store_u_half(my_sU, u, r0, r8, t, 64);
+        __syncwarp(0xFFFFFFFFu);
+      } else {
+        mma_64x128_64x128_t(qk, my_sQ, sk);
+        mma_64x128_64x128_t(dp, my_sdO, sv);
+        wgmma_wait<1>();
+      }
       fence_f32(qk, 32);
-      fence_f32(dp, 32);
 
       #pragma unroll
       for (int i = 0; i < 32; ++i) qk[i] *= qk_scale_log2;
@@ -1281,15 +1303,17 @@ void sm90_fa3_bwd_dq_drs_kernel(
           (kv0 + 63 <= q0) &&
           ((!IS_SLIDING) || ((q0 + 63) - kv0 < eff_ext));
 
-      #pragma unroll
-      for (int sg = 0; sg < 8; ++sg) {
-        float p00, p01, p80, p81;
-        if (interior) {
-          p00 = fast_exp2(qk[4 * sg + 0] - lse0);
-          p01 = fast_exp2(qk[4 * sg + 1] - lse0);
-          p80 = fast_exp2(qk[4 * sg + 2] - lse8);
-          p81 = fast_exp2(qk[4 * sg + 3] - lse8);
-        } else {
+      if (interior) {
+        #pragma unroll
+        for (int sg = 0; sg < 8; ++sg) {
+          qk[4 * sg + 0] = fast_exp2(qk[4 * sg + 0] - lse0);
+          qk[4 * sg + 1] = fast_exp2(qk[4 * sg + 1] - lse0);
+          qk[4 * sg + 2] = fast_exp2(qk[4 * sg + 2] - lse8);
+          qk[4 * sg + 3] = fast_exp2(qk[4 * sg + 3] - lse8);
+        }
+      } else {
+        #pragma unroll
+        for (int sg = 0; sg < 8; ++sg) {
           int k0 = kv0 + sg * 8 + 2 * t, k1 = k0 + 1;
           bool v0ok = (k0 < S) && (!HAS_PADDING || valid_kv[int64_t(b) * S + k0] != 0);
           bool v1ok = (k1 < S) && (!HAS_PADDING || valid_kv[int64_t(b) * S + k1] != 0);
@@ -1298,38 +1322,43 @@ void sm90_fa3_bwd_dq_drs_kernel(
           bool ok01 = q0_ok && v1ok && (d01 >= 0) && (!IS_SLIDING || d01 < window) && (!HAS_FIRST_KEY || k1 >= fk0);
           bool ok80 = q8_ok && v0ok && (d80 >= 0) && (!IS_SLIDING || d80 < window) && (!HAS_FIRST_KEY || k0 >= fk8);
           bool ok81 = q8_ok && v1ok && (d81 >= 0) && (!IS_SLIDING || d81 < window) && (!HAS_FIRST_KEY || k1 >= fk8);
-          p00 = ok00 ? fast_exp2(qk[4 * sg + 0] - lse0) : 0.0f;
-          p01 = ok01 ? fast_exp2(qk[4 * sg + 1] - lse0) : 0.0f;
-          p80 = ok80 ? fast_exp2(qk[4 * sg + 2] - lse8) : 0.0f;
-          p81 = ok81 ? fast_exp2(qk[4 * sg + 3] - lse8) : 0.0f;
+          qk[4 * sg + 0] = ok00 ? fast_exp2(qk[4 * sg + 0] - lse0) : 0.0f;
+          qk[4 * sg + 1] = ok01 ? fast_exp2(qk[4 * sg + 1] - lse0) : 0.0f;
+          qk[4 * sg + 2] = ok80 ? fast_exp2(qk[4 * sg + 2] - lse8) : 0.0f;
+          qk[4 * sg + 3] = ok81 ? fast_exp2(qk[4 * sg + 3] - lse8) : 0.0f;
         }
-        dp[4 * sg + 0] = p00 * (dp[4 * sg + 0] - del0);
-        dp[4 * sg + 1] = p01 * (dp[4 * sg + 1] - del0);
-        dp[4 * sg + 2] = p80 * (dp[4 * sg + 2] - del8);
-        dp[4 * sg + 3] = p81 * (dp[4 * sg + 3] - del8);
+      }
+      wgmma_wait<0>(); // dO@V^T ready
+      fence_f32(dp, 32);
+      #pragma unroll
+      for (int sg = 0; sg < 8; ++sg) {
+        dp[4 * sg + 0] = qk[4 * sg + 0] * (dp[4 * sg + 0] - del0);
+        dp[4 * sg + 1] = qk[4 * sg + 1] * (dp[4 * sg + 1] - del0);
+        dp[4 * sg + 2] = qk[4 * sg + 2] * (dp[4 * sg + 2] - del8);
+        dp[4 * sg + 3] = qk[4 * sg + 3] * (dp[4 * sg + 3] - del8);
       }
 
       uint32_t ds_p[4][4];
       pack_s32_to_p4x4(dp, ds_p);
+      pin_p4x4(ds_p);
       fence_f32(dq, 64);
       mma_pv_64x64x128(dq, ds_p, sk);
 
-      // Accumulate drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] right in registers (no db_view!)
-      // Reuse my_sU as sU_ds[64, 128] (16384B = 1024 uint4 -> 8 zeros/thread) while dq WGMMA executes!
+      // Accumulate drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] with warp-local rows (0 bar.sync!)
+      // and a single 8-WGMMA commit group overlapped with dq += dS @ K!
       if constexpr (WRITE_DRS) {
         if (is_near) {
-          constexpr int kDStride = 136; // 64*136*2 = 17,408B == kUBytes; 272B/row eliminates SMEM ld_s32 bank conflicts!
-          if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
+          constexpr int kDStride = 136; // 272B = 17*16B per row -> 16B-aligned zeroing, 0 bank conflicts
+          __syncwarp(0xFFFFFFFFu);
           uint4 z = make_uint4(0, 0, 0, 0);
+          uint32_t row0_z = my_sU + uint32_t(r0 * kDStride) * 2u + uint32_t(t) * 16u;
+          uint32_t row8_z = my_sU + uint32_t(r8 * kDStride) * 2u + uint32_t(t) * 16u;
           #pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            st_s128(my_sU + uint32_t(i * 128 + ltid) * 16u, z);
+          for (int i = 0; i < 4; ++i) {
+            st_s128(row0_z + uint32_t(i) * 64u, z);
+            st_s128(row8_z + uint32_t(i) * 64u, z);
           }
-          if (ltid < 64) {
-            st_s128(my_sU + 16384u + uint32_t(ltid) * 16u, z);
-          }
-          if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
-          // Scatter-skew pre-packed ds_p bf16 pairs (reuses pack_s32_to_p4x4 -> saves 32 F2FP insts/tile!).
+          __syncwarp(0xFFFFFFFFu);
           #pragma unroll
           for (int sg = 0; sg < 8; ++sg) {
             int j0 = sg * 8 + 2 * t;
@@ -1340,36 +1369,40 @@ void sm90_fa3_bwd_dq_drs_kernel(
             st_s16(my_sU + uint32_t(r8 * kDStride + r8 + 64 - j0) * 2u, uint16_t(p8 & 0xFFFFu));
             st_s16(my_sU + uint32_t(r8 * kDStride + r8 + 63 - j0) * 2u, uint16_t(p8 >> 16));
           }
-          if (c_wg == 0) bar_sync<2, 128>(); else bar_sync<3, 128>();
+          __syncwarp(0xFFFFFFFFu);
           fence_f32(drs, 8);
-          uint32_t ua0[4], ua1[4];
+          uint32_t ua[8][4];
           #pragma unroll
-          for (int ks = 0; ks < 8; ks += 2) {
+          for (int ks = 0; ks < 8; ++ks) {
             int c0 = ks * 16;
-            ua0[0] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 2 * t) * 2u);
-            ua0[1] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 2 * t) * 2u);
-            ua0[2] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 8 + 2 * t) * 2u);
-            ua0[3] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 8 + 2 * t) * 2u);
-            int c1 = c0 + 16;
-            ua1[0] = ld_s32(my_sU + uint32_t(r0 * kDStride + c1 + 2 * t) * 2u);
-            ua1[1] = ld_s32(my_sU + uint32_t(r8 * kDStride + c1 + 2 * t) * 2u);
-            ua1[2] = ld_s32(my_sU + uint32_t(r0 * kDStride + c1 + 8 + 2 * t) * 2u);
-            ua1[3] = ld_s32(my_sU + uint32_t(r8 * kDStride + c1 + 8 + 2 * t) * 2u);
-            asm volatile("" : "+r"(ua0[0]), "+r"(ua0[1]), "+r"(ua0[2]), "+r"(ua0[3]),
-                              "+r"(ua1[0]), "+r"(ua1[1]), "+r"(ua1[2]), "+r"(ua1[3]));
-            wgmma_fence();
-            wgmma_rs_mn_16(drs, ua0[0], ua0[1], ua0[2], ua0[3], desc_core_mn16(srp + uint32_t(ks) * 512u));
-            wgmma_rs_mn_16(drs, ua1[0], ua1[1], ua1[2], ua1[3], desc_core_mn16(srp + uint32_t(ks + 1) * 512u));
-            wgmma_commit();
-            wgmma_wait<0>();
-            asm volatile("" : "+r"(ua0[0]), "+r"(ua0[1]), "+r"(ua0[2]), "+r"(ua0[3]),
-                              "+r"(ua1[0]), "+r"(ua1[1]), "+r"(ua1[2]), "+r"(ua1[3]));
+            ua[ks][0] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 2 * t) * 2u);
+            ua[ks][1] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 2 * t) * 2u);
+            ua[ks][2] = ld_s32(my_sU + uint32_t(r0 * kDStride + c0 + 8 + 2 * t) * 2u);
+            ua[ks][3] = ld_s32(my_sU + uint32_t(r8 * kDStride + c0 + 8 + 2 * t) * 2u);
           }
+          #pragma unroll
+          for (int ks = 0; ks < 8; ++ks) {
+            asm volatile("" : "+r"(ua[ks][0]), "+r"(ua[ks][1]), "+r"(ua[ks][2]), "+r"(ua[ks][3]));
+          }
+          wgmma_fence();
+          #pragma unroll
+          for (int ks = 0; ks < 8; ++ks) {
+            wgmma_rs_mn_16(drs, ua[ks][0], ua[ks][1], ua[ks][2], ua[ks][3], desc_core_mn16(srp + uint32_t(ks) * 512u));
+          }
+          wgmma_commit();
+          wgmma_wait<0>();
+          #pragma unroll
+          for (int ks = 0; ks < 8; ++ks) {
+            asm volatile("" : "+r"(ua[ks][0]), "+r"(ua[ks][1]), "+r"(ua[ks][2]), "+r"(ua[ks][3]));
+          }
+          pin_p4x4(ds_p);
         } else {
           wgmma_wait<0>();
+          pin_p4x4(ds_p);
         }
       } else {
         wgmma_wait<0>();
+        pin_p4x4(ds_p);
       }
       if (lane == 0) mbar_arrive(ebar + stage * 8u);
       if (++stage == STAGES) { stage = 0; fp ^= 1; }
@@ -1458,6 +1491,23 @@ static inline void encode_tma_kv(CUtensorMap* out, const void* ptr, int total_ro
       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
       CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(KV) failed: ", int(r));
+}
+
+static inline void encode_tma_bf16_3d(
+    CUtensorMap* out, const void* ptr,
+    uint64_t d0, uint64_t d1, uint64_t d2,
+    uint64_t s1_bytes, uint64_t s2_bytes,
+    uint32_t b0, uint32_t b1, CUtensorMapSwizzle swz) {
+  cuuint64_t gdim[3] = {cuuint64_t(d0), cuuint64_t(d1), cuuint64_t(d2)};
+  cuuint64_t gstr[2] = {cuuint64_t(s1_bytes), cuuint64_t(s2_bytes)};
+  cuuint32_t bdim[3] = {b0, b1, 1u};
+  cuuint32_t estr[3] = {1u, 1u, 1u};
+  CUresult r = cuTensorMapEncodeTiled(
+      out, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 3, const_cast<void*>(ptr),
+      gdim, gstr, bdim, estr,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(3D) failed: ", int(r));
 }
 
 template <typename K>

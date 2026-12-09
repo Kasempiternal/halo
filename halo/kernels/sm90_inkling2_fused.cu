@@ -1749,6 +1749,37 @@ void moe_sort_place_128_k8_kernel(
   }
 }
 
+__global__ __launch_bounds__(288)
+void rms_norm_bwd_dx_2304_kernel(
+    const void* __restrict__ x, int64_t sx, bool x_bf16,
+    const void* __restrict__ w, bool w_bf16,
+    const void* __restrict__ dy, int64_t sdy, bool dy_bf16,
+    const float* __restrict__ rstd,
+    void* __restrict__ dx, int64_t sdx, bool dx_bf16,
+    int64_t T)
+{
+  const int64_t row = blockIdx.x;
+  if (row >= T) return;
+  const int col = threadIdx.x << 3;
+  float xv[8], wv[8], dyv[8];
+  load8_any(reinterpret_cast<const char*>(x) + (row * sx + col) * (x_bf16 ? 2 : 4), x_bf16, xv);
+  load8_any(reinterpret_cast<const char*>(w) + col * (w_bf16 ? 2 : 4), w_bf16, wv);
+  load8_any(reinterpret_cast<const char*>(dy) + (row * sdy + col) * (dy_bf16 ? 2 : 4), dy_bf16, dyv);
+  float dot = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float dw = dyv[i] * wv[i];
+    dyv[i] = dw;
+    dot = fmaf(dw, xv[i], dot);
+  }
+  __shared__ float sm[kWarps];
+  float r = rstd[row];
+  float coeff = (r * r * kInvH) * block_sum_288(dot, sm);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) xv[i] = r * fmaf(-coeff, xv[i], dyv[i]);
+  store8_any(reinterpret_cast<char*>(dx) + (row * sdx + col) * (dx_bf16 ? 2 : 4), dx_bf16, xv);
+}
+
 // === HOST ===
 static inline PtrList5 pack_ptrs(const std::vector<torch::Tensor>& ts) {
   PtrList5 out{};
@@ -2438,6 +2469,20 @@ moe_counting_sort_128_k8(torch::Tensor experts, torch::Tensor weights) {
   return {sorted_tok, sorted_wt, sorted_exp, offs, inv_map, dest, ok};
 }
 
+void rms_norm_bwd_dx_2304(
+    torch::Tensor x, torch::Tensor w, torch::Tensor dy, torch::Tensor rstd, torch::Tensor dx) {
+  int64_t T = x.size(0);
+  if (T == 0) return;
+  auto st = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  rms_norm_bwd_dx_2304_kernel<<<int(T), kThreads, 0, st>>>(
+      x.data_ptr(), x.stride(0), x.scalar_type() == torch::kBFloat16,
+      w.data_ptr(), w.scalar_type() == torch::kBFloat16,
+      dy.data_ptr(), dy.stride(0), dy.scalar_type() == torch::kBFloat16,
+      rstd.data_ptr<float>(),
+      dx.data_ptr(), dx.stride(0), dx.scalar_type() == torch::kBFloat16,
+      T);
+}
+
 } // namespace halo_ink2_fused
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2464,4 +2509,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("short_conv_k4_fwd", &halo_ink2_fused::short_conv_k4_fwd);
   m.def("short_conv_k4_bwd_dx", &halo_ink2_fused::short_conv_k4_bwd_dx);
   m.def("moe_counting_sort_128_k8", &halo_ink2_fused::moe_counting_sort_128_k8);
+  m.def("rms_norm_bwd_dx_2304", &halo_ink2_fused::rms_norm_bwd_dx_2304);
 }
