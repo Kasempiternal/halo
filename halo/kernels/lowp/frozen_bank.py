@@ -19,6 +19,11 @@ from torch.autograd import Function
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
+from halo.kernels.lowp.sm90_lowp_grouped_mm import (
+    sm90_lowp_grouped_mm,
+    supports_sm90_lowp_grouped_mm,
+    warm_sm90_lowp_grouped_mm,
+)
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
 
@@ -128,9 +133,21 @@ class FrozenExpertBank:
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
-    compiles it. A bank on the eager path launches nothing."""
+    compiles it. On Hopper (SM90) with supported banks, also warm the fused TMA+WGMMA grouped GEMM extension."""
     warmed = set()
+    sm90_ready: bool | None = None
     for bank in banks:
+        if (
+            bank.data.is_cuda
+            and bank.num_experts <= 256
+            and bank.out_features % 128 == 0
+            and bank.in_features % 128 == 0
+            and (bank.quant_format == "mxfp8" or (bank.global_scale is not None and bank.global_scale.ndim == 1))
+        ):
+            if sm90_ready is None:
+                sm90_ready = warm_sm90_lowp_grouped_mm(bank.data.device)
+            if sm90_ready:
+                continue
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
@@ -165,6 +182,10 @@ def frozen_bank_forward(
 ) -> torch.Tensor:
     """Forward grouped GEMM ``mat_a @ bank^T`` (no autograd wrapper; used by ``_FrozenBankGroupedMM`` and adjoint)."""
     offs_i32 = None if offs is None else offs.to(torch.int32)
+    if supports_sm90_lowp_grouped_mm(mat_a, bank, offs_i32):
+        out = sm90_lowp_grouped_mm(mat_a, bank, offs=offs_i32, is_dgrad=False)
+        if out is not None:
+            return out
     return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs_i32)
 
 
@@ -173,6 +194,10 @@ def frozen_bank_dgrad(
 ) -> torch.Tensor:
     """Input gradient ``grad_output @ bank`` for a frozen expert bank (no weight gradient)."""
     offs_i32 = None if offs is None else offs.to(torch.int32)
+    if supports_sm90_lowp_grouped_mm(grad_output, bank, offs_i32):
+        out = sm90_lowp_grouped_mm(grad_output, bank, offs=offs_i32, is_dgrad=True)
+        if out is not None:
+            return out
     weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
     grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs_i32, needs_a=True, needs_b=False)
     return grad_a

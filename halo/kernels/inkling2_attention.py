@@ -102,6 +102,7 @@ def _rb_skew_build_kernel(
 def _drs_from_dbskew_kernel(
     db_ptr,
     rp_ptr,
+    first_ptr,
     drs_ptr,
     q_start,
     q_len,
@@ -110,6 +111,7 @@ def _drs_from_dbskew_kernel(
     sdb_h,
     sdb_q,
     srp_r,
+    sfb,
     sdrs_b,
     sdrs_q,
     sdrs_h,
@@ -119,6 +121,7 @@ def _drs_from_dbskew_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
     MASK_CAUSAL: tl.constexpr = False,
+    MASK_FIRST_KEY: tl.constexpr = False,
 ):
     """Contract circular-skewed ``db_skew[b, ql, h, slot]`` against ``rp[r, (q - slot) & (EXTENT-1)]`` into ``drs``."""
     first_ql = tl.program_id(0)
@@ -138,6 +141,11 @@ def _drs_from_dbskew_kernel(
     b = tmp // n_reps
     ql = first_ql + rep * EXTENT
     q_abs = q_start + ql
+    max_dist = (
+        q_abs - tl.load(first_ptr + b.to(tl.int64) * sfb + q_abs, mask=row_ok, other=0).to(tl.int32)
+        if MASK_FIRST_KEY
+        else q_abs
+    )
 
     db_off = b.to(tl.int64) * sdb_b + h.to(tl.int64) * sdb_h + ql.to(tl.int64) * sdb_q
     rk = tl.arange(0, R)
@@ -145,7 +153,11 @@ def _drs_from_dbskew_kernel(
     for s0 in range(0, EXTENT, BLOCK_S):
         slot = s0 + tl.arange(0, BLOCK_S)
         dist = (q_mod - slot) & (EXTENT - 1)
-        lmask = row_ok[:, None] & (dist[None, :] <= q_abs[:, None]) if MASK_CAUSAL else row_ok[:, None]
+        lmask = (
+            row_ok[:, None] & (dist[None, :] <= max_dist[:, None])
+            if (MASK_CAUSAL or MASK_FIRST_KEY)
+            else row_ok[:, None]
+        )
         db_tile = tl.load(db_ptr + db_off[:, None] + slot[None, :], mask=lmask, other=0.0)
         rp_t = tl.load(rp_ptr + rk[None, :] * srp_r + dist[:, None])
         acc = tl.dot(db_tile, rp_t, acc)
@@ -249,8 +261,10 @@ def _inkling2_attn_fwd_kernel(
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
     lo = tl.maximum(0, q0 - (WINDOW - 1)) if IS_SLIDING else 0
+    max_first_q = 0
     if HAS_FIRST_KEY:
         lo_doc = tl.min(first_q, axis=0)
+        max_first_q = tl.max(first_q, axis=0)
         lo = tl.maximum(lo, (lo_doc // BLOCK_N) * BLOCK_N)
     hi = tl.minimum(seq_len, q0 + BLOCK_M)
     lane_n = tl.arange(0, BLOCK_N)
@@ -263,7 +277,7 @@ def _inkling2_attn_fwd_kernel(
             kn = kv0 + lane_n
             k_t = tl.load(k_base + kn[None, :].to(tl.int64) * sks + d[:, None])
             qk = tl.dot(q_tile, k_t) * qk_scale_log2
-            if HAS_FIRST_KEY or HAS_PADDING:
+            if (HAS_FIRST_KEY and kv0 < max_first_q) or HAS_PADDING:
                 keep = tl.full((BLOCK_M, BLOCK_N), True, dtype=tl.int1)
                 if HAS_FIRST_KEY:
                     keep = keep & (kn[None, :] >= first_q[:, None])
@@ -299,14 +313,14 @@ def _inkling2_attn_fwd_kernel(
         qk = tl.dot(q_tile, k_t) * qk_scale_log2
         dist = qm[:, None] - kn[None, :]
 
-        # Fast path for strictly interior tiles inside [0, EXTENT) and causal (no boundary masking needed).
+        # Fast path for strictly interior tiles inside [0, EXTENT), causal, and same packed doc.
         interior = (
-            (not HAS_FIRST_KEY)
+            ((not HAS_FIRST_KEY) or (kv0 >= max_first_q))
             and (not HAS_PADDING)
             and kv_full
             and (q0 + BLOCK_M <= q_end)
             and (kv0 + BLOCK_N - 1 <= q0)
-            and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
+            and ((q0 + BLOCK_M - 1) - kv0 < (tl.minimum(EXTENT, WINDOW) if IS_SLIDING else EXTENT))
         )
         if interior:
             if SKEW_RB:
@@ -446,6 +460,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     lse_ptr,
     delta_ptr,
     first_ptr,
+    doc_end_ptr,
     valid_ptr,
     dk_ptr,
     dv_ptr,
@@ -472,6 +487,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     sddb,
     sddh,
     sfb,
+    sdeb,
     svmb,
     sdkb,
     sdkh,
@@ -494,6 +510,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SKEW_RB: tl.constexpr = False,
+    HAS_DOC_END: tl.constexpr = False,
 ):
     kv0 = tl.program_id(0) * BLOCK_N
     bh_kv = tl.program_id(1).to(tl.int64)
@@ -509,6 +526,11 @@ def _inkling2_attn_bwd_dkv_kernel(
     k_in = kn < seq_len
     d = tl.arange(0, HEAD_DIM)
     kv_full = kv0 + BLOCK_N <= seq_len
+    min_doc_end = seq_len
+    if HAS_DOC_END:
+        de_k = tl.load(doc_end_ptr + b * sdeb + kn, mask=k_in, other=0).to(tl.int32)
+        hi_q = tl.minimum(hi_q, tl.max(de_k, axis=0))
+        min_doc_end = tl.min(tl.where(k_in, de_k, seq_len), axis=0)
 
     if lo_q >= hi_q:
         if not ACCUMULATE:
@@ -575,12 +597,12 @@ def _inkling2_attn_bwd_dkv_kernel(
             qk = tl.dot(q_tile, k_t) * qk_scale_log2
             dist = qm[:, None] - kn[None, :]
             interior = (
-                (not HAS_FIRST_KEY)
+                ((not HAS_FIRST_KEY) or (HAS_DOC_END and (q0 + BLOCK_M <= min_doc_end)))
                 and (not HAS_PADDING)
                 and q_full
                 and kv_full
                 and (kv0 + BLOCK_N - 1 <= q0)
-                and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
+                and ((q0 + BLOCK_M - 1) - kv0 < (tl.minimum(EXTENT, WINDOW) if IS_SLIDING else EXTENT))
             )
             if interior:
                 if SKEW_RB:
@@ -643,7 +665,12 @@ def _inkling2_attn_bwd_dkv_kernel(
                     lse_i = tl.load(lse_base + qm, mask=q_in, other=0.0)
                     del_i = tl.load(delta_base + qm, mask=q_in, other=0.0)
                 qk = tl.dot(q_tile, k_t) * qk_scale_log2
-                if (not HAS_FIRST_KEY) and (not HAS_PADDING) and q_full and kv_full:
+                if (
+                    ((not HAS_FIRST_KEY) or (HAS_DOC_END and (q0 + BLOCK_M <= min_doc_end)))
+                    and (not HAS_PADDING)
+                    and q_full
+                    and kv_full
+                ):
                     p = tl.math.exp2(qk - lse_i[:, None])
                 else:
                     keep = q_in[:, None] & k_in[None, :]
@@ -787,9 +814,11 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     dq = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
     lo = tl.maximum(0, q0 - (WINDOW - 1)) if IS_SLIDING else 0
-    # When writing dbias without full zero-fill, keep near_lo at max(0, q0 - EXTENT + 1) so every in-extent cell writes.
-    if HAS_FIRST_KEY and (not WRITE_DBIAS):
+    max_first_q = 0
+    if HAS_FIRST_KEY:
         lo_doc = tl.min(first_q, axis=0)
+        max_first_q = tl.max(first_q, axis=0)
+        # Callers either zero-fill unvisited db cells or mask dist <= q - first_q in _drs_from_dbskew_kernel.
         lo = tl.maximum(lo, (lo_doc // BLOCK_N) * BLOCK_N)
     hi = tl.minimum(seq_len, q0 + BLOCK_M)
     lane_n = tl.arange(0, BLOCK_N)
@@ -802,7 +831,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             k_tile = tl.load(k_base + kn[:, None].to(tl.int64) * sks + d[None, :])
             v_tile = tl.load(v_base + kn[:, None].to(tl.int64) * svs + d[None, :])
             qk = tl.dot(q_tile, tl.trans(k_tile)) * qk_scale_log2
-            if (not HAS_FIRST_KEY) and (not HAS_PADDING) and q_full:
+            if ((not HAS_FIRST_KEY) or (kv0 >= max_first_q)) and (not HAS_PADDING) and q_full:
                 p = tl.math.exp2(qk - lse_i[:, None])
             else:
                 keep = q_valid[:, None]
@@ -832,12 +861,12 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         qk = tl.dot(q_tile, tl.trans(k_tile)) * qk_scale_log2
         dist = qm[:, None] - kn[None, :]
         interior = (
-            (not HAS_FIRST_KEY)
+            ((not HAS_FIRST_KEY) or (kv0 >= max_first_q))
             and (not HAS_PADDING)
             and q_full
             and kv_full
             and (kv0 + BLOCK_N - 1 <= q0)
-            and ((q0 + BLOCK_M - 1) - kv0 < EXTENT)
+            and ((q0 + BLOCK_M - 1) - kv0 < (tl.minimum(EXTENT, WINDOW) if IS_SLIDING else EXTENT))
         )
         if interior:
             if SKEW_RB:
@@ -937,6 +966,32 @@ def _cached_first_key(
     return first
 
 
+def _cached_doc_end(
+    position_ids: torch.Tensor | None, batch: int, seq_len: int, device: torch.device
+) -> torch.Tensor | None:
+    """Exclusive document-end index ``doc_end[b, k]`` (first ``j > k`` with ``position_ids[b, j] == 0``, else ``S``)."""
+    if position_ids is None or getattr(position_ids, "_inkling2_is_plain_causal", False):
+        return None
+    cache = getattr(position_ids, "_inkling2_triton_doc_end", None)
+    if cache is None:
+        cache = {}
+        position_ids._inkling2_triton_doc_end = cache
+    key = (batch, seq_len)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    index = torch.arange(seq_len, device=device, dtype=torch.int32)
+    starts = torch.where(position_ids.expand(batch, -1) == 0, index, seq_len)
+    next_start = starts.flip(-1).cummin(dim=-1).values.flip(-1)
+    doc_end = torch.empty_like(next_start)
+    if seq_len > 1:
+        doc_end[:, :-1] = next_start[:, 1:]
+    doc_end[:, -1] = seq_len
+    doc_end = doc_end.contiguous()
+    cache[key] = doc_end
+    return doc_end
+
+
 class _Inkling2RelativeAttnCompact(torch.autograd.Function):
     """FlashAttention over rank-factorized ``rel_states [B, S, H, d_rel] @ rel_proj [d_rel, extent]`` with fused
     query-conditioned sinks. Recomputes the transient relative-bias chunk inside backward so only ``rel_states``
@@ -952,6 +1007,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         rel_proj: torch.Tensor,
         sinks: torch.Tensor,
         first_key: torch.Tensor | None,
+        doc_end: torch.Tensor | None,
         valid_kv: torch.Tensor | None,
         scaling: float,
         sliding_window: int | None,
@@ -1106,7 +1162,17 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         del rb_flat
 
         ctx.save_for_backward(
-            q_c, k_c, v_c, rs_c, rp_c, sinks_3d, out, lse, fk_c if has_first else None, vk_c if has_pad else None
+            q_c,
+            k_c,
+            v_c,
+            rs_c,
+            rp_c,
+            sinks_3d,
+            out,
+            lse,
+            fk_c if has_first else None,
+            doc_end.contiguous() if doc_end is not None else None,
+            vk_c if has_pad else None,
         )
         ctx.sinks_shape = sinks.shape
         ctx.sinks_is_bsh = sinks_is_bsh
@@ -1118,7 +1184,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
-        q_c, k_c, v_c, rs_c, rp_c, sinks_3d, out, lse, fk_c, vk_c = ctx.saved_tensors
+        q_c, k_c, v_c, rs_c, rp_c, sinks_3d, out, lse, fk_c, de_c, vk_c = ctx.saved_tensors
         batch, num_heads, seq_len, head_dim = q_c.shape
         num_kv_heads = k_c.shape[1]
         group_size = num_heads // num_kv_heads
@@ -1128,6 +1194,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         need_q, need_k, need_v, need_rs, need_rp, need_sink = ctx.needs_input_grad[:6]
         need_dbias = need_rs or need_rp
         has_first = fk_c is not None
+        has_doc_end = de_c is not None
         has_pad = vk_c is not None
         is_sliding = ctx.sliding_window is not None
         win_val = int(ctx.sliding_window) if is_sliding else 1
@@ -1202,6 +1269,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
         db_flat = torch.empty_like(rb_flat) if need_dbias else None
         rp_rev = None if use_skew else _get_reversed_rel_proj(rp_c)
         fk_arg = fk_c if has_first else q_c
+        de_arg = de_c if has_doc_end else q_c
         vk_arg = vk_c if has_pad else q_c
         if use_skew and extent >= 128 and head_dim == 128:
             if is_sliding:
@@ -1271,6 +1339,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     lse,
                     delta,
                     fk_arg,
+                    de_arg,
                     vk_arg,
                     dk,
                     dv,
@@ -1297,6 +1366,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     delta.stride(0),
                     delta.stride(1),
                     fk_arg.stride(0) if has_first else 0,
+                    de_arg.stride(0) if has_doc_end else 0,
                     vk_arg.stride(0) if has_pad else 0,
                     dk.stride(0),
                     dk.stride(1),
@@ -1319,6 +1389,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                     BLOCK_M=bm_kv,
                     BLOCK_N=bn_kv,
                     SKEW_RB=use_skew,
+                    HAS_DOC_END=has_doc_end,
                     num_warps=nw_kv,
                     num_stages=ns_kv,
                 )
@@ -1422,6 +1493,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                         ](
                             db_view,
                             rp_c,
+                            fk_arg,
                             drs_slice,
                             q0,
                             ql,
@@ -1430,6 +1502,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                             sdbh,
                             sdbq,
                             rp_c.stride(0),
+                            fk_arg.stride(0) if has_first else 0,
                             drs_slice.stride(0),
                             drs_slice.stride(1),
                             drs_slice.stride(2),
@@ -1439,6 +1512,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
                             BLOCK_S=block_s,
                             BLOCK_ROW=brow,
                             MASK_CAUSAL=(q0 < extent and not (is_sliding and win_val < extent)),
+                            MASK_FIRST_KEY=(has_first and not (is_sliding and win_val < extent)),
                             num_warps=4,
                         )
                     elif drs_tmp_flat is not None:
@@ -1458,6 +1532,7 @@ class _Inkling2RelativeAttnCompact(torch.autograd.Function):
             drs,
             drp.to(rp_c.dtype) if need_rp else None,
             dsinks_3d.view(ctx.sinks_shape) if need_sink else None,
+            None,
             None,
             None,
             None,
@@ -1502,6 +1577,7 @@ def inkling2_triton_relative_attention_compact(
     """Rank-factorized Triton FlashAttention returning contiguous ``[B, S, H, D]``."""
     batch, _, seq_len, _ = q.shape
     first_key = _cached_first_key(position_ids, sliding_window, batch, seq_len, q.device)
+    doc_end = _cached_doc_end(position_ids, batch, seq_len, q.device)
     if attention_mask is None:
         valid_kv = None
     elif attention_mask.dtype == torch.int8:
@@ -1509,7 +1585,7 @@ def inkling2_triton_relative_attention_compact(
     else:
         valid_kv = attention_mask.bool().to(torch.int8)
     return _Inkling2RelativeAttnCompact.apply(
-        q, k, v, rel_states, rel_proj, sinks, first_key, valid_kv, float(scaling), sliding_window
+        q, k, v, rel_states, rel_proj, sinks, first_key, doc_end, valid_kv, float(scaling), sliding_window
     )
 
 
@@ -1525,6 +1601,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
         pos_bias: torch.Tensor,
         sinks: torch.Tensor,
         first_key: torch.Tensor | None,
+        doc_end: torch.Tensor | None,
         valid_kv: torch.Tensor | None,
         scaling: float,
         sliding_window: int | None,
@@ -1605,7 +1682,18 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
             num_warps=nw_fwd,
             num_stages=2,
         )
-        ctx.save_for_backward(q_c, k_c, v_c, rb_c, sinks_3d, out, lse, fk_c if has_first else None, vk_c if has_pad else None)
+        ctx.save_for_backward(
+            q_c,
+            k_c,
+            v_c,
+            rb_c,
+            sinks_3d,
+            out,
+            lse,
+            fk_c if has_first else None,
+            doc_end.contiguous() if doc_end is not None else None,
+            vk_c if has_pad else None,
+        )
         ctx.sinks_shape = sinks.shape
         ctx.sinks_is_bsh = sinks_is_bsh
         ctx.sinks_strides = (ssb, ssh, sss)
@@ -1615,7 +1703,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
-        q_c, k_c, v_c, rb_c, sinks_3d, out, lse, fk_c, vk_c = ctx.saved_tensors
+        q_c, k_c, v_c, rb_c, sinks_3d, out, lse, fk_c, de_c, vk_c = ctx.saved_tensors
         batch, num_heads, seq_len, head_dim = q_c.shape
         num_kv_heads = k_c.shape[1]
         group_size = num_heads // num_kv_heads
@@ -1623,6 +1711,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
         do_c = dout if dout.is_contiguous() else dout.contiguous()
         need_q, need_k, need_v, need_rb, need_sink = ctx.needs_input_grad[:5]
         has_first = fk_c is not None
+        has_doc_end = de_c is not None
         has_pad = vk_c is not None
         is_sliding = ctx.sliding_window is not None
         win_val = int(ctx.sliding_window) if is_sliding else 1
@@ -1667,6 +1756,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
             num_warps=4,
         )
         fk_arg = fk_c if has_first else q_c
+        de_arg = de_c if has_doc_end else q_c
         vk_arg = vk_c if has_pad else q_c
         dk = torch.empty_like(k_c) if (need_k or need_v) else None
         dv = torch.empty_like(v_c) if (need_k or need_v) else None
@@ -1680,6 +1770,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
                 lse,
                 delta,
                 fk_arg,
+                de_arg,
                 vk_arg,
                 dk,
                 dv,
@@ -1706,6 +1797,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
                 delta.stride(0),
                 delta.stride(1),
                 fk_arg.stride(0) if has_first else 0,
+                de_arg.stride(0) if has_doc_end else 0,
                 vk_arg.stride(0) if has_pad else 0,
                 dk.stride(0),
                 dk.stride(1),
@@ -1727,6 +1819,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
                 REVERSED_RB=False,
                 BLOCK_M=64,
                 BLOCK_N=64,
+                HAS_DOC_END=has_doc_end,
                 num_warps=4,
                 num_stages=2,
             )
@@ -1802,6 +1895,7 @@ class _Inkling2RelativeAttnPrecomputed(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -1820,9 +1914,10 @@ def inkling2_triton_relative_attention(
     """Triton FlashAttention over precomputed ``pos_bias [B, H, Q, extent]``, returning contiguous ``[B, S, H, D]``."""
     batch, _, seq_len, _ = q.shape
     first_key = _cached_first_key(position_ids, sliding_window, batch, seq_len, q.device)
+    doc_end = _cached_doc_end(position_ids, batch, seq_len, q.device)
     valid_kv = attention_mask.bool().to(torch.int8) if attention_mask is not None else None
     return _Inkling2RelativeAttnPrecomputed.apply(
-        q, k, v, pos_bias, sinks, first_key, valid_kv, float(scaling), sliding_window
+        q, k, v, pos_bias, sinks, first_key, doc_end, valid_kv, float(scaling), sliding_window
     )
 
 

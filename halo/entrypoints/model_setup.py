@@ -337,10 +337,16 @@ def load_model_and_tokenizer(
     # A Path-B resume reads the policy from its checkpoint and the trainer skips its weight reload, so a draw there
     # would train on fresh random weights. A Path-A resume draws, and the trainer restores the checkpoint over it.
     # Either way the run stays a from-scratch run for its GptOss sinks.
-    # Opt-in native EP=1 frozen NVFP4/MXFP8 expert banks for single-GPU attention-only PEFT runs that do not
-    # merge/export full weights (flipped on by default only once fused W4A16/W8A16 grouped GEMM beats bf16).
+    # Auto-enable native EP=1 frozen NVFP4/MXFP8 expert banks on Hopper (SM90) where our fused TMA+WGMMA kernel
+    # beats/matches bf16 grouped_mm while saving ~33 GiB HBM (eliminating activation recompute). Override via env.
+    _auto_frozen_env = os.environ.get("HALO_AUTO_FROZEN_EP1_EXPERTS")
+    _auto_frozen_default = (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and os.environ.get("HALO_SM90_LOWP_GROUPED_MM", "1") != "0"
+    )
     auto_frozen_experts = (
-        os.environ.get("HALO_AUTO_FROZEN_EP1_EXPERTS", "0") == "1"
+        (_auto_frozen_default if _auto_frozen_env is None else _auto_frozen_env == "1")
         and wraps_in_peft_model(model_config)
         and context.parallelism_config.expert_lora is None
         and not getattr(model_config, "lora_modules_to_save", None)
