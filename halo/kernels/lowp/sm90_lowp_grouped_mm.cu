@@ -1,12 +1,14 @@
 // SM90a (Hopper) v9 Unified RS-WGMMA Persistent Grouped GEMM for Native NVFP4 (W4A16) and MXFP8 (W8A16).
-// Upgrades over v8 (directly fixing the 24-reg spilled FWD producer found in v8 NCU/SASS):
-//   - Zero-spill 40-reg producer WG (TM=128: 40+2*232=504, TM=192: 40+3*152=496, TM=256: 32+4*112=480) with
-//     pre-hoisted TMA byte pointers incremented sequentially inside an unroll(1) kt loop.
-//   - Optional 4-consumer-warpgroup TM=256 tiles (640 threads, 2x intra-CTA X reuse in SMEM, exact divisor of 2304).
-//   - Optional TM-contiguous FWD weight+scale layout (IS_CONTIG_W=true: single 4KB/6KB/8KB 1D TMA bulk copy per k64,
-//     matching DGRAD's sequential streaming throughput!).
-//   - Optional L2 evict-first cache hint on 1D TMA weight loads (keeps X pinned in L2 at small mu=64) and
-//     selectable mbarrier.try_wait.parity suspend hint for empirical Hopper tuning.
+// Key architectural properties:
+//   - Zero-C7512 tiered RS-WGMMA pipelining (verified 0 ptxas C7512 across all 61 SM90a kernel configs):
+//     * TM=128 (32+2*232=496), TM=192 (40+3*152=496), and TM=256/TN<=96 (32+4*112=480) run a k32
+//       half-stage ping-pong (h0[2][4], h1[2][4] = 16 A-regs) overlapping weight decode with 2 in-flight
+//       HGMMA bursts via wgmma_wait<1>().
+//     * TM=256/TN=128 (C_REGS=112) runs a single-buffered 4-HGMMA burst with late B-descriptor setup
+//       so all 4 HGMMAs issue back-to-back without C7512 1-by-1 serialization.
+//   - Epilogue geometry and tile metadata are deferred past the K-loop to minimize live K-loop registers.
+//   - Optional TM-contiguous FWD weight+scale layout (IS_CONTIG_W=true: single 1D TMA bulk copy per k64)
+//     and L2 evict-first / mbarrier suspend tuning knobs.
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -151,6 +153,10 @@ __device__ __forceinline__ void fence_ra_regs(uint32_t ra[4][4]) {
   #pragma unroll
   for (int i = 0; i < 4; ++i)
     asm volatile("" : "+r"(ra[i][0]), "+r"(ra[i][1]), "+r"(ra[i][2]), "+r"(ra[i][3]));
+}
+__device__ __forceinline__ void fence_ra2_regs(uint32_t ra[2][4]) {
+  asm volatile("" : "+r"(ra[0][0]), "+r"(ra[0][1]), "+r"(ra[0][2]), "+r"(ra[0][3]));
+  asm volatile("" : "+r"(ra[1][0]), "+r"(ra[1][1]), "+r"(ra[1][2]), "+r"(ra[1][3]));
 }
 __device__ __forceinline__ void fence_acc_regs(float* d, int n) {
   #pragma unroll
@@ -502,11 +508,11 @@ void sm90_lowp_grouped_v9_kernel(
   static_assert(!(IS_CONTIG_W && IS_DGRAD));
   constexpr int N_CWG = TM / 64;
   // SM90 CTAPOOL budgets (multiples of 8 regs * 128 threads):
-  //   N_CWG=2 (384 thr, max 168 -> 504 WG-regs): 24 + 2*240 = 504 exact (128x256 needs full 240 consumer regs!)
-  //   N_CWG=3 (512 thr, max 128 -> 512 WG-regs): 40 + 3*152 = 496 <= 512 (zero-spill 3-WG FWD producer!)
+  //   N_CWG=2 (384 thr, max 168 -> 504 WG-regs): 32 + 2*232 = 496 <= 504 (zero-spill producer & consumer!)
+  //   N_CWG=3 (512 thr, max 128 -> 512 WG-regs): 40 + 3*152 = 496 <= 512 (zero-spill 3-WG producer & k32 consumer!)
   //   N_CWG=4 (640 thr, max  96 -> 480 WG-regs): 32 + 4*112 = 480 exact (zero-spill 4-WG TM=256!)
-  constexpr int P_REGS = (N_CWG == 2) ? 24 : ((N_CWG == 3) ? 40 : 32);
-  constexpr int C_REGS = (N_CWG == 2) ? 240 : ((N_CWG == 3) ? 152 : 112);
+  constexpr int P_REGS = (N_CWG == 2) ? 32 : ((N_CWG == 3) ? 40 : 32);
+  constexpr int C_REGS = (N_CWG == 2) ? 232 : ((N_CWG == 3) ? 152 : 112);
   constexpr int TK = 64;
   constexpr int W_BLK_B = IS_NVFP4 ? 2048 : 4096;
   constexpr int S_BLK_B = IS_NVFP4 ? (HAS_SBF16 ? 512 : 256) : 128;
@@ -771,17 +777,43 @@ void sm90_lowp_grouped_v9_kernel(
     setmaxnreg_inc<C_REGS>();
 
     const int c_wg = wg - 1;
-    const int warp = ltid >> 5;
-    const int lane = ltid & 31;
-    const int groupID = lane >> 2;
-    const int t = lane & 3;
-    const int is_odd = groupID & 1;
-    const int g_even = groupID & ~1;
-    const int c_pair0 = (warp * 16 + g_even) >> 1;
-    const int c_pair8 = c_pair0 + 4;
-    const uint32_t my_sC_u32 = sC_base_u32 + uint32_t(c_wg) * SC_WG_BYTES;
     const uint64_t desc_b0 = make_desc_sw128_u32(sB_base_u32);
     constexpr uint64_t DESC_B_STEP = uint64_t(B_STAGE_BYTES >> 4);
+
+    // Precompute only the two per-thread SMEM byte offsets needed inside the K-loop.
+    // Epilogue geometry (is_odd, g_even, c_pair0/8, my_sC_u32) and tile metadata (e, m0_out,
+    // n0_tok, tok_start, tok_len) are derived after the K-loop to minimize live registers and
+    // prevent ptxas C7512 HGMMA serialization across all SM90 tile configs.
+    const uint32_t k_w_off = [&]() -> uint32_t {
+      const int warp = ltid >> 5;
+      const int lane = ltid & 31;
+      if constexpr (IS_NVFP4) {
+        return uint32_t(c_wg) * 2048u + uint32_t(warp) * (IS_DGRAD ? 128u : 512u) + uint32_t(lane) * 4u;
+      } else {
+        return uint32_t(c_wg) * 4096u + uint32_t(warp) * (IS_DGRAD ? 256u : 1024u) + uint32_t(lane) * 8u;
+      }
+    }();
+    const uint32_t k_s_off = [&]() -> uint32_t {
+      const int warp = ltid >> 5;
+      const int groupID = (ltid & 31) >> 2;
+      if constexpr (IS_NVFP4) {
+        if constexpr (!IS_DGRAD) {
+          return HAS_SBF16
+              ? (uint32_t(c_wg) * 512u + uint32_t(warp * 8 + groupID) * 16u)
+              : (uint32_t(c_wg) * 256u + uint32_t(warp * 8 + groupID) * 8u);
+        } else {
+          return HAS_SBF16
+              ? (uint32_t(c_wg) * 512u + uint32_t(groupID) * 16u + uint32_t(warp) * 4u)
+              : (uint32_t(c_wg) * 256u + uint32_t(groupID) * 8u + uint32_t(warp) * 2u);
+        }
+      } else {
+        if constexpr (!IS_DGRAD) {
+          return uint32_t(c_wg) * 128u + uint32_t(warp * 8 + groupID) * 4u;
+        } else {
+          return uint32_t(c_wg) * 128u + uint32_t(groupID) * 4u + uint32_t(warp >> 1) * 2u;
+        }
+      }
+    }();
 
     constexpr int ACC_MAX = TN_HI / 2;
     float acc[ACC_MAX];
@@ -793,7 +825,7 @@ void sm90_lowp_grouped_v9_kernel(
       if (++stage == STAGES) { stage = 0; full_phase ^= 1; }
     };
     auto release_stage = [&](int stg) {
-      if (lane == 0) mbar_arrive_u32(empty_bar_u32 + uint32_t(stg) * 8u);
+      if ((ltid & 31) == 0) mbar_arrive_u32(empty_bar_u32 + uint32_t(stg) * 8u);
     };
     auto wg_bar = [&]() {
       if constexpr (N_CWG == 2) {
@@ -810,190 +842,165 @@ void sm90_lowp_grouped_v9_kernel(
       }
     };
 
-    auto decode_packed_rs = [&](uint32_t sw_u32, uint32_t ss_u32, uint32_t out[4][4]) {
+    auto decode_packed_rs_ks = [&](uint32_t sw_base, uint32_t ss_base, int ks, uint32_t out[4]) {
       if constexpr (IS_NVFP4) {
-        uint32_t w[4], sr0[4], sr8[4];
         if constexpr (!IS_DGRAD) {
-          uint32_t wb = sw_u32 + uint32_t(c_wg) * 2048u + uint32_t(warp) * 512u + uint32_t(lane) * 4u;
-          w[0] = ld_s32(wb); w[1] = ld_s32(wb + 128u); w[2] = ld_s32(wb + 256u); w[3] = ld_s32(wb + 384u);
+          uint32_t w = ld_s32(sw_base + uint32_t(ks) * 128u);
+          uint32_t sr0, sr8;
           if constexpr (HAS_SBF16) {
-            uint4 s_all = ld_s128(ss_u32 + uint32_t(c_wg) * 512u + uint32_t(warp * 8 + groupID) * 16u);
-            uint32_t sb[4] = {s_all.x, s_all.y, s_all.z, s_all.w};
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              sr0[ks] = prmt_b32(sb[ks], 0x1010u);
-              sr8[ks] = prmt_b32(sb[ks], 0x3232u);
-            }
+            uint32_t sb = ld_s32(ss_base + uint32_t(ks) * 4u);
+            sr0 = prmt_b32(sb, 0x1010u);
+            sr8 = prmt_b32(sb, 0x3232u);
           } else {
-            uint2 s_all = ld_s64(ss_u32 + uint32_t(c_wg) * 256u + uint32_t(warp * 8 + groupID) * 8u);
-            uint16_t sp[4] = {
-                uint16_t(s_all.x & 0xFFFFu), uint16_t(s_all.x >> 16),
-                uint16_t(s_all.y & 0xFFFFu), uint16_t(s_all.y >> 16)};
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) e4m3x2_to_bf16_bcast_pow118(sp[ks], sr0[ks], sr8[ks]);
+            uint16_t sp = ld_s16(ss_base + uint32_t(ks) * 2u);
+            e4m3x2_to_bf16_bcast_pow118(sp, sr0, sr8);
           }
-          if constexpr (N_CWG == 4) {
-            // Keep peak temporary registers low so 4-WG TM=256 fits 112 regs/thread with 0 spills.
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              uint32_t b0, b1, b2, b3;
-              decode_e2m1_x8_v2_raw(w[ks], b0, b1, b2, b3);
-              out[ks][0] = mul_bf2(b0, sr0[ks]);
-              out[ks][2] = mul_bf2(b2, sr0[ks]);
-              out[ks][1] = mul_bf2(b1, sr8[ks]);
-              out[ks][3] = mul_bf2(b3, sr8[ks]);
-            }
-          } else {
-            uint32_t b0[4], b1[4], b2[4], b3[4];
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) decode_e2m1_x8_v2_raw(w[ks], b0[ks], b1[ks], b2[ks], b3[ks]);
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              out[ks][0] = mul_bf2(b0[ks], sr0[ks]);
-              out[ks][2] = mul_bf2(b2[ks], sr0[ks]);
-              out[ks][1] = mul_bf2(b1[ks], sr8[ks]);
-              out[ks][3] = mul_bf2(b3[ks], sr8[ks]);
-            }
-          }
+          uint32_t b0, b1, b2, b3;
+          decode_e2m1_x8_v2_raw(w, b0, b1, b2, b3);
+          out[0] = mul_bf2(b0, sr0);
+          out[2] = mul_bf2(b2, sr0);
+          out[1] = mul_bf2(b1, sr8);
+          out[3] = mul_bf2(b3, sr8);
         } else {
-          uint32_t wb = sw_u32 + uint32_t(c_wg) * 2048u + uint32_t(warp) * 128u + uint32_t(lane) * 4u;
-          w[0] = ld_s32(wb); w[1] = ld_s32(wb + 512u); w[2] = ld_s32(wb + 1024u); w[3] = ld_s32(wb + 1536u);
+          uint32_t w = ld_s32(sw_base + uint32_t(ks) * 512u);
+          uint32_t sr0, sr8;
           if constexpr (HAS_SBF16) {
-            uint32_t sptr = ss_u32 + uint32_t(c_wg) * 512u + uint32_t(groupID) * 16u + uint32_t(warp) * 4u;
-            uint32_t sb[4] = {ld_s32(sptr), ld_s32(sptr + 128u), ld_s32(sptr + 256u), ld_s32(sptr + 384u)};
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              sr0[ks] = prmt_b32(sb[ks], 0x1010u);
-              sr8[ks] = prmt_b32(sb[ks], 0x3232u);
-            }
+            uint32_t sb = ld_s32(ss_base + uint32_t(ks) * 128u);
+            sr0 = prmt_b32(sb, 0x1010u);
+            sr8 = prmt_b32(sb, 0x3232u);
           } else {
-            uint32_t sptr = ss_u32 + uint32_t(c_wg) * 256u + uint32_t(groupID) * 8u + uint32_t(warp) * 2u;
-            uint16_t sp[4] = {ld_s16(sptr), ld_s16(sptr + 64u), ld_s16(sptr + 128u), ld_s16(sptr + 192u)};
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) e4m3x2_to_bf16_bcast_pow118(sp[ks], sr0[ks], sr8[ks]);
+            uint16_t sp = ld_s16(ss_base + uint32_t(ks) * 64u);
+            e4m3x2_to_bf16_bcast_pow118(sp, sr0, sr8);
           }
-          if constexpr (N_CWG == 4) {
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              uint32_t b0, b1, b2, b3;
-              decode_e2m1_x8_v2_raw(w[ks], b0, b1, b2, b3);
-              out[ks][0] = movmatrix_trans_b16(mul_bf2(b0, sr0[ks]));
-              out[ks][1] = movmatrix_trans_b16(mul_bf2(b2, sr0[ks]));
-              out[ks][2] = movmatrix_trans_b16(mul_bf2(b1, sr8[ks]));
-              out[ks][3] = movmatrix_trans_b16(mul_bf2(b3, sr8[ks]));
-            }
-          } else {
-            uint32_t b0[4], b1[4], b2[4], b3[4];
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) decode_e2m1_x8_v2_raw(w[ks], b0[ks], b1[ks], b2[ks], b3[ks]);
-            #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-              out[ks][0] = movmatrix_trans_b16(mul_bf2(b0[ks], sr0[ks]));
-              out[ks][1] = movmatrix_trans_b16(mul_bf2(b2[ks], sr0[ks]));
-              out[ks][2] = movmatrix_trans_b16(mul_bf2(b1[ks], sr8[ks]));
-              out[ks][3] = movmatrix_trans_b16(mul_bf2(b3[ks], sr8[ks]));
-            }
-          }
+          uint32_t b0, b1, b2, b3;
+          decode_e2m1_x8_v2_raw(w, b0, b1, b2, b3);
+          out[0] = movmatrix_trans_b16(mul_bf2(b0, sr0));
+          out[1] = movmatrix_trans_b16(mul_bf2(b2, sr0));
+          out[2] = movmatrix_trans_b16(mul_bf2(b1, sr8));
+          out[3] = movmatrix_trans_b16(mul_bf2(b3, sr8));
         }
       } else {
         if constexpr (!IS_DGRAD) {
-          uint32_t s_all = ld_s32(ss_u32 + uint32_t(c_wg) * 128u + uint32_t(warp * 8 + groupID) * 4u);
-          uint32_t sr0_0 = e8m0_broadcast(uint8_t(s_all & 0xFFu));
-          uint32_t sr8_0 = e8m0_broadcast(uint8_t((s_all >> 8) & 0xFFu));
-          uint32_t sr0_1 = e8m0_broadcast(uint8_t((s_all >> 16) & 0xFFu));
-          uint32_t sr8_1 = e8m0_broadcast(uint8_t(s_all >> 24));
-          uint32_t wb = sw_u32 + uint32_t(c_wg) * 4096u + uint32_t(warp) * 1024u + uint32_t(lane) * 8u;
-          uint2 wv[4] = {ld_s64(wb), ld_s64(wb + 256u), ld_s64(wb + 512u), ld_s64(wb + 768u)};
-          #pragma unroll
-          for (int ks = 0; ks < 4; ++ks) {
-            uint32_t sr0 = (ks < 2) ? sr0_0 : sr0_1;
-            uint32_t sr8 = (ks < 2) ? sr8_0 : sr8_1;
-            out[ks][0] = decode_e4m3_x2_scaled(uint16_t(wv[ks].x & 0xFFFFu), sr0);
-            out[ks][1] = decode_e4m3_x2_scaled(uint16_t(wv[ks].x >> 16),     sr8);
-            out[ks][2] = decode_e4m3_x2_scaled(uint16_t(wv[ks].y & 0xFFFFu), sr0);
-            out[ks][3] = decode_e4m3_x2_scaled(uint16_t(wv[ks].y >> 16),     sr8);
-          }
+          uint16_t sp = ld_s16(ss_base + uint32_t(ks >> 1) * 2u);
+          uint32_t sr0 = e8m0_broadcast(uint8_t(sp & 0xFFu));
+          uint32_t sr8 = e8m0_broadcast(uint8_t(sp >> 8));
+          uint2 wv = ld_s64(sw_base + uint32_t(ks) * 256u);
+          out[0] = decode_e4m3_x2_scaled(uint16_t(wv.x & 0xFFFFu), sr0);
+          out[1] = decode_e4m3_x2_scaled(uint16_t(wv.x >> 16),     sr8);
+          out[2] = decode_e4m3_x2_scaled(uint16_t(wv.y & 0xFFFFu), sr0);
+          out[3] = decode_e4m3_x2_scaled(uint16_t(wv.y >> 16),     sr8);
         } else {
-          uint32_t sb = ss_u32 + uint32_t(c_wg) * 128u + uint32_t(groupID) * 4u + uint32_t(warp >> 1) * 2u;
-          uint32_t wb = sw_u32 + uint32_t(c_wg) * 4096u + uint32_t(warp) * 256u + uint32_t(lane) * 8u;
-          uint16_t sp[4] = {ld_s16(sb), ld_s16(sb + 32u), ld_s16(sb + 64u), ld_s16(sb + 96u)};
-          uint2 wv[4] = {ld_s64(wb), ld_s64(wb + 1024u), ld_s64(wb + 2048u), ld_s64(wb + 3072u)};
-          #pragma unroll
-          for (int ks = 0; ks < 4; ++ks) {
-            uint32_t sr0 = e8m0_broadcast(uint8_t(sp[ks] & 0xFFu));
-            uint32_t sr8 = e8m0_broadcast(uint8_t(sp[ks] >> 8));
-            out[ks][0] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv[ks].x & 0xFFFFu), sr0));
-            out[ks][1] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv[ks].y & 0xFFFFu), sr0));
-            out[ks][2] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv[ks].x >> 16),     sr8));
-            out[ks][3] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv[ks].y >> 16),     sr8));
-          }
+          uint16_t sp = ld_s16(ss_base + uint32_t(ks) * 32u);
+          uint32_t sr0 = e8m0_broadcast(uint8_t(sp & 0xFFu));
+          uint32_t sr8 = e8m0_broadcast(uint8_t(sp >> 8));
+          uint2 wv = ld_s64(sw_base + uint32_t(ks) * 1024u);
+          out[0] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv.x & 0xFFFFu), sr0));
+          out[1] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv.y & 0xFFFFu), sr0));
+          out[2] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv.x >> 16),     sr8));
+          out[3] = movmatrix_trans_b16(decode_e4m3_x2_scaled(uint16_t(wv.y >> 16),     sr8));
         }
       }
     };
 
-    auto run_k_and_store = [&](auto tn_tag, int e, int m0_out, int n0_tok, int tok_start, int tok_len) {
+    auto run_k_and_store = [&](auto tn_tag, int tile_id) {
       constexpr int EFF_TN = decltype(tn_tag)::value;
       constexpr int ACC_N = EFF_TN / 2;
       #pragma unroll
       for (int i = 0; i < ACC_N; ++i) acc[i] = 0.0f;
-
-      uint32_t ra0[4][4], ra1[4][4];
-      int prev_stage = -1;
-      auto issue_wgmma_burst = [&](uint32_t ra[4][4], int stg) {
-        uint32_t u_stg = __shfl_sync(0xFFFFFFFFu, uint32_t(stg), 0);
-        uint64_t db = desc_b0 + uint64_t(u_stg) * DESC_B_STEP;
-        fence_ra_regs(ra);
-        fence_acc_regs(acc, ACC_N);
-        wgmma_fence();
-        wgmma_rs_k16<EFF_TN>(acc, ra[0][0], ra[0][1], ra[0][2], ra[0][3], db);
-        wgmma_rs_k16<EFF_TN>(acc, ra[1][0], ra[1][1], ra[1][2], ra[1][3], db + 2u);
-        wgmma_rs_k16<EFF_TN>(acc, ra[2][0], ra[2][1], ra[2][2], ra[2][3], db + 4u);
-        wgmma_rs_k16<EFF_TN>(acc, ra[3][0], ra[3][1], ra[3][2], ra[3][3], db + 6u);
-        wgmma_commit();
-      };
-      int kt = 0;
-      for (; kt + 1 < n_k_tiles; kt += 2) {
-        mbar_wait_parity_u32<USE_SUSPEND>(full_bar_u32 + uint32_t(stage) * 8u, full_phase);
-        decode_packed_rs(sW_base_u32 + uint32_t(stage) * W_STAGE_BYTES,
-                         sS_base_u32 + uint32_t(stage) * S_STAGE_BYTES, ra0);
-        issue_wgmma_burst(ra0, stage);
-        if (prev_stage >= 0) {
-          wgmma_wait<1>();
-          fence_ra_regs(ra1);
-          release_stage(prev_stage);
-        }
-        prev_stage = stage;
-        advance_stage();
-
-        mbar_wait_parity_u32<USE_SUSPEND>(full_bar_u32 + uint32_t(stage) * 8u, full_phase);
-        decode_packed_rs(sW_base_u32 + uint32_t(stage) * W_STAGE_BYTES,
-                         sS_base_u32 + uint32_t(stage) * S_STAGE_BYTES, ra1);
-        issue_wgmma_burst(ra1, stage);
-        wgmma_wait<1>();
-        fence_ra_regs(ra0);
-        release_stage(prev_stage);
-        prev_stage = stage;
-        advance_stage();
-      }
-      if (kt < n_k_tiles) {
-        mbar_wait_parity_u32<USE_SUSPEND>(full_bar_u32 + uint32_t(stage) * 8u, full_phase);
-        decode_packed_rs(sW_base_u32 + uint32_t(stage) * W_STAGE_BYTES,
-                         sS_base_u32 + uint32_t(stage) * S_STAGE_BYTES, ra0);
-        issue_wgmma_burst(ra0, stage);
-        if (prev_stage >= 0) {
-          wgmma_wait<1>();
-          fence_ra_regs(ra1);
-          release_stage(prev_stage);
-        }
-        prev_stage = stage;
-        advance_stage();
-      }
-
-      wgmma_wait<0>();
-      fence_ra_regs(ra0);
-      fence_ra_regs(ra1);
       fence_acc_regs(acc, ACC_N);
-      if (prev_stage >= 0) release_stage(prev_stage);
+
+      // Register-budget-aware RS-WGMMA pipelining (0 ptxas C7512 across all configs):
+      // - N_CWG=4 with TN_HI>=128 (C_REGS=112, 64 acc regs): single-buffered 4-HGMMA pipelined burst
+      //   with late B-descriptor computation keeps maxR <= 105 (vs serialized 1-by-1 HGMMA under C7512).
+      // - All other configs (TM=128 C_REGS=232, TM=192 C_REGS=152, TM=256/TN_HI<=96 C_REGS=112):
+      //   k32 half-stage ping-pong (h0[2][4], h1[2][4] = 16 A-regs total) keeps 2 back-to-back HGMMAs
+      //   in flight via wgmma_wait<1>() while overlapping the next k32 decode across both halves & kt stages.
+      if constexpr (N_CWG == 4 && TN_HI >= 128) {
+        uint32_t ra[4][4];
+        #pragma unroll 1
+        for (int kt = 0; kt < n_k_tiles; ++kt) {
+          mbar_wait_parity_u32<USE_SUSPEND>(full_bar_u32 + uint32_t(stage) * 8u, full_phase);
+          {
+            const uint32_t sw = sW_base_u32 + uint32_t(stage) * W_STAGE_BYTES + k_w_off;
+            const uint32_t ss = sS_base_u32 + uint32_t(stage) * S_STAGE_BYTES + k_s_off;
+            decode_packed_rs_ks(sw, ss, 0, ra[0]);
+            decode_packed_rs_ks(sw, ss, 1, ra[1]);
+            decode_packed_rs_ks(sw, ss, 2, ra[2]);
+            decode_packed_rs_ks(sw, ss, 3, ra[3]);
+          }
+          const uint32_t u_stg = __shfl_sync(0xFFFFFFFFu, uint32_t(stage), 0);
+          const uint64_t db = desc_b0 + uint64_t(u_stg) * DESC_B_STEP;
+          fence_ra_regs(ra);
+          wgmma_fence();
+          wgmma_rs_k16<EFF_TN>(acc, ra[0][0], ra[0][1], ra[0][2], ra[0][3], db);
+          wgmma_rs_k16<EFF_TN>(acc, ra[1][0], ra[1][1], ra[1][2], ra[1][3], db + 2u);
+          wgmma_rs_k16<EFF_TN>(acc, ra[2][0], ra[2][1], ra[2][2], ra[2][3], db + 4u);
+          wgmma_rs_k16<EFF_TN>(acc, ra[3][0], ra[3][1], ra[3][2], ra[3][3], db + 6u);
+          wgmma_commit();
+          wgmma_wait<0>();
+          fence_ra_regs(ra);
+          release_stage(stage);
+          advance_stage();
+        }
+        fence_acc_regs(acc, ACC_N);
+      } else {
+        uint32_t h0[2][4] = {{0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}};
+        uint32_t h1[2][4] = {{0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}};
+        int prev_stage = -1;
+        #pragma unroll 1
+        for (int kt = 0; kt < n_k_tiles; ++kt) {
+          mbar_wait_parity_u32<USE_SUSPEND>(full_bar_u32 + uint32_t(stage) * 8u, full_phase);
+          const uint32_t sw = sW_base_u32 + uint32_t(stage) * W_STAGE_BYTES + k_w_off;
+          const uint32_t ss = sS_base_u32 + uint32_t(stage) * S_STAGE_BYTES + k_s_off;
+          const uint32_t u_stg = __shfl_sync(0xFFFFFFFFu, uint32_t(stage), 0);
+          const uint64_t db = desc_b0 + uint64_t(u_stg) * DESC_B_STEP;
+
+          decode_packed_rs_ks(sw, ss, 0, h0[0]);
+          decode_packed_rs_ks(sw, ss, 1, h0[1]);
+          fence_ra2_regs(h0);
+          wgmma_fence();
+          wgmma_rs_k16<EFF_TN>(acc, h0[0][0], h0[0][1], h0[0][2], h0[0][3], db);
+          wgmma_rs_k16<EFF_TN>(acc, h0[1][0], h0[1][1], h0[1][2], h0[1][3], db + 2u);
+          wgmma_commit();
+          if (prev_stage >= 0) {
+            wgmma_wait<1>();
+            fence_ra2_regs(h1);
+            release_stage(prev_stage);
+          }
+
+          decode_packed_rs_ks(sw, ss, 2, h1[0]);
+          decode_packed_rs_ks(sw, ss, 3, h1[1]);
+          fence_ra2_regs(h1);
+          wgmma_fence();
+          wgmma_rs_k16<EFF_TN>(acc, h1[0][0], h1[0][1], h1[0][2], h1[0][3], db + 4u);
+          wgmma_rs_k16<EFF_TN>(acc, h1[1][0], h1[1][1], h1[1][2], h1[1][3], db + 6u);
+          wgmma_commit();
+          wgmma_wait<1>();
+          fence_ra2_regs(h0);
+
+          prev_stage = stage;
+          advance_stage();
+        }
+        wgmma_wait<0>();
+        fence_ra2_regs(h0);
+        fence_ra2_regs(h1);
+        fence_acc_regs(acc, ACC_N);
+        if (prev_stage >= 0) release_stage(prev_stage);
+      }
+
+      int e, m_tile, n_tile, tok_start, tok_len, tn_dummy;
+      decode_tile(tile_id, e, m_tile, n_tile, tok_start, tok_len, tn_dummy);
+      const int m0_out = m_tile * TM;
+      const int n0_tok = n_tile * TN_HI;
+      const int warp = ltid >> 5;
+      const int lane = ltid & 31;
+      const int groupID = lane >> 2;
+      const int t = lane & 3;
+      const int is_odd = groupID & 1;
+      const int g_even = groupID & ~1;
+      const int c_pair0 = (warp * 16 + g_even) >> 1;
+      const int c_pair8 = c_pair0 + 4;
+      const uint32_t my_sC_u32 = sC_base_u32 + uint32_t(c_wg) * SC_WG_BYTES;
 
       const float gs = IS_NVFP4 ? (GS[e] * 256.0f) : 1.0f;
       const int wg_col0 = m0_out + c_wg * 64;
@@ -1160,13 +1167,11 @@ void sm90_lowp_grouped_v9_kernel(
     };
 
     for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
-      int e, m_tile, n_tile, tok_start, tok_len, tn_code;
-      decode_tile(tile_id, e, m_tile, n_tile, tok_start, tok_len, tn_code);
-      int m0_out = m_tile * TM;
-      int n0_tok = n_tile * TN_HI;
+      int e_, m_, n_, ts_, tl_, tn_code;
+      decode_tile(tile_id, e_, m_, n_, ts_, tl_, tn_code);
       tn_code = __shfl_sync(0xFFFFFFFFu, tn_code, 0);
-      if (tn_code != 0) run_k_and_store(std::integral_constant<int, TN_HI>{}, e, m0_out, n0_tok, tok_start, tok_len);
-      else              run_k_and_store(std::integral_constant<int, TN_LO>{}, e, m0_out, n0_tok, tok_start, tok_len);
+      if (tn_code != 0) run_k_and_store(std::integral_constant<int, TN_HI>{}, tile_id);
+      else              run_k_and_store(std::integral_constant<int, TN_LO>{}, tile_id);
     }
   }
 }

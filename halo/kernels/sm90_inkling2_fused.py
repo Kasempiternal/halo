@@ -1,5 +1,6 @@
-"""Lazy JIT loader & autograd wrappers for exact-width (H=2304, W=1152) vectorized Inkling-2-Mini CUDA kernels:
-softcapped SiLU GLU, 1-pass BlockAttnRes, gather-reduce, and pass-hoisted zero-``m`` algebraic MessageGate.
+"""Lazy JIT loader, shape eligibility guards, and autograd wrappers for vectorized Inkling-2-Mini CUDA kernels:
+softcapped SiLU GLU, 1-pass BlockAttnRes, dual/single RMSNorm, vectorized sigmoid gate (3072/2304/cols%8==0),
+head norm (D in {16, 32, 64, 128, 256}), short conv, gather-reduce, and pass-hoisted zero-``m`` MessageGate.
 
 Compiles strictly into ``TORCH_EXTENSIONS_DIR`` (or ``$TMPDIR``). All caches use lowercase module names."""
 
@@ -24,7 +25,9 @@ logger = logging.getLogger(__name__)
 
 _CU_PATH = Path(__file__).with_name("sm90_inkling2_fused.cu")
 _HIDDEN = 2304
+_ATTN_OUT = 3072
 _RANK = 64
+_HEAD_NORM_DIMS = (16, 32, 64, 128, 256)
 _INV_SQRT_H = 1.0 / math.sqrt(_HIDDEN)
 _DEFAULT_SAVE_FM_MAX_TOKENS = 6144
 
@@ -55,17 +58,17 @@ def get_fused_ext() -> Any:
         if _load_failed:
             return None
         try:
+            maj, min_ = torch.cuda.get_device_capability()
+            if maj < 8:
+                _load_failed = True
+                return None
             src_hash = hashlib.sha256(_CU_PATH.read_bytes()).hexdigest()[:12]
-            mod_name = f"halo_ink2_fused_{src_hash}"
+            mod_name = f"halo_ink2_fused_sm{maj}{min_}_{src_hash}"
             ext_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
                 tempfile.gettempdir(), "halo_torch_ext"
             )
             build_dir = os.path.join(ext_root, mod_name)
             os.makedirs(build_dir, exist_ok=True)
-            maj, min_ = torch.cuda.get_device_capability()
-            if maj < 8:
-                _load_failed = True
-                return None
             arch = f"{maj}.{min_}"
             prev_arch = os.environ.get("TORCH_CUDA_ARCH_LIST")
             prev_append = os.environ.pop("NVCC_APPEND_FLAGS", None)
@@ -74,7 +77,12 @@ def get_fused_ext() -> Any:
                 _ext = _load_cpp_extension(
                     name=mod_name,
                     sources=[str(_CU_PATH)],
-                    extra_cuda_cflags=["-O3", f"-gencode=arch=compute_{maj}{min_},code=sm_{maj}{min_}", "--use_fast_math", "-std=c++17"],
+                    extra_cuda_cflags=[
+                        "-O3",
+                        f"-gencode=arch=compute_{maj}{min_},code=[sm_{maj}{min_},compute_{maj}{min_}]",
+                        "--use_fast_math",
+                        "-std=c++17",
+                    ],
                     build_directory=build_dir,
                     verbose=False,
                 )
@@ -112,21 +120,228 @@ def get_cached_concat(tensors: tuple[torch.Tensor, ...], *, slice_cols: slice | 
     return packed
 
 
+def _cuda_fused_enabled() -> bool:
+    return (
+        not _load_failed
+        and env_flag("HALO_SM90_INKLING2_FUSED", True)
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 def _aligned16(t: torch.Tensor) -> bool:
     return t.is_cuda and t.stride(-1) == 1 and (t.data_ptr() & 15) == 0
 
 
+def _aligned16_2d(t: torch.Tensor) -> bool:
+    return _aligned16(t) and (t.ndim < 2 or ((t.stride(0) * t.element_size()) & 15) == 0)
+
+
 def can_use_cuda_bar_2304(xs: tuple[torch.Tensor, ...], query: torch.Tensor) -> bool:
-    if _load_failed or not env_flag("HALO_SM90_INKLING2_FUSED", True) or torch.are_deterministic_algorithms_enabled():
+    if not _cuda_fused_enabled() or not xs:
         return False
     k, q = len(xs), query.shape[0]
     if not (1 <= k <= 5 and 1 <= q <= 4):
         return False
     if xs[0].shape[-1] != _HIDDEN or query.shape[-1] != _HIDDEN:
         return False
-    if query.requires_grad or query.dtype not in (torch.bfloat16, torch.float32) or not _aligned16(query):
+    if query.requires_grad or query.dtype not in (torch.bfloat16, torch.float32) or not _aligned16_2d(query):
         return False
-    return all(t.dtype in (torch.bfloat16, torch.float32) and _aligned16(t) for t in xs)
+    return all(t.dtype in (torch.bfloat16, torch.float32) and _aligned16_2d(t) for t in xs)
+
+
+def can_use_cuda_sigmoid_gate_bf16(
+    a2d: torch.Tensor, g2d: torch.Tensor, dy2d: torch.Tensor | None = None
+) -> bool:
+    """Eligibility guard for vectorized BF16 sigmoid gate (exact 3072 ILP=2, exact 2304, and general cols % 8 == 0)."""
+    if not _cuda_fused_enabled():
+        return False
+    if a2d.ndim != 2 or g2d.ndim != 2 or a2d.shape != g2d.shape:
+        return False
+    n_rows, cols = a2d.shape
+    if n_rows <= 0 or cols <= 0 or (cols & 7) != 0:
+        return False
+    if a2d.dtype != torch.bfloat16 or g2d.dtype != torch.bfloat16:
+        return False
+    if not (_aligned16_2d(a2d) and _aligned16_2d(g2d)):
+        return False
+    return dy2d is None or (
+        dy2d.ndim == 2 and dy2d.shape == a2d.shape and dy2d.dtype == torch.bfloat16 and _aligned16_2d(dy2d)
+    )
+
+
+def can_use_cuda_head_norm_bf16(
+    x_c: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    pos_c: torch.Tensor | None = None,
+    dy_c: torch.Tensor | None = None,
+    *,
+    syb: int = 0,
+    syh: int = 0,
+    sys: int = 0,
+    sdyb: int = 0,
+    sdyh: int = 0,
+    sdys: int = 0,
+) -> bool:
+    """Eligibility guard for warp-safe BF16 head norm across D in {16, 32, 64, 128, 256} (incl. Inkling-2 d_rel=16)."""
+    if not _cuda_fused_enabled() or x_c.ndim != 4:
+        return False
+    batch, seq_len, num_heads, head_dim = x_c.shape
+    if batch <= 0 or seq_len <= 0 or num_heads <= 0 or head_dim not in _HEAD_NORM_DIMS:
+        return False
+    if x_c.dtype != torch.bfloat16 or not _aligned16(x_c):
+        return False
+    if (x_c.stride(0) & 7) != 0 or (x_c.stride(1) & 7) != 0 or (x_c.stride(2) & 7) != 0:
+        return False
+    if (syb & 7) != 0 or (syh & 7) != 0 or (sys & 7) != 0:
+        return False
+    if scale is not None and (
+        scale.dtype not in (torch.bfloat16, torch.float32)
+        or not _aligned16(scale)
+        or (scale.ndim >= 2 and (scale.stride(0) & 7) != 0)
+    ):
+        return False
+    if pos_c is not None and (not pos_c.is_cuda or pos_c.dtype not in (torch.int64, torch.int32)):
+        return False
+    return dy_c is None or (
+        dy_c.dtype == torch.bfloat16
+        and _aligned16(dy_c)
+        and (sdyb & 7) == 0
+        and (sdyh & 7) == 0
+        and (sdys & 7) == 0
+    )
+
+
+def can_use_cuda_rms_norm_2304(
+    x2d: torch.Tensor,
+    w1d: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    dy2d: torch.Tensor | None = None,
+    rstd: torch.Tensor | None = None,
+    dx: torch.Tensor | None = None,
+) -> bool:
+    """Eligibility guard for exact-2304 1-pass RMSNorm forward and backward (n_rows >= 2048 tuned on Hopper)."""
+    if not _cuda_fused_enabled() or x2d.ndim != 2:
+        return False
+    n_rows, hidden = x2d.shape
+    if hidden != _HIDDEN or n_rows < 2048:
+        return False
+    if (
+        x2d.dtype not in (torch.bfloat16, torch.float32)
+        or w1d.dtype not in (torch.bfloat16, torch.float32)
+        or out_dtype not in (torch.bfloat16, torch.float32)
+        or not _aligned16_2d(x2d)
+        or not _aligned16(w1d)
+    ):
+        return False
+    if dy2d is not None and (dy2d.dtype not in (torch.bfloat16, torch.float32) or not _aligned16_2d(dy2d)):
+        return False
+    if rstd is not None and (not rstd.is_cuda or rstd.dtype != torch.float32 or not rstd.is_contiguous()):
+        return False
+    return dx is None or (dx.dtype in (torch.bfloat16, torch.float32) and _aligned16_2d(dx))
+
+
+def can_use_cuda_dual_rms_norm_2304(
+    h2d: torch.Tensor,
+    m2d: torch.Tensor,
+    hm_cat: torch.Tensor,
+    *,
+    dh: torch.Tensor | None = None,
+    dm: torch.Tensor | None = None,
+) -> bool:
+    """Eligibility guard for exact-2304 1-barrier DualRMSNorm cat forward and backward-add (zero 4096 padding)."""
+    if not _cuda_fused_enabled() or h2d.ndim != 2 or m2d.ndim != 2 or hm_cat.ndim != 2:
+        return False
+    n_rows, hidden = h2d.shape
+    if hidden != _HIDDEN or n_rows <= 0 or m2d.shape != (n_rows, _HIDDEN) or hm_cat.shape != (n_rows, 2 * _HIDDEN):
+        return False
+    for t in (h2d, m2d, hm_cat):
+        if t.dtype not in (torch.bfloat16, torch.float32) or not _aligned16_2d(t):
+            return False
+    for opt in (dh, dm):
+        if opt is not None and (
+            opt.shape != (n_rows, _HIDDEN)
+            or opt.dtype not in (torch.bfloat16, torch.float32)
+            or not _aligned16_2d(opt)
+        ):
+            return False
+    return True
+
+
+def can_use_cuda_tanh_mix_rmsnorm_2304(
+    h2d: torch.Tensor,
+    m2d: torch.Tensor,
+    fm: torch.Tensor,
+    lw: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    dy2d: torch.Tensor | None = None,
+    dh: torch.Tensor | None = None,
+    dm: torch.Tensor | None = None,
+) -> bool:
+    """Eligibility guard for standalone exact-2304 tanh-mix + RMSNorm forward and backward."""
+    if not _cuda_fused_enabled() or h2d.ndim != 2 or m2d.ndim != 2:
+        return False
+    n_rows, hidden = h2d.shape
+    if hidden != _HIDDEN or n_rows <= 0 or m2d.shape != (n_rows, _HIDDEN) or fm.shape != (n_rows, 2 * _HIDDEN):
+        return False
+    if (
+        out_dtype != torch.bfloat16
+        or fm.dtype != torch.bfloat16
+        or lw.dtype != torch.bfloat16
+        or h2d.dtype not in (torch.bfloat16, torch.float32)
+        or m2d.dtype not in (torch.bfloat16, torch.float32)
+        or not _aligned16_2d(h2d)
+        or not _aligned16_2d(m2d)
+        or not _aligned16_2d(fm)
+        or not _aligned16(lw)
+    ):
+        return False
+    if dy2d is not None and (dy2d.dtype != torch.bfloat16 or not _aligned16_2d(dy2d)):
+        return False
+    for opt in (dh, dm):
+        if opt is not None and (opt.dtype not in (torch.bfloat16, torch.float32) or not _aligned16_2d(opt)):
+            return False
+    return True
+
+
+def can_use_cuda_short_conv_k4(
+    x_c: torch.Tensor,
+    w2d: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    bias_c: torch.Tensor | None = None,
+    mask_c: torch.Tensor | None = None,
+    pos_c: torch.Tensor | None = None,
+    res_c: torch.Tensor | None = None,
+) -> bool:
+    """Eligibility guard for 128-bit 4-tap depthwise causal short conv (B*S <= 1024 tuned on Hopper, H % 8 == 0)."""
+    if not _cuda_fused_enabled() or x_c.ndim != 3 or w2d.ndim != 2:
+        return False
+    batch, seq_len, hidden = x_c.shape
+    if batch <= 0 or seq_len <= 0 or batch * seq_len > 1024 or w2d.shape[1] != 4 or (hidden & 7) != 0:
+        return False
+    if (
+        x_c.dtype not in (torch.bfloat16, torch.float32)
+        or w2d.dtype not in (torch.bfloat16, torch.float32)
+        or out_dtype not in (torch.bfloat16, torch.float32)
+        or not _aligned16(x_c)
+        or (x_c.stride(0) & 7) != 0
+        or (x_c.stride(1) & 7) != 0
+    ):
+        return False
+    if bias_c is not None and (bias_c.dtype not in (torch.bfloat16, torch.float32) or not _aligned16(bias_c)):
+        return False
+    if mask_c is not None and (not mask_c.is_cuda or mask_c.element_size() != 1):
+        return False
+    if pos_c is not None and (not pos_c.is_cuda or pos_c.dtype not in (torch.int64, torch.int32)):
+        return False
+    return res_c is None or (
+        res_c.dtype in (torch.bfloat16, torch.float32)
+        and _aligned16(res_c)
+        and (res_c.stride(0) & 7) == 0
+        and (res_c.stride(1) & 7) == 0
+    )
 
 
 class _HoistedMsgPassState:

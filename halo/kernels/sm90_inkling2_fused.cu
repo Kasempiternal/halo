@@ -1,7 +1,10 @@
-// Exact-width (H=2304, W=1152) vectorized CUDA kernels for Inkling-2-Mini LoRA SFT:
+// Exact-width & vectorized CUDA kernels for Inkling-2-Mini LoRA SFT:
 //   - softcapped_silu_{fwd,bwd_adjoint} (128-bit/64-bit vectorized, exact ex2+rcp_rn tanh < 1.2e-7 abs err)
 //   - gather_reduce_2304_bf16 (288 threads = 9 warps, 1x inv_map/weight load per row)
 //   - block_attn_res_{fwd,bwd}_2304 (1-pass full-row in registers, zero 4096 padding, K in 1..5, Q in 1..4)
+//   - dual_rms_norm_cat_fwd_2304 & dual_rms_norm_bwd_add_2304 (288T exact, 1-barrier dual reduction, zero 4096 padding)
+//   - sigmoid_gate_bf16_{fwd,bwd} (exact 3072 ILP=2 192T, exact 2304 288T, general cols%8==0 256T)
+//   - head_norm_bf16_{fwd,bwd} (warp-safe subwarp reduction for D in {16, 32, 64, 128, 256}, incl. d_rel=16)
 //   - Pass-hoisted zero-m algebraic MessageInput + MessageGate suite (deletes 96 saved fp32 m tensors,
 //     _dual_rms_norm_{cat_fwd,bwd_add}, 22/24 message block_attn_res calls, and 96 CUDAFunctor_add fan-ins).
 
@@ -16,6 +19,7 @@ namespace halo_ink2_fused {
 
 constexpr int kH = 2304;
 constexpr int kW = 1152;
+constexpr int kAttnOut = 3072; // Hq * D = 24 * 128 on Inkling-2-Mini (full & sliding attention)
 constexpr int kThreads = 288; // 9 warps * 32 lanes; 288 * 8 = 2304, 288 * 4 = 1152 exact!
 constexpr int kWarps = 9;
 constexpr float kLog2e = 1.4426950408889634074f;
@@ -1870,6 +1874,263 @@ void rms_norm_fwd_2304_kernel(
 }
 
 __global__ __launch_bounds__(288)
+void dual_rms_norm_cat_fwd_2304_kernel(
+    const void* __restrict__ h, int64_t sh, bool h_bf16,
+    const void* __restrict__ m, int64_t sm_s, bool m_bf16,
+    void* __restrict__ out, int64_t so, bool o_bf16,
+    float* __restrict__ rstd_h,
+    float* __restrict__ rstd_m,
+    int64_t T, float eps)
+{
+  const int64_t row = blockIdx.x;
+  if (row >= T) return;
+  const int col = threadIdx.x << 3;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+
+  float hv[8], mv[8];
+  load8_any(reinterpret_cast<const char*>(h) + (row * sh + col) * (h_bf16 ? 2 : 4), h_bf16, hv);
+  load8_any(reinterpret_cast<const char*>(m) + (row * sm_s + col) * (m_bf16 ? 2 : 4), m_bf16, mv);
+  float ssh = 0.0f, ssm = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    ssh = fmaf(hv[i], hv[i], ssh);
+    ssm = fmaf(mv[i], mv[i], ssm);
+  }
+  ssh = warp_sum(ssh);
+  ssm = warp_sum(ssm);
+
+  __shared__ float smem[2][kWarps];
+  if (lane == 0) {
+    smem[0][warp] = ssh;
+    smem[1][warp] = ssm;
+  }
+  __syncthreads();
+  if (warp < 2) {
+    float tot = (lane < kWarps) ? smem[warp][lane] : 0.0f;
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 8);
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 4);
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 2);
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 1);
+    if (lane == 0) {
+      float r = rsqrtf(tot * kInvH + eps);
+      smem[warp][0] = r;
+      if (warp == 0) rstd_h[row] = r;
+      else           rstd_m[row] = r;
+    }
+  }
+  __syncthreads();
+
+  float rh = smem[0][0];
+  float rm = smem[1][0];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    hv[i] *= rh;
+    mv[i] *= rm;
+  }
+  const int o_eb = o_bf16 ? 2 : 4;
+  char* ob = reinterpret_cast<char*>(out) + (row * so + col) * o_eb;
+  store8_any(ob, o_bf16, hv);
+  store8_any(ob + int64_t(kH) * o_eb, o_bf16, mv);
+}
+
+template <bool WRITE_DH, bool WRITE_DM>
+__global__ __launch_bounds__(288)
+void dual_rms_norm_bwd_add_2304_kernel(
+    const void* __restrict__ h, int64_t sh, bool h_bf16,
+    const void* __restrict__ m, int64_t sm_s, bool m_bf16,
+    const void* __restrict__ dhm, int64_t sdhm, bool dhm_bf16,
+    const float* __restrict__ rstd_h,
+    const float* __restrict__ rstd_m,
+    void* __restrict__ dh, int64_t sdh, bool dh_bf16,
+    void* __restrict__ dm, int64_t sdm, bool dm_bf16,
+    int64_t T)
+{
+  const int64_t row = blockIdx.x;
+  if (row >= T) return;
+  const int col = threadIdx.x << 3;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g_eb = dhm_bf16 ? 2 : 4;
+  const char* gb = reinterpret_cast<const char*>(dhm) + (row * sdhm + col) * g_eb;
+
+  [[maybe_unused]] float hv[8], gh[8], mv[8], gm[8];
+  [[maybe_unused]] float doth = 0.0f, dotm = 0.0f;
+  if constexpr (WRITE_DH) {
+    load8_any(reinterpret_cast<const char*>(h) + (row * sh + col) * (h_bf16 ? 2 : 4), h_bf16, hv);
+    load8_any(gb, dhm_bf16, gh);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) doth = fmaf(hv[i], gh[i], doth);
+    doth = warp_sum(doth);
+  }
+  if constexpr (WRITE_DM) {
+    load8_any(reinterpret_cast<const char*>(m) + (row * sm_s + col) * (m_bf16 ? 2 : 4), m_bf16, mv);
+    load8_any(gb + int64_t(kH) * g_eb, dhm_bf16, gm);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dotm = fmaf(mv[i], gm[i], dotm);
+    dotm = warp_sum(dotm);
+  }
+
+  __shared__ float smem[2][kWarps];
+  if (lane == 0) {
+    if constexpr (WRITE_DH) smem[0][warp] = doth;
+    if constexpr (WRITE_DM) smem[1][warp] = dotm;
+  }
+  __syncthreads();
+  if constexpr (WRITE_DH && WRITE_DM) {
+    if (warp < 2) {
+      float tot = (lane < kWarps) ? smem[warp][lane] : 0.0f;
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 8);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 4);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 2);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 1);
+      if (lane == 0) smem[warp][0] = tot;
+    }
+  } else if constexpr (WRITE_DH) {
+    if (warp == 0) {
+      float tot = (lane < kWarps) ? smem[0][lane] : 0.0f;
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 8);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 4);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 2);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 1);
+      if (lane == 0) smem[0][0] = tot;
+    }
+  } else if constexpr (WRITE_DM) {
+    if (warp == 0) {
+      float tot = (lane < kWarps) ? smem[1][lane] : 0.0f;
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 8);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 4);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 2);
+      tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 1);
+      if (lane == 0) smem[1][0] = tot;
+    }
+  }
+  __syncthreads();
+
+  if constexpr (WRITE_DH) {
+    float rh = rstd_h[row];
+    float ch = (rh * rh * kInvH) * smem[0][0];
+    char* dhp = reinterpret_cast<char*>(dh) + (row * sdh + col) * (dh_bf16 ? 2 : 4);
+    float cur[8];
+    load8_any(dhp, dh_bf16, cur);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) cur[i] = fmaf(rh, fmaf(-ch, hv[i], gh[i]), cur[i]);
+    store8_any(dhp, dh_bf16, cur);
+  }
+  if constexpr (WRITE_DM) {
+    float rm = rstd_m[row];
+    float cm = (rm * rm * kInvH) * smem[1][0];
+    char* dmp = reinterpret_cast<char*>(dm) + (row * sdm + col) * (dm_bf16 ? 2 : 4);
+    float cur[8];
+    load8_any(dmp, dm_bf16, cur);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) cur[i] = fmaf(rm, fmaf(-cm, mv[i], gm[i]), cur[i]);
+    store8_any(dmp, dm_bf16, cur);
+  }
+}
+
+__device__ __forceinline__ uint4 load8_bf16_raw_cs(const __nv_bfloat16* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ void store8_bf16_raw_cs(__nv_bfloat16* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ uint4 sigmoid_gate_vec8_fwd_op(uint4 va, uint4 vg) {
+  float a0, a1, g0, g1;
+  unpack_bf2(va.x, a0, a1); unpack_bf2(vg.x, g0, g1);
+  uint32_t rx = pack_bf2(a0 * fast_sigmoid_ex2(g0), a1 * fast_sigmoid_ex2(g1));
+  unpack_bf2(va.y, a0, a1); unpack_bf2(vg.y, g0, g1);
+  uint32_t ry = pack_bf2(a0 * fast_sigmoid_ex2(g0), a1 * fast_sigmoid_ex2(g1));
+  unpack_bf2(va.z, a0, a1); unpack_bf2(vg.z, g0, g1);
+  uint32_t rz = pack_bf2(a0 * fast_sigmoid_ex2(g0), a1 * fast_sigmoid_ex2(g1));
+  unpack_bf2(va.w, a0, a1); unpack_bf2(vg.w, g0, g1);
+  uint32_t rw = pack_bf2(a0 * fast_sigmoid_ex2(g0), a1 * fast_sigmoid_ex2(g1));
+  return make_uint4(rx, ry, rz, rw);
+}
+
+__device__ __forceinline__ void sigmoid_gate_vec8_bwd_op(
+    uint4 va, uint4 vg, uint4 vdy, uint4& out_da, uint4& out_dg)
+{
+  auto step = [](uint32_t pa, uint32_t pg, uint32_t pdy, uint32_t& da, uint32_t& dg) {
+    float a0, a1, g0, g1, d0, d1;
+    unpack_bf2(pa, a0, a1);
+    unpack_bf2(pg, g0, g1);
+    unpack_bf2(pdy, d0, d1);
+    float s0 = fast_sigmoid_ex2(g0), s1 = fast_sigmoid_ex2(g1);
+    float ds0 = d0 * s0, ds1 = d1 * s1;
+    da = pack_bf2(ds0, ds1);
+    dg = pack_bf2(ds0 * a0 * (1.0f - s0), ds1 * a1 * (1.0f - s1));
+  };
+  step(va.x, vg.x, vdy.x, out_da.x, out_dg.x);
+  step(va.y, vg.y, vdy.y, out_da.y, out_dg.y);
+  step(va.z, vg.z, vdy.z, out_da.z, out_dg.z);
+  step(va.w, vg.w, vdy.w, out_da.w, out_dg.w);
+}
+
+// Exact-3072 (Inkling-2-Mini Hq * D = 24 * 128) ILP=2 coalesced streaming sigmoid gate:
+// 192 threads = 6 warps (10 CTAs/SM = 60 warps/SM on Hopper, zero wave tail at 1024x1).
+__global__ __launch_bounds__(192)
+void sigmoid_gate_3072_bf16_fwd_kernel(
+    const __nv_bfloat16* __restrict__ a, int64_t sa,
+    const __nv_bfloat16* __restrict__ g, int64_t sg,
+    __nv_bfloat16* __restrict__ y, int64_t sy,
+    int64_t n_rows)
+{
+  const int64_t row = blockIdx.x;
+  if (row >= n_rows) return;
+  const int col0 = threadIdx.x << 3;        // 0..1528 (contiguous 128-bit coalesced)
+  const int col1 = col0 + (kAttnOut >> 1);  // 1536..3064
+  const __nv_bfloat16* ar = a + row * sa;
+  const __nv_bfloat16* gr = g + row * sg;
+  __nv_bfloat16* yr = y + row * sy;
+  uint4 va0 = load8_bf16_raw_cs(ar + col0);
+  uint4 vg0 = load8_bf16_raw_cs(gr + col0);
+  uint4 va1 = load8_bf16_raw_cs(ar + col1);
+  uint4 vg1 = load8_bf16_raw_cs(gr + col1);
+  store8_bf16_raw_cs(yr + col0, sigmoid_gate_vec8_fwd_op(va0, vg0));
+  store8_bf16_raw_cs(yr + col1, sigmoid_gate_vec8_fwd_op(va1, vg1));
+}
+
+__global__ __launch_bounds__(192)
+void sigmoid_gate_3072_bf16_bwd_kernel(
+    const __nv_bfloat16* __restrict__ a, int64_t sa,
+    const __nv_bfloat16* __restrict__ g, int64_t sg,
+    const __nv_bfloat16* __restrict__ dy, int64_t sdy,
+    __nv_bfloat16* __restrict__ da, int64_t sda,
+    __nv_bfloat16* __restrict__ dg, int64_t sdg,
+    int64_t n_rows)
+{
+  const int64_t row = blockIdx.x;
+  if (row >= n_rows) return;
+  const int col0 = threadIdx.x << 3;
+  const int col1 = col0 + (kAttnOut >> 1);
+  const __nv_bfloat16* ar = a + row * sa;
+  const __nv_bfloat16* gr = g + row * sg;
+  const __nv_bfloat16* dyr = dy + row * sdy;
+  __nv_bfloat16* dar = da + row * sda;
+  __nv_bfloat16* dgr = dg + row * sdg;
+  uint4 va0 = load8_bf16_raw_cs(ar + col0);
+  uint4 vg0 = load8_bf16_raw_cs(gr + col0);
+  uint4 vd0 = load8_bf16_raw_cs(dyr + col0);
+  uint4 va1 = load8_bf16_raw_cs(ar + col1);
+  uint4 vg1 = load8_bf16_raw_cs(gr + col1);
+  uint4 vd1 = load8_bf16_raw_cs(dyr + col1);
+  uint4 oda0, odg0, oda1, odg1;
+  sigmoid_gate_vec8_bwd_op(va0, vg0, vd0, oda0, odg0);
+  store8_bf16_raw_cs(dar + col0, oda0);
+  store8_bf16_raw_cs(dgr + col0, odg0);
+  sigmoid_gate_vec8_bwd_op(va1, vg1, vd1, oda1, odg1);
+  store8_bf16_raw_cs(dar + col1, oda1);
+  store8_bf16_raw_cs(dgr + col1, odg1);
+}
+
+__global__ __launch_bounds__(288)
 void sigmoid_gate_2304_bf16_fwd_kernel(
     const __nv_bfloat16* __restrict__ a, int64_t sa,
     const __nv_bfloat16* __restrict__ g, int64_t sg,
@@ -1879,12 +2140,9 @@ void sigmoid_gate_2304_bf16_fwd_kernel(
   const int64_t row = blockIdx.x;
   if (row >= n_rows) return;
   const int col = threadIdx.x << 3;
-  float av[8], gv[8], yv[8];
-  load8_bf16_cs(a + row * sa + col, av);
-  load8_bf16_cs(g + row * sg + col, gv);
-  #pragma unroll
-  for (int i = 0; i < 8; ++i) yv[i] = av[i] * fast_sigmoid_ex2(gv[i]);
-  store8_bf16_cs(y + row * sy + col, yv);
+  uint4 va = load8_bf16_raw_cs(a + row * sa + col);
+  uint4 vg = load8_bf16_raw_cs(g + row * sg + col);
+  store8_bf16_raw_cs(y + row * sy + col, sigmoid_gate_vec8_fwd_op(va, vg));
 }
 
 __global__ __launch_bounds__(288)
@@ -1899,19 +2157,52 @@ void sigmoid_gate_2304_bf16_bwd_kernel(
   const int64_t row = blockIdx.x;
   if (row >= n_rows) return;
   const int col = threadIdx.x << 3;
-  float av[8], gv[8], dyv[8], dav[8], dgv[8];
-  load8_bf16_cs(a + row * sa + col, av);
-  load8_bf16_cs(g + row * sg + col, gv);
-  load8_bf16_cs(dy + row * sdy + col, dyv);
-  #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float s = fast_sigmoid_ex2(gv[i]);
-    float ds = dyv[i] * s;
-    dav[i] = ds;
-    dgv[i] = ds * av[i] * (1.0f - s);
+  uint4 va = load8_bf16_raw_cs(a + row * sa + col);
+  uint4 vg = load8_bf16_raw_cs(g + row * sg + col);
+  uint4 vd = load8_bf16_raw_cs(dy + row * sdy + col);
+  uint4 oda, odg;
+  sigmoid_gate_vec8_bwd_op(va, vg, vd, oda, odg);
+  store8_bf16_raw_cs(da + row * sda + col, oda);
+  store8_bf16_raw_cs(dg + row * sdg + col, odg);
+}
+
+// General vectorized BF16x8 sigmoid gate for any cols > 0 with cols % 8 == 0 (zero div/mod).
+__global__ __launch_bounds__(256)
+void sigmoid_gate_vec8_bf16_fwd_kernel(
+    const __nv_bfloat16* __restrict__ a, int64_t sa,
+    const __nv_bfloat16* __restrict__ g, int64_t sg,
+    __nv_bfloat16* __restrict__ y, int64_t sy,
+    int64_t n_rows, int cols)
+{
+  const int col = (int(blockIdx.x) * 256 + threadIdx.x) << 3;
+  if (col >= cols) return;
+  for (int64_t row = blockIdx.y; row < n_rows; row += gridDim.y) {
+    uint4 va = load8_bf16_raw_cs(a + row * sa + col);
+    uint4 vg = load8_bf16_raw_cs(g + row * sg + col);
+    store8_bf16_raw_cs(y + row * sy + col, sigmoid_gate_vec8_fwd_op(va, vg));
   }
-  store8_bf16_cs(da + row * sda + col, dav);
-  store8_bf16_cs(dg + row * sdg + col, dgv);
+}
+
+__global__ __launch_bounds__(256)
+void sigmoid_gate_vec8_bf16_bwd_kernel(
+    const __nv_bfloat16* __restrict__ a, int64_t sa,
+    const __nv_bfloat16* __restrict__ g, int64_t sg,
+    const __nv_bfloat16* __restrict__ dy, int64_t sdy,
+    __nv_bfloat16* __restrict__ da, int64_t sda,
+    __nv_bfloat16* __restrict__ dg, int64_t sdg,
+    int64_t n_rows, int cols)
+{
+  const int col = (int(blockIdx.x) * 256 + threadIdx.x) << 3;
+  if (col >= cols) return;
+  for (int64_t row = blockIdx.y; row < n_rows; row += gridDim.y) {
+    uint4 va = load8_bf16_raw_cs(a + row * sa + col);
+    uint4 vg = load8_bf16_raw_cs(g + row * sg + col);
+    uint4 vd = load8_bf16_raw_cs(dy + row * sdy + col);
+    uint4 oda, odg;
+    sigmoid_gate_vec8_bwd_op(va, vg, vd, oda, odg);
+    store8_bf16_raw_cs(da + row * sda + col, oda);
+    store8_bf16_raw_cs(dg + row * sdg + col, odg);
+  }
 }
 
 template <int TG>
@@ -1939,39 +2230,53 @@ void head_norm_bf16_fwd_kernel(
     float threshold, float log_alpha, float inv_log_floor, float eps)
 {
   constexpr int kHpb = 256 / TG;
-  constexpr float kInvD = 1.0f / float(TG * 8);
-  const int64_t hid = int64_t(blockIdx.x) * kHpb + (threadIdx.x / TG);
+  constexpr int kHpw = 32 / TG;
+  [[maybe_unused]] constexpr float kInvD = 1.0f / float(TG * 8);
   const int64_t total_h = B * S * NH;
-  if (hid >= total_h) return;
+  // Exit strictly at warp granularity so all 32 lanes stay lockstep through subwarp_sum.
+  const int64_t warp_hid0 = int64_t(blockIdx.x) * kHpb + int64_t(threadIdx.x >> 5) * kHpw;
+  if (warp_hid0 >= total_h) return;
+  const int64_t hid = int64_t(blockIdx.x) * kHpb + (threadIdx.x / TG);
+  const bool active = hid < total_h;
   const int glane = threadIdx.x & (TG - 1);
   const int d = glane << 3;
-  const int64_t bs = hid / NH;
-  const int h = int(hid - bs * NH);
+  const int64_t safe_hid = active ? hid : (total_h - 1);
+  const int64_t bs = safe_hid / NH;
+  const int h = int(safe_hid - bs * NH);
   const int64_t b = bs / S;
   const int64_t s = bs - b * S;
 
-  float xv[8];
-  load8_bf16(x + b * sxb + s * sxs + h * sxh + d, xv);
+  float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (active) {
+    load8_bf16(x + b * sxb + s * sxs + h * sxh + d, xv);
+  }
   float yv[8];
   if constexpr (MODE == 3) {
     float ss = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) ss = fmaf(xv[i], xv[i], ss);
     float rstd = rsqrtf(subwarp_sum<TG>(ss) * kInvD + eps);
-    if (glane == 0) stat[hid] = rstd;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) yv[i] = xv[i] * rstd;
+    if (active) {
+      if (glane == 0) stat[hid] = rstd;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) yv[i] = xv[i] * rstd;
+    }
   } else {
     float uv[8];
     if constexpr (MODE == 1 || MODE == 2) {
-      float sc[8];
-      if constexpr (SCALE_BF16) {
-        load8_bf16(reinterpret_cast<const __nv_bfloat16*>(scale) + h * ss_h + d, sc);
+      if (active) {
+        float sc[8];
+        if constexpr (SCALE_BF16) {
+          load8_bf16(reinterpret_cast<const __nv_bfloat16*>(scale) + h * ss_h + d, sc);
+        } else {
+          load8_f32(reinterpret_cast<const float*>(scale) + h * ss_h + d, sc);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) uv[i] = xv[i] * sc[i];
       } else {
-        load8_f32(reinterpret_cast<const float*>(scale) + h * ss_h + d, sc);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) uv[i] = 0.0f;
       }
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) uv[i] = xv[i] * sc[i];
     } else {
       #pragma unroll
       for (int i = 0; i < 8; ++i) uv[i] = xv[i];
@@ -1980,22 +2285,26 @@ void head_norm_bf16_fwd_kernel(
     #pragma unroll
     for (int i = 0; i < 8; ++i) ss = fmaf(uv[i], uv[i], ss);
     float norm = sqrtf(subwarp_sum<TG>(ss));
-    if (glane == 0) stat[hid] = norm;
-    float ratio = fminf(threshold / (norm + 1e-6f), 1.0f);
-    if constexpr (MODE == 2) {
-      int64_t pv = POS_I64 ? reinterpret_cast<const int64_t*>(pos)[b * spb + s]
-                           : int64_t(reinterpret_cast<const int32_t*>(pos)[b * spb + s]);
-      float tau = 1.0f + log_alpha * logf(fmaxf((float(pv) + 1.0f) * inv_log_floor, 1.0f));
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        yv[i] = __bfloat162float(__float2bfloat16(uv[i] * ratio)) * tau;
+    if (active) {
+      if (glane == 0) stat[hid] = norm;
+      float ratio = fminf(threshold / (norm + 1e-6f), 1.0f);
+      if constexpr (MODE == 2) {
+        int64_t pv = POS_I64 ? reinterpret_cast<const int64_t*>(pos)[b * spb + s]
+                             : int64_t(reinterpret_cast<const int32_t*>(pos)[b * spb + s]);
+        float tau = 1.0f + log_alpha * logf(fmaxf((float(pv) + 1.0f) * inv_log_floor, 1.0f));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          yv[i] = __bfloat162float(__float2bfloat16(uv[i] * ratio)) * tau;
+        }
+      } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) yv[i] = uv[i] * ratio;
       }
-    } else {
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) yv[i] = uv[i] * ratio;
     }
   }
-  store8_bf16(y + b * syb + h * syh + s * sys + d, yv);
+  if (active) {
+    store8_bf16(y + b * syb + h * syh + s * sys + d, yv);
+  }
 }
 
 template <int MODE, int TG, bool SCALE_BF16, bool POS_I64>
@@ -2015,21 +2324,31 @@ void head_norm_bf16_bwd_kernel(
     float threshold, float log_alpha, float inv_log_floor)
 {
   constexpr int kHpb = 256 / TG;
-  constexpr float kInvD = 1.0f / float(TG * 8);
-  const int64_t hid = int64_t(blockIdx.x) * kHpb + (threadIdx.x / TG);
+  constexpr int kHpw = 32 / TG;
+  [[maybe_unused]] constexpr float kInvD = 1.0f / float(TG * 8);
   const int64_t total_h = B * S * NH;
-  if (hid >= total_h) return;
+  // Exit strictly at warp granularity and keep all subwarp_sum calls outside head-divergent branches.
+  const int64_t warp_hid0 = int64_t(blockIdx.x) * kHpb + int64_t(threadIdx.x >> 5) * kHpw;
+  if (warp_hid0 >= total_h) return;
+  const int64_t hid = int64_t(blockIdx.x) * kHpb + (threadIdx.x / TG);
+  const bool active = hid < total_h;
   const int glane = threadIdx.x & (TG - 1);
   const int d = glane << 3;
-  const int64_t bs = hid / NH;
-  const int h = int(hid - bs * NH);
+  const int64_t safe_hid = active ? hid : (total_h - 1);
+  const int64_t bs = safe_hid / NH;
+  const int h = int(safe_hid - bs * NH);
   const int64_t b = bs / S;
   const int64_t s = bs - b * S;
 
-  float xv[8], dyv[8], dxv[8];
-  load8_bf16(x + b * sxb + s * sxs + h * sxh + d, xv);
-  load8_bf16(dy + b * sdyb + h * sdyh + s * sdys + d, dyv);
-  float st = stat[hid];
+  float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float dyv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float dxv[8];
+  float st = 1.0f;
+  if (active) {
+    load8_bf16(x + b * sxb + s * sxs + h * sxh + d, xv);
+    load8_bf16(dy + b * sdyb + h * sdyh + s * sdys + d, dyv);
+    st = stat[hid];
+  }
   if constexpr (MODE == 3) {
     float dot = 0.0f;
     #pragma unroll
@@ -2039,49 +2358,64 @@ void head_norm_bf16_bwd_kernel(
       dot = fmaf(dyv[i], xn, dot);
     }
     float coeff = subwarp_sum<TG>(dot) * kInvD;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) dxv[i] = fmaf(-coeff, xv[i], dyv[i]) * st;
+    if (active) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) dxv[i] = fmaf(-coeff, xv[i], dyv[i]) * st;
+    }
   } else {
     if constexpr (MODE == 2) {
-      int64_t pv = POS_I64 ? reinterpret_cast<const int64_t*>(pos)[b * spb + s]
-                           : int64_t(reinterpret_cast<const int32_t*>(pos)[b * spb + s]);
-      float tau = 1.0f + log_alpha * logf(fmaxf((float(pv) + 1.0f) * inv_log_floor, 1.0f));
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) dyv[i] *= tau;
+      if (active) {
+        int64_t pv = POS_I64 ? reinterpret_cast<const int64_t*>(pos)[b * spb + s]
+                             : int64_t(reinterpret_cast<const int32_t*>(pos)[b * spb + s]);
+        float tau = 1.0f + log_alpha * logf(fmaxf((float(pv) + 1.0f) * inv_log_floor, 1.0f));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dyv[i] *= tau;
+      }
     }
     float sc[8], uv[8];
     if constexpr (MODE == 1 || MODE == 2) {
-      if constexpr (SCALE_BF16) {
-        load8_bf16(reinterpret_cast<const __nv_bfloat16*>(scale) + h * ss_h + d, sc);
+      if (active) {
+        if constexpr (SCALE_BF16) {
+          load8_bf16(reinterpret_cast<const __nv_bfloat16*>(scale) + h * ss_h + d, sc);
+        } else {
+          load8_f32(reinterpret_cast<const float*>(scale) + h * ss_h + d, sc);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) uv[i] = xv[i] * sc[i];
       } else {
-        load8_f32(reinterpret_cast<const float*>(scale) + h * ss_h + d, sc);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { sc[i] = 0.0f; uv[i] = 0.0f; }
       }
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) uv[i] = xv[i] * sc[i];
     } else {
       #pragma unroll
       for (int i = 0; i < 8; ++i) uv[i] = xv[i];
     }
-    float denom = st + 1e-6f;
-    float ratio = threshold / denom;
-    if (ratio < 1.0f) {
-      float dot = 0.0f;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) dot = fmaf(dyv[i], uv[i], dot);
-      float safe_norm = fmaxf(st, 1e-12f);
-      float coeff = (threshold / (denom * denom * safe_norm)) * subwarp_sum<TG>(dot);
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) dyv[i] = fmaf(-coeff, uv[i], ratio * dyv[i]);
-    }
-    if constexpr (MODE == 1 || MODE == 2) {
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) dxv[i] = dyv[i] * sc[i];
-    } else {
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) dxv[i] = dyv[i];
+    // Unconditional lockstep dot-product reduction across all 32 lanes (heads in the same warp may clip differently).
+    float dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dot = fmaf(dyv[i], uv[i], dot);
+    float sdot = subwarp_sum<TG>(dot);
+    if (active) {
+      float denom = st + 1e-6f;
+      float ratio = threshold / denom;
+      if (ratio < 1.0f) {
+        float safe_norm = fmaxf(st, 1e-12f);
+        float coeff = (threshold / (denom * denom * safe_norm)) * sdot;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dyv[i] = fmaf(-coeff, uv[i], ratio * dyv[i]);
+      }
+      if constexpr (MODE == 1 || MODE == 2) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dxv[i] = dyv[i] * sc[i];
+      } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dxv[i] = dyv[i];
+      }
     }
   }
-  store8_bf16(dx + b * sdxb + s * sdxs + h * sdxh + d, dxv);
+  if (active) {
+    store8_bf16(dx + b * sdxb + s * sdxs + h * sdxh + d, dxv);
+  }
 }
 
 // === HOST ===
@@ -2113,6 +2447,7 @@ static inline MutPtrList5 pack_mut_ptrs(const std::vector<c10::optional<torch::T
 torch::Tensor softcapped_silu_fwd(torch::Tensor gate, torch::Tensor up, double gc, double uc) {
   int64_t n = gate.size(0);
   int w = int(gate.size(1));
+  TORCH_CHECK((w & 7) == 0, "softcapped_silu_fwd requires width % 8 == 0");
   auto out = torch::empty({n, w}, gate.options());
   if (n == 0) return out;
   auto st = c10::cuda::getCurrentCUDAStream(gate.device().index()).stream();
@@ -2140,6 +2475,8 @@ void softcapped_silu_bwd_adjoint_1152(
     torch::Tensor gate, torch::Tensor up, torch::Tensor u_grad, torch::Tensor weights,
     c10::optional<torch::Tensor> dgate, c10::optional<torch::Tensor> dup,
     c10::optional<torch::Tensor> dw, double gc, double uc, bool round_bf16) {
+  TORCH_CHECK(gate.size(1) == kW && up.size(1) == kW && u_grad.size(1) == kW,
+              "softcapped_silu_bwd_adjoint_1152 requires width == 1152");
   int64_t n = gate.size(0);
   if (n == 0) return;
   bool wg = dgate.has_value() && dup.has_value();
@@ -2193,6 +2530,8 @@ std::tuple<std::vector<torch::Tensor>, torch::Tensor, torch::Tensor> block_attn_
     std::vector<torch::Tensor> xs, torch::Tensor query, double eps, double inv_sqrt_h) {
   int K = int(xs.size());
   int Q = int(query.size(0));
+  TORCH_CHECK(K >= 1 && K <= 5 && Q >= 1 && Q <= 4 && xs[0].size(1) == kH && query.size(1) == kH,
+              "block_attn_res_fwd_2304 requires K in 1..5, Q in 1..4, hidden == 2304");
   int64_t n = xs[0].size(0);
   auto fopts = xs[0].options().dtype(torch::kFloat32);
   std::vector<torch::Tensor> outs;
@@ -2231,6 +2570,8 @@ void block_attn_res_bwd_2304(
     std::vector<c10::optional<torch::Tensor>> dxs, double inv_sqrt_h) {
   int K = int(xs.size());
   int Q = int(query.size(0));
+  TORCH_CHECK(K >= 1 && K <= 5 && Q >= 1 && Q <= 4 && xs[0].size(1) == kH && query.size(1) == kH,
+              "block_attn_res_bwd_2304 requires K in 1..5, Q in 1..4, hidden == 2304");
   int64_t n = xs[0].size(0);
   if (n == 0) return;
   auto pl = pack_ptrs(xs);
@@ -2436,6 +2777,8 @@ void hoist_msg_norm_gram_bwd_2304(
 
 std::tuple<torch::Tensor, torch::Tensor> tanh_mix_rmsnorm_fwd_2304(
     torch::Tensor h, torch::Tensor m, torch::Tensor fm, torch::Tensor lw, double ln_eps) {
+  TORCH_CHECK(h.size(1) == kH && m.size(1) == kH && fm.size(1) == 2 * kH,
+              "tanh_mix_rmsnorm_fwd_2304 requires hidden == 2304");
   int64_t T = h.size(0);
   auto out = torch::empty({T, kH}, fm.options());
   auto rstd = torch::empty({T}, h.options().dtype(torch::kFloat32));
@@ -2454,6 +2797,8 @@ void tanh_mix_rmsnorm_bwd_2304(
     torch::Tensor h, torch::Tensor m, torch::Tensor fm, torch::Tensor lw,
     torch::Tensor rstd_out, torch::Tensor dy,
     c10::optional<torch::Tensor> dh, c10::optional<torch::Tensor> dm, torch::Tensor dfm) {
+  TORCH_CHECK(h.size(1) == kH && m.size(1) == kH && fm.size(1) == 2 * kH,
+              "tanh_mix_rmsnorm_bwd_2304 requires hidden == 2304");
   int64_t T = h.size(0);
   if (T == 0) return;
   auto st = c10::cuda::getCurrentCUDAStream(h.device().index()).stream();
@@ -2727,13 +3072,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 moe_counting_sort_128_k8(torch::Tensor experts, torch::Tensor weights) {
   int n_rows = int(experts.size(0));
   int n_valid = n_rows * 8;
-  int n_blocks = (n_rows + kSortBlkRows - 1) / kSortBlkRows;
   auto i32_opt = experts.options().dtype(torch::kInt32);
   auto i64_opt = experts.options().dtype(torch::kInt64);
   auto u8_opt  = experts.options().dtype(torch::kUInt8);
-  auto hist = torch::empty({n_blocks, 128}, i32_opt);
-  auto shift = torch::empty({n_blocks, 128}, i32_opt);
-  auto slot_rank = torch::empty({n_valid}, u8_opt);
   auto offs = torch::empty({128}, i32_opt);
   auto ok = torch::empty({1}, i32_opt);
   auto dest = torch::empty({n_valid}, i32_opt);
@@ -2741,6 +3082,15 @@ moe_counting_sort_128_k8(torch::Tensor experts, torch::Tensor weights) {
   auto sorted_wt = torch::empty({n_valid}, weights.options());
   auto sorted_exp = torch::empty({n_valid}, experts.options());
   auto inv_map = torch::empty({n_rows, 8}, i64_opt);
+  if (n_rows == 0) {
+    offs.zero_();
+    ok.fill_(1);
+    return {sorted_tok, sorted_wt, sorted_exp, offs, inv_map, dest, ok};
+  }
+  int n_blocks = (n_rows + kSortBlkRows - 1) / kSortBlkRows;
+  auto hist = torch::empty({n_blocks, 128}, i32_opt);
+  auto shift = torch::empty({n_blocks, 128}, i32_opt);
+  auto slot_rank = torch::empty({n_valid}, u8_opt);
   auto st = c10::cuda::getCurrentCUDAStream(experts.device().index()).stream();
   bool e64 = (experts.scalar_type() == torch::kInt64);
   bool w2 = (weights.element_size() == 2);
@@ -2788,6 +3138,7 @@ moe_counting_sort_128_k8(torch::Tensor experts, torch::Tensor weights) {
 
 void rms_norm_fwd_2304(
     torch::Tensor x, torch::Tensor w, torch::Tensor y, torch::Tensor rstd, double eps) {
+  TORCH_CHECK(x.size(1) == kH, "rms_norm_fwd_2304 requires hidden == 2304");
   int64_t T = x.size(0);
   if (T == 0) return;
   auto st = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
@@ -2798,27 +3149,113 @@ void rms_norm_fwd_2304(
       rstd.data_ptr<float>(), T, float(eps));
 }
 
-void sigmoid_gate_2304_bf16_fwd(torch::Tensor a, torch::Tensor g, torch::Tensor y) {
+void dual_rms_norm_cat_fwd_2304(
+    torch::Tensor h, torch::Tensor m, torch::Tensor out,
+    torch::Tensor rstd_h, torch::Tensor rstd_m, double eps) {
+  TORCH_CHECK(h.size(1) == kH && m.size(1) == kH && out.size(1) == 2 * kH,
+              "dual_rms_norm_cat_fwd_2304 requires hidden == 2304");
+  int64_t T = h.size(0);
+  if (T == 0) return;
+  auto st = c10::cuda::getCurrentCUDAStream(h.device().index()).stream();
+  dual_rms_norm_cat_fwd_2304_kernel<<<int(T), kThreads, 0, st>>>(
+      h.data_ptr(), h.stride(0), h.scalar_type() == torch::kBFloat16,
+      m.data_ptr(), m.stride(0), m.scalar_type() == torch::kBFloat16,
+      out.data_ptr(), out.stride(0), out.scalar_type() == torch::kBFloat16,
+      rstd_h.data_ptr<float>(), rstd_m.data_ptr<float>(), T, float(eps));
+}
+
+void dual_rms_norm_bwd_add_2304(
+    torch::Tensor h, torch::Tensor m, torch::Tensor dhm,
+    torch::Tensor rstd_h, torch::Tensor rstd_m,
+    c10::optional<torch::Tensor> dh, c10::optional<torch::Tensor> dm) {
+  TORCH_CHECK(h.size(1) == kH && m.size(1) == kH && dhm.size(1) == 2 * kH,
+              "dual_rms_norm_bwd_add_2304 requires hidden == 2304");
+  int64_t T = h.size(0);
+  bool wh = dh.has_value(), wm = dm.has_value();
+  if (T == 0 || (!wh && !wm)) return;
+  auto st = c10::cuda::getCurrentCUDAStream(h.device().index()).stream();
+  void* dhp = wh ? dh->data_ptr() : nullptr;
+  int64_t sdh = wh ? dh->stride(0) : 0;
+  bool dh_bf = wh && dh->scalar_type() == torch::kBFloat16;
+  void* dmp = wm ? dm->data_ptr() : nullptr;
+  int64_t sdm = wm ? dm->stride(0) : 0;
+  bool dm_bf = wm && dm->scalar_type() == torch::kBFloat16;
+  #define RUN_DRB(WH, WM) dual_rms_norm_bwd_add_2304_kernel<WH, WM><<<int(T), kThreads, 0, st>>>( \
+      h.data_ptr(), h.stride(0), h.scalar_type() == torch::kBFloat16, \
+      m.data_ptr(), m.stride(0), m.scalar_type() == torch::kBFloat16, \
+      dhm.data_ptr(), dhm.stride(0), dhm.scalar_type() == torch::kBFloat16, \
+      rstd_h.data_ptr<float>(), rstd_m.data_ptr<float>(), \
+      dhp, sdh, dh_bf, dmp, sdm, dm_bf, T)
+  if (wh && wm) RUN_DRB(true, true);
+  else if (wh)  RUN_DRB(true, false);
+  else          RUN_DRB(false, true);
+  #undef RUN_DRB
+}
+
+void sigmoid_gate_bf16_fwd(torch::Tensor a, torch::Tensor g, torch::Tensor y) {
+  TORCH_CHECK(a.dim() == 2 && g.dim() == 2 && y.dim() == 2, "sigmoid_gate_bf16_fwd requires 2D tensors");
   int64_t n_rows = a.size(0);
-  if (n_rows == 0) return;
+  int64_t cols = a.size(1);
+  TORCH_CHECK(g.size(0) == n_rows && g.size(1) == cols && y.size(0) == n_rows && y.size(1) == cols,
+              "sigmoid_gate_bf16_fwd shape mismatch");
+  TORCH_CHECK((cols & 7) == 0, "sigmoid_gate_bf16_fwd requires cols % 8 == 0");
+  if (n_rows == 0 || cols == 0) return;
   auto st = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
-  sigmoid_gate_2304_bf16_fwd_kernel<<<int(n_rows), kThreads, 0, st>>>(
-      reinterpret_cast<const __nv_bfloat16*>(a.data_ptr()), a.stride(0),
-      reinterpret_cast<const __nv_bfloat16*>(g.data_ptr()), g.stride(0),
-      reinterpret_cast<__nv_bfloat16*>(y.data_ptr()), y.stride(0), n_rows);
+  const auto* ap = reinterpret_cast<const __nv_bfloat16*>(a.data_ptr());
+  const auto* gp = reinterpret_cast<const __nv_bfloat16*>(g.data_ptr());
+  auto* yp = reinterpret_cast<__nv_bfloat16*>(y.data_ptr());
+  if (cols == kAttnOut && n_rows <= 2147483647LL) {
+    sigmoid_gate_3072_bf16_fwd_kernel<<<int(n_rows), 192, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), yp, y.stride(0), n_rows);
+  } else if (cols == kH && n_rows <= 2147483647LL) {
+    sigmoid_gate_2304_bf16_fwd_kernel<<<int(n_rows), kThreads, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), yp, y.stride(0), n_rows);
+  } else {
+    int vec8 = int(cols >> 3);
+    dim3 grid(int((vec8 + 255) >> 8), int(std::min<int64_t>(n_rows, 65535)));
+    sigmoid_gate_vec8_bf16_fwd_kernel<<<grid, 256, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), yp, y.stride(0), n_rows, int(cols));
+  }
+}
+
+void sigmoid_gate_bf16_bwd(
+    torch::Tensor a, torch::Tensor g, torch::Tensor dy, torch::Tensor da, torch::Tensor dg) {
+  TORCH_CHECK(a.dim() == 2 && g.dim() == 2 && dy.dim() == 2 && da.dim() == 2 && dg.dim() == 2,
+              "sigmoid_gate_bf16_bwd requires 2D tensors");
+  int64_t n_rows = a.size(0);
+  int64_t cols = a.size(1);
+  TORCH_CHECK(g.size(0) == n_rows && g.size(1) == cols && dy.size(0) == n_rows && dy.size(1) == cols
+                  && da.size(0) == n_rows && da.size(1) == cols && dg.size(0) == n_rows && dg.size(1) == cols,
+              "sigmoid_gate_bf16_bwd shape mismatch");
+  TORCH_CHECK((cols & 7) == 0, "sigmoid_gate_bf16_bwd requires cols % 8 == 0");
+  if (n_rows == 0 || cols == 0) return;
+  auto st = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
+  const auto* ap = reinterpret_cast<const __nv_bfloat16*>(a.data_ptr());
+  const auto* gp = reinterpret_cast<const __nv_bfloat16*>(g.data_ptr());
+  const auto* dyp = reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr());
+  auto* dap = reinterpret_cast<__nv_bfloat16*>(da.data_ptr());
+  auto* dgp = reinterpret_cast<__nv_bfloat16*>(dg.data_ptr());
+  if (cols == kAttnOut && n_rows <= 2147483647LL) {
+    sigmoid_gate_3072_bf16_bwd_kernel<<<int(n_rows), 192, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), dyp, dy.stride(0), dap, da.stride(0), dgp, dg.stride(0), n_rows);
+  } else if (cols == kH && n_rows <= 2147483647LL) {
+    sigmoid_gate_2304_bf16_bwd_kernel<<<int(n_rows), kThreads, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), dyp, dy.stride(0), dap, da.stride(0), dgp, dg.stride(0), n_rows);
+  } else {
+    int vec8 = int(cols >> 3);
+    dim3 grid(int((vec8 + 255) >> 8), int(std::min<int64_t>(n_rows, 65535)));
+    sigmoid_gate_vec8_bf16_bwd_kernel<<<grid, 256, 0, st>>>(
+        ap, a.stride(0), gp, g.stride(0), dyp, dy.stride(0), dap, da.stride(0), dgp, dg.stride(0), n_rows, int(cols));
+  }
+}
+
+void sigmoid_gate_2304_bf16_fwd(torch::Tensor a, torch::Tensor g, torch::Tensor y) {
+  sigmoid_gate_bf16_fwd(a, g, y);
 }
 
 void sigmoid_gate_2304_bf16_bwd(
     torch::Tensor a, torch::Tensor g, torch::Tensor dy, torch::Tensor da, torch::Tensor dg) {
-  int64_t n_rows = a.size(0);
-  if (n_rows == 0) return;
-  auto st = c10::cuda::getCurrentCUDAStream(a.device().index()).stream();
-  sigmoid_gate_2304_bf16_bwd_kernel<<<int(n_rows), kThreads, 0, st>>>(
-      reinterpret_cast<const __nv_bfloat16*>(a.data_ptr()), a.stride(0),
-      reinterpret_cast<const __nv_bfloat16*>(g.data_ptr()), g.stride(0),
-      reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()), dy.stride(0),
-      reinterpret_cast<__nv_bfloat16*>(da.data_ptr()), da.stride(0),
-      reinterpret_cast<__nv_bfloat16*>(dg.data_ptr()), dg.stride(0), n_rows);
+  sigmoid_gate_bf16_bwd(a, g, dy, da, dg);
 }
 
 template <int TG>
@@ -2861,6 +3298,8 @@ void head_norm_bf16_fwd(
   const void* pp = pos.has_value() ? pos->data_ptr() : nullptr;
   bool p64 = pos.has_value() && pos->scalar_type() == torch::kInt64;
   float th = float(threshold), la = float(log_alpha), ilf = float(inv_log_floor), ep = float(eps);
+  TORCH_CHECK(D == 16 || D == 32 || D == 64 || D == 128 || D == 256,
+              "head_norm_bf16_fwd requires head_dim in {16, 32, 64, 128, 256}");
   int tg = int(D >> 3);
   if (tg == 16) dispatch_head_norm_fwd<16>(xp, scp, sc_bf, pp, p64, yp, stat.data_ptr<float>(), B, S, NH, x.stride(0), x.stride(1), x.stride(2), ss_h, spb, syb, syh, sys, th, la, ilf, ep, int(mode), st);
   else if (tg == 8) dispatch_head_norm_fwd<8>(xp, scp, sc_bf, pp, p64, yp, stat.data_ptr<float>(), B, S, NH, x.stride(0), x.stride(1), x.stride(2), ss_h, spb, syb, syh, sys, th, la, ilf, ep, int(mode), st);
@@ -2912,6 +3351,8 @@ void head_norm_bf16_bwd(
   const void* pp = pos.has_value() ? pos->data_ptr() : nullptr;
   bool p64 = pos.has_value() && pos->scalar_type() == torch::kInt64;
   float th = float(threshold), la = float(log_alpha), ilf = float(inv_log_floor);
+  TORCH_CHECK(D == 16 || D == 32 || D == 64 || D == 128 || D == 256,
+              "head_norm_bf16_bwd requires head_dim in {16, 32, 64, 128, 256}");
   int tg = int(D >> 3);
   if (tg == 16) dispatch_head_norm_bwd<16>(xp, scp, sc_bf, pp, p64, dyp, stat.data_ptr<float>(), dxp, B, S, NH, x.stride(0), x.stride(1), x.stride(2), ss_h, spb, sdyb, sdyh, sdys, dx.stride(0), dx.stride(1), dx.stride(2), th, la, ilf, int(mode), st);
   else if (tg == 8) dispatch_head_norm_bwd<8>(xp, scp, sc_bf, pp, p64, dyp, stat.data_ptr<float>(), dxp, B, S, NH, x.stride(0), x.stride(1), x.stride(2), ss_h, spb, sdyb, sdyh, sdys, dx.stride(0), dx.stride(1), dx.stride(2), th, la, ilf, int(mode), st);
@@ -2922,6 +3363,7 @@ void head_norm_bf16_bwd(
 
 void rms_norm_bwd_dx_2304(
     torch::Tensor x, torch::Tensor w, torch::Tensor dy, torch::Tensor rstd, torch::Tensor dx) {
+  TORCH_CHECK(x.size(1) == kH, "rms_norm_bwd_dx_2304 requires hidden == 2304");
   int64_t T = x.size(0);
   if (T == 0) return;
   auto st = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
@@ -2962,6 +3404,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_counting_sort_128_k8", &halo_ink2_fused::moe_counting_sort_128_k8);
   m.def("rms_norm_bwd_dx_2304", &halo_ink2_fused::rms_norm_bwd_dx_2304);
   m.def("rms_norm_fwd_2304", &halo_ink2_fused::rms_norm_fwd_2304);
+  m.def("dual_rms_norm_cat_fwd_2304", &halo_ink2_fused::dual_rms_norm_cat_fwd_2304);
+  m.def("dual_rms_norm_bwd_add_2304", &halo_ink2_fused::dual_rms_norm_bwd_add_2304);
+  m.def("sigmoid_gate_bf16_fwd", &halo_ink2_fused::sigmoid_gate_bf16_fwd);
+  m.def("sigmoid_gate_bf16_bwd", &halo_ink2_fused::sigmoid_gate_bf16_bwd);
   m.def("sigmoid_gate_2304_bf16_fwd", &halo_ink2_fused::sigmoid_gate_2304_bf16_fwd);
   m.def("sigmoid_gate_2304_bf16_bwd", &halo_ink2_fused::sigmoid_gate_2304_bf16_bwd);
   m.def("head_norm_bf16_fwd", &halo_ink2_fused::head_norm_bf16_fwd);

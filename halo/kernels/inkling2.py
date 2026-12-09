@@ -13,7 +13,15 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh as tl_tanh
 
-from halo.kernels.sm90_inkling2_fused import can_use_cuda_bar_2304
+from halo.kernels.sm90_inkling2_fused import (
+    can_use_cuda_bar_2304,
+    can_use_cuda_dual_rms_norm_2304,
+    can_use_cuda_head_norm_bf16,
+    can_use_cuda_rms_norm_2304,
+    can_use_cuda_short_conv_k4,
+    can_use_cuda_sigmoid_gate_bf16,
+    can_use_cuda_tanh_mix_rmsnorm_2304,
+)
 from halo.kernels.sm90_inkling2_fused import get_fused_ext as _get_ink2_fused_ext
 
 _BAR_BLOCK_H = 256
@@ -1173,20 +1181,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         y = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         if n_rows > 0:
-            ext = (
-                _get_ink2_fused_ext()
-                if (
-                    hidden == 2304
-                    and n_rows >= 2048
-                    and x2d.dtype in (torch.bfloat16, torch.float32)
-                    and w1d.dtype in (torch.bfloat16, torch.float32)
-                    and out_dtype in (torch.bfloat16, torch.float32)
-                    and (x2d.data_ptr() & 15) == 0
-                    and (x2d.stride(0) & 7) == 0
-                    and (w1d.data_ptr() & 15) == 0
-                )
-                else None
-            )
+            ext = _get_ink2_fused_ext() if can_use_cuda_rms_norm_2304(x2d, w1d, out_dtype) else None
             if ext is not None:
                 ext.rms_norm_fwd_2304(x2d, w1d, y, rstd, float(eps))
             else:
@@ -1221,23 +1216,7 @@ class _FusedRMSNorm(torch.autograd.Function):
             dx = torch.empty_like(x2d)
             if n_rows > 0:
                 if (
-                    hidden == 2304
-                    and n_rows >= 2048
-                    and x2d.is_cuda
-                    and x2d.dtype in (torch.bfloat16, torch.float32)
-                    and w1d.dtype in (torch.bfloat16, torch.float32)
-                    and dy2d.dtype in (torch.bfloat16, torch.float32)
-                    and rstd.dtype == torch.float32
-                    and rstd.is_contiguous()
-                    and x2d.stride(-1) == 1
-                    and dy2d.stride(-1) == 1
-                    and w1d.is_contiguous()
-                    and (x2d.data_ptr() & 15) == 0
-                    and (dy2d.data_ptr() & 15) == 0
-                    and (dx.data_ptr() & 15) == 0
-                    and (w1d.data_ptr() & 15) == 0
-                    and (x2d.stride(0) * x2d.element_size() & 15) == 0
-                    and (dy2d.stride(0) * dy2d.element_size() & 15) == 0
+                    can_use_cuda_rms_norm_2304(x2d, w1d, dx.dtype, dy2d=dy2d, rstd=rstd, dx=dx)
                     and (ext := _get_ink2_fused_ext()) is not None
                 ):
                     ext.rms_norm_bwd_dx_2304(x2d, w1d, dy2d, rstd, dx)
@@ -1672,23 +1651,14 @@ class _FusedShortConv(torch.autograd.Function):
 
         out = torch.empty((batch, seq_len, hidden), device=x.device, dtype=out_dtype)
         used_cuda = False
-        if (
-            batch > 0
-            and seq_len > 0
-            and k_size == 4
-            and (hidden & 7) == 0
-            and x_c.is_cuda
-            and x_c.dtype in (torch.bfloat16, torch.float32)
-            and w2d.dtype in (torch.bfloat16, torch.float32)
-            and out_dtype in (torch.bfloat16, torch.float32)
-            and (x_c.data_ptr() & 15) == 0
-            and (x_c.stride(1) & 7) == 0
-            and (x_c.stride(0) & 7) == 0
-            and (not has_bias or (bias_c.dtype in (torch.bfloat16, torch.float32) and (bias_c.data_ptr() & 15) == 0))
-            and (not has_mask or mask_c.element_size() == 1)
-            and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
-            and (not has_res or (res_c.dtype in (torch.bfloat16, torch.float32) and (res_c.data_ptr() & 15) == 0))
-            and (batch * seq_len <= 1024)
+        if can_use_cuda_short_conv_k4(
+            x_c,
+            w2d,
+            out_dtype,
+            bias_c=bias_c if has_bias else None,
+            mask_c=mask_c if has_mask else None,
+            pos_c=pos_c if has_pos else None,
+            res_c=res_c if has_res else None,
         ):
             ext = _get_ink2_fused_ext()
             if ext is not None:
@@ -1778,18 +1748,13 @@ class _FusedShortConv(torch.autograd.Function):
             block_t, block_c = (32, 256) if ctx.k_size == 4 else (16, 256)
             if batch > 0 and seq_len > 0:
                 used_cuda_bwd = False
-                if (
-                    ctx.k_size == 4
-                    and (hidden & 7) == 0
-                    and dy_c.is_cuda
-                    and dy_c.dtype in (torch.bfloat16, torch.float32)
-                    and w2d.dtype in (torch.bfloat16, torch.float32)
-                    and ctx.x_dtype in (torch.bfloat16, torch.float32)
-                    and (dy_c.data_ptr() & 15) == 0
-                    and (not has_mask or mask_c.element_size() == 1)
-                    and (not has_pos or pos_c.dtype in (torch.int64, torch.int32))
-                    and (not fuse_dres or ctx.res_dtype in (torch.bfloat16, torch.float32))
-                    and (batch * seq_len <= 1024)
+                if can_use_cuda_short_conv_k4(
+                    dy_c,
+                    w2d,
+                    ctx.x_dtype,
+                    mask_c=mask_c if has_mask else None,
+                    pos_c=pos_c if has_pos else None,
+                    res_c=dres_fused if fuse_dres else None,
                 ):
                     ext = _get_ink2_fused_ext()
                     if ext is not None:
@@ -3043,30 +3008,35 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
         rstd_m = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
         dual_bh = triton.next_power_of_2(hidden) if hidden <= 4096 else _BAR_BLOCK_H
         if n_rows > 0:
-            _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
-                h2d,
-                m2d,
-                hm_cat,
-                rstd_h,
-                rstd_m,
-                n_rows,
-                h2d.stride(0),
-                m2d.stride(0),
-                hm_cat.stride(0),
-                float(eps),
-                H=hidden,
-                BLOCK_H=dual_bh,
-                EXACT_H=(hidden % dual_bh == 0),
-                num_warps=4,
-            )
+            used_cuda_dual = False
+            if can_use_cuda_dual_rms_norm_2304(h2d, m2d, hm_cat):
+                ext = _get_ink2_fused_ext()
+                if ext is not None:
+                    ext.dual_rms_norm_cat_fwd_2304(h2d, m2d, hm_cat, rstd_h, rstd_m, float(eps))
+                    used_cuda_dual = True
+            if not used_cuda_dual:
+                _dual_rms_norm_cat_fwd_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    hm_cat,
+                    rstd_h,
+                    rstd_m,
+                    n_rows,
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    hm_cat.stride(0),
+                    float(eps),
+                    H=hidden,
+                    BLOCK_H=dual_bh,
+                    EXACT_H=(hidden % dual_bh == 0),
+                    num_warps=4,
+                )
         g = F.linear(hm_cat, w_down).to(w_forget.dtype).contiguous()
         del hm_cat
         wf = w_forget if w_forget.is_contiguous() else w_forget.contiguous()
         wm = w_msg if w_msg.is_contiguous() else w_msg.contiguous()
         lw = ln_weight if ln_weight.is_contiguous() else ln_weight.contiguous()
         use_1pass = hidden <= 4096 and wf.dtype == wm.dtype and wf.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        out = torch.empty((n_rows, hidden), device=h.device, dtype=out_dtype)
-        rstd_out = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
         w_fm = _get_packed_base_weights((wf, wm)) if use_1pass else None
         is_bf16_w = wf.dtype == torch.bfloat16 and wm.dtype == torch.bfloat16 and g.dtype == torch.bfloat16
         if n_rows > 0:
@@ -3074,21 +3044,14 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                 with torch.amp.autocast("cuda", enabled=False):
                     fm = torch.mm(g, w_fm.t())
                 used_cuda_mix = False
-                if (
-                    hidden == 2304
-                    and out_dtype == torch.bfloat16
-                    and fm.dtype == torch.bfloat16
-                    and lw.dtype == torch.bfloat16
-                    and h2d.dtype in (torch.bfloat16, torch.float32)
-                    and m2d.dtype in (torch.bfloat16, torch.float32)
-                    and (h2d.data_ptr() & 15) == 0
-                    and (m2d.data_ptr() & 15) == 0
-                ):
+                if can_use_cuda_tanh_mix_rmsnorm_2304(h2d, m2d, fm, lw, out_dtype):
                     ext = _get_ink2_fused_ext()
                     if ext is not None:
                         out, rstd_out = ext.tanh_mix_rmsnorm_fwd_2304(h2d, m2d, fm, lw, float(ln_eps))
                         used_cuda_mix = True
                 if not used_cuda_mix:
+                    out = torch.empty((n_rows, hidden), device=h.device, dtype=out_dtype)
+                    rstd_out = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
                     bh_pad = max(64, triton.next_power_of_2(hidden))
                     _tanh_mix_rmsnorm_fwd_1pass_kernel[(n_rows,)](
                         h2d,
@@ -3109,6 +3072,8 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                     )
                 del fm
             else:
+                out = torch.empty((n_rows, hidden), device=h.device, dtype=out_dtype)
+                rstd_out = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
                 block_m = 16 if n_rows <= 2048 else 32
                 block_n = 128 if hidden >= 128 else 64
                 _message_gate_mix_rmsnorm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
@@ -3135,6 +3100,9 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                     IS_BF16_W=is_bf16_w,
                     num_warps=4,
                 )
+        else:
+            out = torch.empty((n_rows, hidden), device=h.device, dtype=out_dtype)
+            rstd_out = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
         ctx.save_for_backward(h2d, m2d, g, rstd_h, rstd_m, rstd_out, w_down, wf, wm, lw, w_fm)
         ctx.shape = shape
         ctx.h_dtype = h.dtype
@@ -3161,16 +3129,8 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
                     fm = torch.mm(g, w_fm.t())
                 dfm = torch.empty((n_rows, 2 * hidden), device=dy.device, dtype=w_fm.dtype)
                 used_cuda_mix = False
-                if (
-                    hidden == 2304
-                    and dy2d.dtype == torch.bfloat16
-                    and fm.dtype == torch.bfloat16
-                    and lw.dtype == torch.bfloat16
-                    and h2d.dtype in (torch.bfloat16, torch.float32)
-                    and m2d.dtype in (torch.bfloat16, torch.float32)
-                    and (h2d.data_ptr() & 15) == 0
-                    and (m2d.data_ptr() & 15) == 0
-                    and (dy2d.data_ptr() & 15) == 0
+                if can_use_cuda_tanh_mix_rmsnorm_2304(
+                    h2d, m2d, fm, lw, dy2d.dtype, dy2d=dy2d, dh=dh, dm=dm
                 ):
                     ext = _get_ink2_fused_ext()
                     if ext is not None:
@@ -3245,28 +3205,35 @@ class _FusedMessageGateRMSNorm(torch.autograd.Function):
             with torch.amp.autocast("cuda", enabled=False):
                 dhm = torch.mm(dg.to(w_down.dtype), w_down)
             del dg
-            dual_bh = ctx.dual_bh
-            _dual_rms_norm_bwd_add_kernel[(n_rows,)](
-                h2d,
-                m2d,
-                dhm,
-                rstd_h,
-                rstd_m,
-                dh if dh is not None else dy2d,
-                dm if dm is not None else dy2d,
-                n_rows,
-                h2d.stride(0),
-                m2d.stride(0),
-                dhm.stride(0),
-                dh.stride(0) if dh is not None else 0,
-                dm.stride(0) if dm is not None else 0,
-                H=hidden,
-                BLOCK_H=dual_bh,
-                EXACT_H=(hidden % dual_bh == 0),
-                WRITE_DH=need_h,
-                WRITE_DM=need_m,
-                num_warps=4,
-            )
+            used_cuda_dual = False
+            if can_use_cuda_dual_rms_norm_2304(h2d, m2d, dhm, dh=dh, dm=dm):
+                ext = _get_ink2_fused_ext()
+                if ext is not None:
+                    ext.dual_rms_norm_bwd_add_2304(h2d, m2d, dhm, rstd_h, rstd_m, dh, dm)
+                    used_cuda_dual = True
+            if not used_cuda_dual:
+                dual_bh = ctx.dual_bh
+                _dual_rms_norm_bwd_add_kernel[(n_rows,)](
+                    h2d,
+                    m2d,
+                    dhm,
+                    rstd_h,
+                    rstd_m,
+                    dh if dh is not None else dy2d,
+                    dm if dm is not None else dy2d,
+                    n_rows,
+                    h2d.stride(0),
+                    m2d.stride(0),
+                    dhm.stride(0),
+                    dh.stride(0) if dh is not None else 0,
+                    dm.stride(0) if dm is not None else 0,
+                    H=hidden,
+                    BLOCK_H=dual_bh,
+                    EXACT_H=(hidden % dual_bh == 0),
+                    WRITE_DH=need_h,
+                    WRITE_DM=need_m,
+                    num_warps=4,
+                )
         return (
             dh.view(ctx.shape) if dh is not None else None,
             dm.view(ctx.shape) if dm is not None else None,
@@ -3514,15 +3481,13 @@ class _FusedHeadNorm(torch.autograd.Function):
         if batch > 0 and seq_len > 0:
             ext = (
                 _get_ink2_fused_ext()
-                if (
-                    x_c.dtype == torch.bfloat16
-                    and head_dim in (64, 128, 256)
-                    and (x_c.data_ptr() & 15) == 0
-                    and (x_c.stride(0) & 7) == 0
-                    and (x_c.stride(1) & 7) == 0
-                    and (x_c.stride(2) & 7) == 0
-                    and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
-                    and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
+                if can_use_cuda_head_norm_bf16(
+                    x_c,
+                    sc_c if scale is not None else None,
+                    pos_c if position_ids is not None else None,
+                    syb=syb,
+                    syh=syh,
+                    sys=sys,
                 )
                 else None
             )
@@ -3598,20 +3563,14 @@ class _FusedHeadNorm(torch.autograd.Function):
         if ctx.needs_input_grad[0] and batch > 0 and seq_len > 0:
             ext = (
                 _get_ink2_fused_ext()
-                if (
-                    x_c.dtype == torch.bfloat16
-                    and dy_c.dtype == torch.bfloat16
-                    and head_dim in (64, 128, 256)
-                    and (x_c.data_ptr() & 15) == 0
-                    and (dy_c.data_ptr() & 15) == 0
-                    and (x_c.stride(0) & 7) == 0
-                    and (x_c.stride(1) & 7) == 0
-                    and (x_c.stride(2) & 7) == 0
-                    and (sdyb & 7) == 0
-                    and (sdyh & 7) == 0
-                    and (sdys & 7) == 0
-                    and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
-                    and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
+                if can_use_cuda_head_norm_bf16(
+                    x_c,
+                    sc_c if scale is not None else None,
+                    pos_c if position_ids is not None else None,
+                    dy_c,
+                    sdyb=sdyb,
+                    sdyh=sdyh,
+                    sdys=sdys,
                 )
                 else None
             )
@@ -3788,6 +3747,27 @@ def _as_row_strided_2d(t: torch.Tensor, cols: int) -> torch.Tensor | None:
 class _FusedSigmoidGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a: torch.Tensor, g: torch.Tensor):
+        cols = a.shape[-1] if a.ndim >= 2 else 0
+        a2d = (
+            a.view(-1, cols)
+            if (a.ndim >= 2 and a.is_contiguous())
+            else (_as_row_strided_2d(a, cols) if a.ndim >= 2 else None)
+        )
+        g2d = (
+            g.view(-1, cols)
+            if (g.ndim >= 2 and g.is_contiguous())
+            else (_as_row_strided_2d(g, cols) if g.ndim >= 2 else None)
+        )
+        if a2d is not None and g2d is not None and can_use_cuda_sigmoid_gate_bf16(a2d, g2d):
+            ext = _get_ink2_fused_ext()
+            if ext is not None:
+                n_rows = a2d.shape[0]
+                y = torch.empty(a.shape, device=a.device, dtype=a.dtype)
+                ext.sigmoid_gate_bf16_fwd(a2d, g2d, y.view(n_rows, cols))
+                ctx.save_for_backward(a2d, g2d)
+                ctx.strided_2d = True
+                ctx.shape = a.shape
+                return y
         if a.is_contiguous() and g.is_contiguous():
             y = torch.empty_like(a)
             n = a.numel()
@@ -3796,44 +3776,24 @@ class _FusedSigmoidGate(torch.autograd.Function):
             ctx.save_for_backward(a, g)
             ctx.strided_2d = False
             return y
-        cols = a.shape[-1]
-        a2d = _as_row_strided_2d(a, cols)
-        g2d = _as_row_strided_2d(g, cols)
         if a2d is not None and g2d is not None:
             n_rows = a2d.shape[0]
             y = torch.empty(a.shape, device=a.device, dtype=a.dtype)
             y2d = y.view(n_rows, cols)
             if n_rows > 0 and cols > 0:
-                ext = (
-                    _get_ink2_fused_ext()
-                    if (
-                        cols == 2304
-                        and n_rows >= 2048
-                        and a2d.dtype == torch.bfloat16
-                        and g2d.dtype == torch.bfloat16
-                        and (a2d.data_ptr() & 15) == 0
-                        and (g2d.data_ptr() & 15) == 0
-                        and (a2d.stride(0) & 7) == 0
-                        and (g2d.stride(0) & 7) == 0
-                    )
-                    else None
+                block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
+                _sigmoid_gate_2d_fwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
+                    a2d,
+                    g2d,
+                    y2d,
+                    n_rows,
+                    a2d.stride(0),
+                    g2d.stride(0),
+                    y2d.stride(0),
+                    COLS=cols,
+                    BLOCK_C=block_c,
+                    num_warps=4,
                 )
-                if ext is not None:
-                    ext.sigmoid_gate_2304_bf16_fwd(a2d, g2d, y2d)
-                else:
-                    block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
-                    _sigmoid_gate_2d_fwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
-                        a2d,
-                        g2d,
-                        y2d,
-                        n_rows,
-                        a2d.stride(0),
-                        g2d.stride(0),
-                        y2d.stride(0),
-                        COLS=cols,
-                        BLOCK_C=block_c,
-                        num_warps=4,
-                    )
             ctx.save_for_backward(a2d, g2d)
             ctx.strided_2d = True
             ctx.shape = a.shape
@@ -3853,30 +3813,15 @@ class _FusedSigmoidGate(torch.autograd.Function):
         if ctx.strided_2d:
             a2d, g2d = ctx.saved_tensors
             n_rows, cols = a2d.shape
-            dy2d = _as_row_strided_2d(dy, cols)
+            dy2d = dy.view(n_rows, cols) if dy.is_contiguous() else _as_row_strided_2d(dy, cols)
             if dy2d is None:
                 dy2d = dy.contiguous().view(n_rows, cols)
             da = torch.empty((n_rows, cols), device=a2d.device, dtype=a2d.dtype)
             dg = torch.empty((n_rows, cols), device=g2d.device, dtype=g2d.dtype)
             if n_rows > 0 and cols > 0:
-                ext = (
-                    _get_ink2_fused_ext()
-                    if (
-                        cols == 2304
-                        and a2d.dtype == torch.bfloat16
-                        and g2d.dtype == torch.bfloat16
-                        and dy2d.dtype == torch.bfloat16
-                        and (a2d.data_ptr() & 15) == 0
-                        and (g2d.data_ptr() & 15) == 0
-                        and (dy2d.data_ptr() & 15) == 0
-                        and (a2d.stride(0) & 7) == 0
-                        and (g2d.stride(0) & 7) == 0
-                        and (dy2d.stride(0) & 7) == 0
-                    )
-                    else None
-                )
+                ext = _get_ink2_fused_ext() if can_use_cuda_sigmoid_gate_bf16(a2d, g2d, dy2d) else None
                 if ext is not None:
-                    ext.sigmoid_gate_2304_bf16_bwd(a2d, g2d, dy2d, da, dg)
+                    ext.sigmoid_gate_bf16_bwd(a2d, g2d, dy2d, da, dg)
                 else:
                     block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
                     _sigmoid_gate_2d_bwd_kernel[(n_rows, triton.cdiv(cols, block_c))](

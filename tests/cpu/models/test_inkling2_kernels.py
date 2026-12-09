@@ -4,6 +4,7 @@ deterministic gates, and 1-GPU CUDA graph edge-case guards."""
 
 from __future__ import annotations
 
+import functools
 import gc
 from types import SimpleNamespace
 from unittest import mock
@@ -35,10 +36,12 @@ from halo.models.families.inkling2 import (
     _can_fuse_message_gate,
     _is_zero_logits_to_keep,
     _plan_inkling2_gc,
+    _run_loop_backbone_body,
     apply_inkling2_patches,
     inkling2_cuda_graph_enabled,
 )
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -387,6 +390,387 @@ def test_message_gate_guard_refuses_peft_wrapped_projections():
     assert gates
     h = torch.zeros(1, 4, TINY_INKLING2_LOOP_TEXT["hidden_size"])
     assert not _can_fuse_message_gate(gates[0], h, h)
+
+
+def _clone_tiny_inkling2_loop(
+    *,
+    dtype: torch.dtype = torch.float32,
+    with_peft: bool = False,
+    lora_dropout: float = 0.0,
+) -> tuple[nn.Module, nn.Module]:
+    """Build two identical tiny Inkling-2-Mini text backbones with excited message gates for exact parity testing."""
+    torch.manual_seed(17)
+    m_ref = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(dtype=dtype).train()
+    excite_messages(m_ref)
+    if with_peft:
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=lora_dropout,
+            target_modules=r".*self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear",
+        )
+        m_ref = get_peft_model(m_ref, lora_cfg).train()
+    torch.manual_seed(17)
+    m_got = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(dtype=dtype).train()
+    excite_messages(m_got)
+    if with_peft:
+        m_got = get_peft_model(m_got, lora_cfg).train()
+    m_got.load_state_dict(m_ref.state_dict())
+    if with_peft:
+        m_ref.enable_input_require_grads()
+        m_got.enable_input_require_grads()
+    return m_ref, m_got
+
+
+def _extract_text_model(model: nn.Module) -> nn.Module:
+    if hasattr(model, "base_model") and hasattr(model.base_model, "model"):
+        return model.base_model.model.model
+    return model.model
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+@pytest.mark.parametrize("with_peft", [False, True], ids=["full_ft", "peft_lora_dropout"])
+def test_hoisted_pure_functional_message_pass_honest_gc_parity(use_reentrant: bool, with_peft: bool):
+    """Verify pass-level immutable ``normed_prev`` precompute under 100% honest full GC across ``use_reentrant`` modes,
+    ``has_dropout`` (``lora_dropout=0.1``), ``ga=2``, and real ``get_peft_model`` against unpatched upstream."""
+    apply_inkling2_patches()
+    lora_dropout = 0.1 if with_peft else 0.0
+    m_ref, m_got = _clone_tiny_inkling2_loop(dtype=torch.float32, with_peft=with_peft, lora_dropout=lora_dropout)
+    text_ref = _extract_text_model(m_ref)
+    text_got = _extract_text_model(m_got)
+    cfg = text_got.config
+    n_core = cfg.loop_layer_index_end - cfg.loop_layer_index_start
+    total_calls = cfg.loop_layer_index_start + cfg.loop_num_passes * n_core + (cfg.num_hidden_layers - cfg.loop_layer_index_end)
+
+    # Track exact ckpt invocations (proving 100% honest full GC) and message_input.norm invocations (proving hoisting).
+    ckpt_calls = 0
+    raw_ckpt = scoped_checkpoint_func(
+        functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=use_reentrant, preserve_rng_state=with_peft)
+    )
+
+    @functools.wraps(raw_ckpt)
+    def counting_ckpt(fn, *args, **kwargs):
+        nonlocal ckpt_calls
+        ckpt_calls += 1
+        return raw_ckpt(fn, *args, **kwargs)
+
+    msg_norm_calls = 0
+    orig_norm_fwd = text_got.message_input.norm.forward
+
+    def counting_msg_norm(*args, **kwargs):
+        nonlocal msg_norm_calls
+        msg_norm_calls += 1
+        return orig_norm_fwd(*args, **kwargs)
+
+    text_got.message_input.norm.forward = counting_msg_norm
+
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    ga = 2
+    batches = [
+        torch.randint(3, vocab, (2, 12), generator=torch.Generator().manual_seed(100 + mb))
+        for mb in range(ga)
+    ]
+
+    emb_hooks = getattr(text_got.embed_tokens, "_forward_hooks", None)
+    has_peft_hook = bool(emb_hooks) and any(
+        getattr(hk, "__name__", "") in ink2_mod._EMBED_INPUT_GRAD_HOOK_NAMES for hk in emb_hooks.values()
+    )
+
+    for mb, input_ids in enumerate(batches):
+        # Reference: unpatched upstream forward (no GC, no hoisting).
+        torch.manual_seed(500 + mb)
+        out_ref = text_ref(input_ids=input_ids, use_cache=False).last_hidden_state
+        (out_ref.square().mean() / ga).backward()
+
+        # Candidate: _run_loop_backbone_body with 100% honest full GC + pass-precomputed immutable normed_prev.
+        torch.manual_seed(500 + mb)
+        out_got = _run_loop_backbone_body(
+            text_got,
+            input_ids,
+            None,
+            None,
+            None,
+            attention_mask=None,
+            dict_masks=False,
+            use_fast_masks=False,
+            plan=["full"] * total_calls,
+            offload_boxes=None,
+            grad_anchor=None,
+            ckpt_fn=counting_ckpt,
+            emb_hooks=emb_hooks,
+            has_peft_req_grad_hook=has_peft_hook,
+            seq_len=input_ids.shape[1],
+            dtype=torch.float32,
+            device=input_ids.device,
+        )
+        (out_got.square().mean() / ga).backward()
+
+        torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=1e-5, atol=1e-5)
+
+    assert ckpt_calls == total_calls * ga, f"expected {total_calls * ga} full-layer ckpt calls, got {ckpt_calls}"
+    assert msg_norm_calls == (cfg.loop_num_passes - 1) * ga, (
+        f"expected {(cfg.loop_num_passes - 1) * ga} pass-hoisted msg_norm calls, got {msg_norm_calls}"
+    )
+
+    ref_grads = {n: p.grad for n, p in text_ref.named_parameters() if p.requires_grad}
+    got_grads = {n: p.grad for n, p in text_got.named_parameters() if p.requires_grad}
+    assert ref_grads.keys() == got_grads.keys() and ref_grads
+    for name, g_ref in ref_grads.items():
+        g_got = got_grads[name]
+        assert g_ref is not None and g_got is not None, f"missing grad on {name}"
+        torch.testing.assert_close(g_got, g_ref, rtol=1e-5, atol=1e-5, msg=f"grad mismatch on {name}")
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+@pytest.mark.parametrize("mixed_gc", [False, True], ids=["all_full_gc", "mixed_gc"])
+def test_sm90_hoisted_zerom_message_pass_honest_gc_lifecycle_and_parity(use_reentrant: bool, mixed_gc: bool):
+    """Prove the exact ``(ptok, pstate)`` hoisted zero-``m`` autograd contract inside ``_run_loop_backbone_body``
+    under honest full GC (and mixed GC), ``use_reentrant in {False, True}``, ``ga=2``, and PEFT LoRA:
+    1. Forward & GC recompute never mutate ``pstate``.
+    2. Backward runs all gates in strict reverse order before ``_MessagePassBegin.backward`` finalizes & clears.
+    3. Forward outputs and all parameter gradients match unhoisted honest GC."""
+    apply_inkling2_patches()
+    m_ref, m_got = _clone_tiny_inkling2_loop(dtype=torch.bfloat16, with_peft=True, lora_dropout=0.0)
+    text_ref = _extract_text_model(m_ref)
+    text_got = _extract_text_model(m_got)
+    cfg = text_got.config
+    n_core = cfg.loop_layer_index_end - cfg.loop_layer_index_start
+    total_calls = cfg.loop_layer_index_start + cfg.loop_num_passes * n_core + (cfg.num_hidden_layers - cfg.loop_layer_index_end)
+
+    # Pure-PyTorch autograd-faithful mirror of _HoistedMsgPassState + _MessagePassBegin + _ZeroMMessageGate*.
+    all_states: list[object] = []
+
+    class _MockPassState:
+        def __init__(self, msg_mod: nn.Module, normed_prev: torch.Tensor):
+            self.msg_mod = msg_mod
+            self.normed_prev = normed_prev.detach()
+            self.du_acc: torch.Tensor | None = None
+            self.started = False
+            self.bwd_order: list[int | str] = []
+            self.fwd_mutations = 0
+
+    class _MockPassBegin(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, msg_mod, box, *xs):
+            with torch.enable_grad():
+                xs_det = tuple(x.detach().requires_grad_(True) for x in xs)
+                normed = ink2_mod._precompute_normed_message_states(msg_mod, xs_det[:-1], xs_det[-1])
+            st = _MockPassState(msg_mod, normed)
+            box[0] = st
+            ctx.state = st
+            ctx.xs_det = xs_det
+            ctx.normed = normed
+            return torch.empty((1,), device=xs[0].device, dtype=torch.float32)
+
+        @staticmethod
+        def backward(ctx, _gtok):
+            st: _MockPassState = ctx.state
+            st.bwd_order.append("BEGIN")
+            assert st.du_acc is not None
+            dxs = torch.autograd.grad(ctx.normed, ctx.xs_det, st.du_acc, allow_unused=True)
+            st.du_acc = None
+            st.started = False
+            return (None, None, *dxs)
+
+    class _MockZeroMGate(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, h, tok, st: _MockPassState, g_idx: int, gate_mod: nn.Module, ln_mod: nn.Module):
+            before = (st.started, st.du_acc is not None, len(st.bwd_order))
+            loop_layer_idx, slot = divmod(g_idx, 4)
+            with torch.no_grad():
+                msg = ink2_mod._message_attention_from_normed(st.msg_mod, st.normed_prev, loop_layer_idx)[slot]
+                out = ink2_mod._message_gate_rms_norm_forward(gate_mod, h, msg, ln_mod, torch.bfloat16)
+            if (st.started, st.du_acc is not None, len(st.bwd_order)) != before:
+                st.fwd_mutations += 1
+            ctx.save_for_backward(h)
+            ctx.state = st
+            ctx.g_idx = g_idx
+            ctx.gate_mod = gate_mod
+            ctx.ln_mod = ln_mod
+            return out
+
+        @staticmethod
+        def backward(ctx, dy):
+            (h,) = ctx.saved_tensors
+            st: _MockPassState = ctx.state
+            st.bwd_order.append(ctx.g_idx)
+            loop_layer_idx, slot = divmod(ctx.g_idx, 4)
+            with torch.enable_grad():
+                h_d = h.detach().requires_grad_(True)
+                u_d = st.normed_prev.detach().requires_grad_(True)
+                msg = ink2_mod._message_attention_from_normed(st.msg_mod, u_d, loop_layer_idx)[slot]
+                out = ink2_mod._message_gate_rms_norm_forward(ctx.gate_mod, h_d, msg, ctx.ln_mod, torch.bfloat16)
+                dh, du = torch.autograd.grad(out, (h_d, u_d), dy)
+            if st.du_acc is None:
+                st.du_acc = du.clone()
+                st.started = True
+            else:
+                st.du_acc.add_(du)
+            gtok = torch.zeros((1,), device=dy.device, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+            return (dh if ctx.needs_input_grad[0] else None), gtok, None, None, None, None
+
+    def _mock_begin(msg_mod, _core_layers, prev_blocks, prev_hidden):
+        box = [None]
+        tok = _MockPassBegin.apply(msg_mod, box, *prev_blocks, prev_hidden)
+        all_states.append(box[0])
+        return tok, box[0]
+
+    def _mock_single(gate_mod, h, ln_mod, ptok, pstate, g_idx):
+        return _MockZeroMGate.apply(h, ptok, pstate, g_idx, gate_mod, ln_mod)
+
+    def _mock_qkv(layer, h, ln_mod, ptok, pstate, g_base):
+        return (
+            _MockZeroMGate.apply(h, ptok, pstate, g_base, layer.q_message_gate, ln_mod),
+            _MockZeroMGate.apply(h, ptok, pstate, g_base + 1, layer.k_message_gate, ln_mod),
+            _MockZeroMGate.apply(h, ptok, pstate, g_base + 2, layer.v_message_gate, ln_mod),
+        )
+
+    def _mock_full_qkv(layer, qh, kh, vh, ptok, pstate, g_base):
+        return (
+            _MockZeroMGate.apply(qh, ptok, pstate, g_base, layer.q_message_gate, layer.q_input_layernorm),
+            _MockZeroMGate.apply(kh, ptok, pstate, g_base + 1, layer.k_message_gate, layer.k_input_layernorm),
+            _MockZeroMGate.apply(vh, ptok, pstate, g_base + 2, layer.v_message_gate, layer.v_input_layernorm),
+        )
+
+    plan = [
+        ("full" if (not mixed_gc or idx % 2 == 0) else "none")
+        for idx in range(total_calls)
+    ]
+    ckpt_calls = 0
+    raw_ckpt = scoped_checkpoint_func(
+        functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=use_reentrant, preserve_rng_state=False)
+    )
+
+    @functools.wraps(raw_ckpt)
+    def counting_ckpt(fn, *args, **kwargs):
+        nonlocal ckpt_calls
+        ckpt_calls += 1
+        return raw_ckpt(fn, *args, **kwargs)
+
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    ga = 2
+    batches = [torch.randint(3, vocab, (1, 10), generator=torch.Generator().manual_seed(200 + mb)) for mb in range(ga)]
+    emb_hooks = getattr(text_got.embed_tokens, "_forward_hooks", None)
+    has_peft_hook = bool(emb_hooks) and any(
+        getattr(hk, "__name__", "") in ink2_mod._EMBED_INPUT_GRAD_HOOK_NAMES for hk in emb_hooks.values()
+    )
+
+    for input_ids in batches:
+        # Reference: unhoisted honest GC through _run_loop_backbone_body.
+        with mock.patch.object(ink2_mod, "can_hoist_message_pass", return_value=False):
+            out_ref = _run_loop_backbone_body(
+                text_ref,
+                input_ids,
+                None,
+                None,
+                None,
+                attention_mask=None,
+                dict_masks=False,
+                use_fast_masks=False,
+                plan=plan,
+                offload_boxes=None,
+                grad_anchor=None,
+                ckpt_fn=raw_ckpt,
+                emb_hooks=getattr(text_ref.embed_tokens, "_forward_hooks", None),
+                has_peft_req_grad_hook=has_peft_hook,
+                seq_len=input_ids.shape[1],
+                dtype=torch.bfloat16,
+                device=input_ids.device,
+            )
+            (out_ref.float().square().mean() / ga).backward()
+
+        # Candidate: hoisted zero-m path under honest full/mixed GC.
+        with (
+            mock.patch.object(ink2_mod, "can_hoist_message_pass", return_value=True),
+            mock.patch.object(ink2_mod, "begin_hoisted_message_pass", side_effect=_mock_begin),
+            mock.patch.object(ink2_mod, "run_zerom_message_gate_single", side_effect=_mock_single),
+            mock.patch.object(ink2_mod, "run_zerom_message_gate_qkv", side_effect=_mock_qkv),
+            mock.patch.object(ink2_mod, "run_zerom_message_gate_full_qkv", side_effect=_mock_full_qkv),
+        ):
+            out_got = _run_loop_backbone_body(
+                text_got,
+                input_ids,
+                None,
+                None,
+                None,
+                attention_mask=None,
+                dict_masks=False,
+                use_fast_masks=False,
+                plan=plan,
+                offload_boxes=None,
+                grad_anchor=None,
+                ckpt_fn=counting_ckpt,
+                emb_hooks=emb_hooks,
+                has_peft_req_grad_hook=has_peft_hook,
+                seq_len=input_ids.shape[1],
+                dtype=torch.bfloat16,
+                device=input_ids.device,
+            )
+            # Before backward starts, no pass state may have allocated backward buffers or mutated started.
+            for st in all_states[-(cfg.loop_num_passes - 1) :]:
+                assert not st.started and st.du_acc is None
+            (out_got.float().square().mean() / ga).backward()
+
+        torch.testing.assert_close(out_got.detach(), out_ref.detach(), rtol=0, atol=0)
+
+    expected_ckpts = sum(1 for m in plan if m == "full") * ga
+    assert ckpt_calls == expected_ckpts, f"expected {expected_ckpts} ckpt calls, got {ckpt_calls}"
+    assert len(all_states) == (cfg.loop_num_passes - 1) * ga
+    for st in all_states:
+        assert st.fwd_mutations == 0, "pstate mutated during forward or GC recomputation!"
+        assert st.du_acc is None and not st.started, "pstate backward buffers not released!"
+        assert st.bwd_order[-1] == "BEGIN", f"_MessagePassBegin.backward did not run last: {st.bwd_order}"
+        # Every gate index 0 .. 4*n_core - 1 ran exactly once before BEGIN, in descending layer order.
+        gate_order = st.bwd_order[:-1]
+        assert sorted(gate_order) == list(range(4 * n_core))
+        layer_order = [g // 4 for g in gate_order]
+        assert layer_order == sorted(layer_order, reverse=True), f"layers ran out of order: {layer_order}"
+
+    for (name, p_ref), (_, p_got) in zip(m_ref.named_parameters(), m_got.named_parameters(), strict=True):
+        if not p_ref.requires_grad:
+            continue
+        assert p_ref.grad is not None and p_got.grad is not None, f"missing grad on {name}"
+        torch.testing.assert_close(p_got.grad, p_ref.grad, rtol=1e-2, atol=1e-2, msg=f"bf16 grad mismatch on {name}")
+
+
+def test_honest_gc_planner_h100_80gb_with_hoisted_pass_budget():
+    """Verify H100 80 GiB planning accounts for hoisted pass buffers and keeps 100% honest GC (never 'none')."""
+    cfg = SimpleNamespace(
+        hidden_size=2304,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        d_rel=16,
+        rel_extent=1024,
+        num_experts_per_tok=8,
+        moe_intermediate_size=1152,
+        vocab_size=201024,
+        unpadded_vocab_size=200058,
+        loop_num_passes=3,
+    )
+    model = nn.Module()
+    model.config = cfg
+    model.layers = nn.ModuleList([nn.Module() for _ in range(24)])
+    for layer in model.layers:
+        layer.gradient_checkpointing = True
+    model._inkling2_trainable_bytes = 15_400_000
+    model.train()
+
+    call_gc_flags = [True] * 48
+    total_mem = int(79.2 * (1024**3))
+    weights_mem = int(24.0 * (1024**3))  # Frozen NVFP4/MXFP8 Inkling-2-Mini footprint
+    props = SimpleNamespace(total_memory=total_mem)
+    dev = torch.device("cpu")
+    with (
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
+        mock.patch.object(torch.cuda, "memory_allocated", return_value=weights_mem),
+    ):
+        for tokens in (1024, 4096, 16384, 32768):
+            plan = _plan_inkling2_gc(model, call_gc_flags, tokens, dev)
+            assert plan == ["full"] * 48, f"H100 80GB should stay full GC at tokens={tokens}, got {set(plan)}"
+        plan_extreme = _plan_inkling2_gc(model, call_gc_flags, 131072, dev)
+        assert all(m in ("full", "offload") for m in plan_extreme)
+        assert any(m == "offload" for m in plan_extreme)
 
 
 if __name__ == "__main__":
