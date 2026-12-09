@@ -11,6 +11,7 @@ import torch.nn as nn
 import transformers.models.muse_glimmer.modeling_muse_glimmer as muse_glimmer_modeling
 from peft.tuners.lora.layer import Linear as LoraLinear
 from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations import flash_attention as _flash_attention_mod
 from transformers.integrations.flash_attention import flash_attention_forward as _upstream_flash_attention_forward
 
 from halo.env import env_flag
@@ -26,6 +27,7 @@ from halo.kernels.muse_glimmer import (
     fused_shared_linear_4,
     fused_shared_lora_2,
     fused_shared_lora_3,
+    fused_shared_lora_3_plus_linear,
     fused_shared_lora_4,
     fused_swiglu,
     qk_norm_scale_rope_pair,
@@ -44,6 +46,7 @@ from halo.kernels.softcap_cross_entropy import (
 )
 from halo.models.attention.backend_setup import consume_attention_mask_all_ones
 from halo.models.attention.selection import is_flash_attn_implementation
+from halo.models.families.muse_glimmer_cudagraph import maybe_run_graphed_muse_glimmer_backbone
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches, text_config
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -190,7 +193,11 @@ def _get_direct_flash_dispatch(impl: str) -> tuple | None:
     """Resolve and cache ``(flash_fn, process_flash_kwargs_fn)`` when ``impl`` maps to upstream flash attention."""
     if not is_flash_attn_implementation(impl):
         return None
-    if muse_glimmer_modeling.ALL_ATTENTION_FUNCTIONS.get(impl) is not _upstream_flash_attention_forward:
+    registered = muse_glimmer_modeling.ALL_ATTENTION_FUNCTIONS.get(impl)
+    if (
+        registered is not _upstream_flash_attention_forward
+        and getattr(registered, "__wrapped__", None) is not _upstream_flash_attention_forward
+    ):
         return None
     cached = _flash_dispatch_cache.get(impl)
     if cached is not None or impl in _flash_dispatch_cache:
@@ -230,6 +237,7 @@ def _can_use_direct_flash(
         and seq_len > 1
         and pos_ids is not None
         and not getattr(pos_ids, _UNPACKED_ARANGE_ATTR, False)
+        and flash_utils._is_packed_sequence(pos_ids, batch_size)
     ):
         return None
     return _get_direct_flash_dispatch(str(self.config._attn_implementation))
@@ -285,7 +293,15 @@ def _attention_forward(upstream):
             and v_spec is not None
             and q_spec[4] == k_spec[4] == v_spec[4]
         ):
-            q_lin, k_lin, v_lin = fused_shared_lora_3(hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], q_spec[4])
+            wg = _extract_plain_linear_weight(self.gate_proj, hidden_states) if g_spec is None else None
+            if wg is not None and not wg.requires_grad:
+                q_lin, k_lin, v_lin, gate = fused_shared_lora_3_plus_linear(
+                    hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], wg, q_spec[4]
+                )
+            else:
+                q_lin, k_lin, v_lin = fused_shared_lora_3(
+                    hidden_states, *q_spec[:4], *k_spec[:4], *v_spec[:4], q_spec[4]
+                )
             q_raw = q_lin.view(hidden_shape)
             k_raw = k_lin.view(hidden_shape)
             v_bshd = v_lin.view(hidden_shape)
@@ -331,7 +347,7 @@ def _attention_forward(upstream):
                 dropout=self.attention_dropout if self.training else 0.0,
                 softmax_scale=self.scaling,
                 sliding_window=self.sliding_window,
-                use_top_left_mask=flash_utils._use_top_left_mask,
+                use_top_left_mask=_flash_attention_mod._use_top_left_mask,
                 softcap=None,
                 deterministic=kwargs.get("deterministic"),
             )
@@ -731,23 +747,74 @@ def _for_conditional_generation_forward(upstream):
             and not use_cache
             and _backbone_keeps_norm_unsharded(self.model)
         )
-        if defer_norm:
-            lang._muse_defer_final_norm = True
+        eff_attn_mask = attention_mask
+        all_ones_mask: bool | None = None
+        if (
+            attention_mask is not None
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and lang is not None
+            and is_flash_attn_implementation(str(getattr(lang.config, "_attn_implementation", "")))
+        ):
+            all_ones_mask = consume_attention_mask_all_ones(attention_mask)
+            if all_ones_mask:
+                eff_attn_mask = None
+
+        def _cg_backbone_call(**call_kwargs):
+            if defer_norm and lang is not None:
+                lang._muse_defer_final_norm = True
+            return self.model(
+                pixel_values=None,
+                image_grid_thw=None,
+                pixel_values_videos=None,
+                video_grid_thw=None,
+                mm_encoder_outputs=None,
+                cache=None,
+                inputs_embeds=None,
+                use_cache=False,
+                **call_kwargs,
+                **kwargs,
+            )
+
         try:
-            outputs = self.model(
+            graphed_hidden = maybe_run_graphed_muse_glimmer_backbone(
+                self,
+                _cg_backbone_call,
                 input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=eff_attn_mask,
+                position_ids=position_ids,
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
+                mm_encoder_outputs=kwargs.get("mm_encoder_outputs"),
                 cache=cache,
-                inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
-                **kwargs,
+                defer_norm=defer_norm,
+                all_ones_mask=all_ones_mask,
+                kwargs=kwargs,
             )
-            norm_was_deferred = bool(defer_norm and getattr(lang, "_muse_defer_final_norm", False))
+            if graphed_hidden is not None:
+                outputs = muse_glimmer_modeling.MuseGlimmerModelOutputWithPast(last_hidden_state=graphed_hidden)
+                norm_was_deferred = defer_norm
+            else:
+                if defer_norm and lang is not None:
+                    lang._muse_defer_final_norm = True
+                outputs = self.model(
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                    attention_mask=eff_attn_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+                norm_was_deferred = bool(defer_norm and getattr(lang, "_muse_defer_final_norm", False))
         except Exception:
             cancel_async_valid_idx_d2h(pending_valid_idx)
             raise

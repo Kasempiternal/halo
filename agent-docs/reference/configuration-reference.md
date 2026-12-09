@@ -168,6 +168,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_TORCH_NUM_THREADS` | `1` | CPU threads per rank, applied with `torch.set_num_threads` at package import (one process per GPU, so 1 avoids contention); it overrides `OMP_NUM_THREADS`, PyTorch's own knob. Must be `>= 1`; a non-positive value warns and keeps the default. |
 | `HALO_ADAMW_FP8_SQRTV` | `1` (SM90+) | `0` disables FP8 E4M3FN `m` and `sqrt(v)` moments with B=128 BF16 block scales in `AdamWBF16` (`halo/optimizers/adamw_fp8_sqrtv.py`), keeping full BF16 moment storage. |
 | `HALO_COALESCE_STEP_LOG_SYNC` | `1` | `0` disables coalescing the per-step logging scalar all-reduces (`input_tokens`, `data_wait`, `output_tokens`, `flos`, `tr_loss`, and sum-only `WorldMetrics`) into a single collective. |
+| `HALO_CUDA_MUSE_GLIMMER_OPS` | `1` | `0` disables the standalone SM90+ JIT CUDA C++ 128-bit streaming BF16x8 SwiGLU, sigmoid-gate, and centered RMSNorm kernels (`halo/kernels/muse_glimmer_cuda.py`) and runs the Triton kernels instead. |
 | `HALO_CUDA_SOFTCAP_CE` | `1` | `0` bypasses the standalone SM90+ JIT CUDA C++ 128-bit streaming BF16 softcapped cross-entropy kernel (`halo/kernels/softcap_ce_cuda.py`) and runs the Triton kernel instead. |
 | `HALO_EARLY_UNTIED_LM_HEAD_RS` | `1` | `0` disables launching the untied `lm_head.weight` zero-copy FSDP2 ReduceScatter immediately inside `halo/kernels/softcap_cross_entropy.py` backward to overlap it behind decoder-layer backward. |
 | `HALO_FAST_FSDP_PRE_FORWARD` | `1` | `0` disables the fail-closed steady-state fast `FSDPState._pre_forward` path in `halo/distributed/fsdp.py` that bypasses redundant pytree flattens on flat device-resident kwargs. |
@@ -179,6 +180,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FSDP_UNIT_MB` | `512` | Target ZeRO-2 FSDP2 unit budget in MiB for EP-sharded MoE trunks (`0` keeps `LAYERS_PER_UNIT`). |
 | `HALO_LM_HEAD_CHUNK_ROWS` | `0` (auto) | Explicit row chunk size for chunked masked softcapped cross-entropy in `halo/kernels/softcap_cross_entropy.py`; `0` picks a VRAM-aware chunk size automatically. |
 | `HALO_MASKED_SOFTCAP_CE` | `1` | `0` disables Muse Glimmer's compacted masked RMSNorm + softcapped linear cross-entropy path in `halo/models/families/muse_glimmer.py`. |
+| `HALO_MUSE_GLIMMER_CUDA_GRAPH` | `1` | `0` disables 1-GPU static-shape 2-graph backbone CUDA Graph capture (`halo/models/families/muse_glimmer_cudagraph.py`) for Muse Glimmer text training. |
 | `HALO_OVERLAP_RS_GRAD_NORM` | `1` | `0` disables overlapping persistent Triton multi-tensor L2 gradient-norm precomputation on the compute stream behind FSDP2 backbone/root ReduceScatter. |
 | `HALO_SYNC_FREE_FLCE_BWD` | `1` | `0` disables the on-device `grad_output == 1.0` guard replacing Liger FLCE backward's host-syncing `torch.equal` check in `halo/model_loading/liger/cross_entropy.py`. |
 | `HALO_TRITON_GRAD_NORM` | `1` | `0` disables the persistent multi-tensor Triton squared L2 norm kernel (`halo/kernels/grad_norm.py`) in `local_grad_norm_sq` and falls back to `torch._foreach_norm`. |

@@ -18,6 +18,7 @@ from halo.kernels.muse_glimmer import (
     fused_shared_linear_4,
     fused_shared_lora_2,
     fused_shared_lora_3,
+    fused_shared_lora_3_plus_linear,
     fused_shared_lora_4,
     fused_swiglu,
     qk_norm_scale_rope,
@@ -38,6 +39,7 @@ from halo.models.attention.backend_setup import (
     patch_transformers_flash_packed_memo,
 )
 from halo.models.families import muse_glimmer as muse_glimmer_family
+from halo.models.families import muse_glimmer_cudagraph as muse_cg
 
 
 def test_centered_and_scaled_rmsnorm_and_residual_add_match_eager():
@@ -421,6 +423,103 @@ def test_softcap_ce_all_ignored_labels_keeps_loss_differentiable():
     assert not acc.requires_grad
     loss.backward()
     assert torch.equal(h.grad, torch.zeros_like(h))
+
+
+def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
+    torch.manual_seed(7)
+    x_ref = torch.randn(2, 5, 16, requires_grad=True)
+    x_f = x_ref.detach().clone().requires_grad_(True)
+    w = [torch.randn(12, 16) for _ in range(4)]
+    a_r = [torch.randn(4, 16, requires_grad=True) for _ in range(3)]
+    b_r = [torch.randn(12, 4, requires_grad=True) for _ in range(3)]
+    a_f = [t.detach().clone().requires_grad_(True) for t in a_r]
+    b_f = [t.detach().clone().requires_grad_(True) for t in b_r]
+
+    refs = [
+        fused_lora_linear(x_ref, w[0], a_r[0], b_r[0], 0.5, 0.0),
+        fused_lora_linear(x_ref, w[1], a_r[1], b_r[1], 1.0, 0.0),
+        fused_lora_linear(x_ref, w[2], a_r[2], b_r[2], 1.5, 0.0),
+        F.linear(x_ref, w[3]),
+    ]
+    outs = fused_shared_lora_3_plus_linear(
+        x_f, w[0], a_f[0], b_f[0], 0.5, w[1], a_f[1], b_f[1], 1.0, w[2], a_f[2], b_f[2], 1.5, w[3], 0.0
+    )
+    for r, o in zip(refs, outs, strict=True):
+        assert torch.allclose(r, o, atol=1e-5)
+    sum(r.sum() for r in refs).backward()
+    sum(o.sum() for o in outs).backward()
+    assert torch.allclose(x_ref.grad, x_f.grad, atol=1e-5)
+    for i in range(3):
+        assert torch.allclose(a_r[i].grad, a_f[i].grad, atol=1e-5)
+        assert torch.allclose(b_r[i].grad, b_f[i].grad, atol=1e-5)
+
+    # CUDA Graph edge-case guards: hooks, param hooks, eval release, env toggle, attention_mask.ndim != 2.
+    class _FakeLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("Cfg", (), {"attention_dropout": 0.0})()
+            self.embed_tokens = nn.Embedding(16, 8)
+            self.layers = nn.ModuleList([nn.Linear(8, 8)])
+
+    class _FakeOuter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = _FakeLM()
+
+    class _FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _FakeOuter()
+
+    m = _FakeModel()
+    m.eval()
+    st = muse_cg._CGState()
+    st.entry = object()
+    setattr(m, muse_cg._CG_STATE_ATTR, st)
+    assert (
+        muse_cg.maybe_run_graphed_muse_glimmer_backbone(
+            m,
+            lambda **kw: None,
+            input_ids=torch.zeros((1, 4), dtype=torch.long),
+            inputs_embeds=None,
+            attention_mask=None,
+            position_ids=None,
+            pixel_values=None,
+            image_grid_thw=None,
+            pixel_values_videos=None,
+            video_grid_thw=None,
+            mm_encoder_outputs=None,
+            cache=None,
+            use_cache=False,
+            defer_norm=True,
+            all_ones_mask=True,
+            kwargs={},
+        )
+        is None
+    )
+    assert st.entry is None
+
+    # Disallowed forward hook on layer rejected; make_inputs_require_grad on embed_tokens allowed.
+    def make_inputs_require_grad(_mod, _inp, out):
+        return out
+
+    h_emb = m.model.language_model.embed_tokens.register_forward_hook(make_inputs_require_grad)
+    assert not muse_cg._has_disallowed_module_hooks(
+        m.model.language_model.embed_tokens, allow_embed_input_grad_hook=True
+    )
+    h_emb.remove()
+    h_bad = m.model.language_model.layers[0].register_forward_pre_hook(lambda mod, inp: inp)
+    assert muse_cg._has_disallowed_module_hooks(m.model.language_model.layers[0])
+    h_bad.remove()
+
+    p = m.model.language_model.layers[0].weight
+    assert not muse_cg._param_has_hooks(p)
+    hp = p.register_hook(lambda g: g)
+    assert muse_cg._param_has_hooks(p)
+    hp.remove()
+
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_CUDA_GRAPH", "0")
+    assert muse_cg.muse_glimmer_cuda_graph_enabled() is False
 
 
 if __name__ == "__main__":

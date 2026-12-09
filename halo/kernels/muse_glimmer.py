@@ -9,6 +9,13 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.kernels.muse_glimmer_cuda import (
+    cuda_muse_glimmer_ops_enabled,
+    get_muse_glimmer_cuda_ext,
+    is_norm_vec8_bf16_aligned,
+    is_vec8_bf16_aligned,
+)
+
 _MAX_NORM_BLOCK = 8192
 _MAX_HEAD_DIM = 256
 _NORM_MAX_CTAS = 256
@@ -676,6 +683,13 @@ def _rmsnorm_bwd_fused(
         return dx, dw
     if not need_dx and not need_dw:
         return None, None
+    if is_centered and need_dx and not need_dw and cuda_muse_glimmer_ops_enabled():
+        ext = get_muse_glimmer_cuda_ext()
+        if ext is not None and is_norm_vec8_bf16_aligned(width, x2d, weight, dy2d):
+            dx = torch.empty_like(x2d)
+            if (dx.data_ptr() & 15) == 0:
+                ext.centered_rmsnorm_bwd_dx_v8(x2d, weight, dy2d, rstd, dx)
+                return dx, None
     n_ctas = min(n_rows, _NORM_MAX_CTAS)
     dx = torch.empty_like(x2d) if need_dx else x2d
     dw_partial = torch.empty((n_ctas, width), device=x2d.device, dtype=torch.float32) if need_dw else rstd
@@ -711,24 +725,28 @@ class _RMSNormFunction(torch.autograd.Function):
         y = torch.empty_like(x2d)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         if n_rows > 0:
-            block_n, warps = _norm_block(width)
-            _rmsnorm_fwd_kernel[(n_rows,)](
-                x2d,
-                weight,
-                x2d,
-                y,
-                rstd,
-                n_rows,
-                x2d.stride(0),
-                0,
-                y.stride(0),
-                eps,
-                HAS_RESIDUAL=False,
-                IS_CENTERED=is_centered,
-                N=width,
-                BLOCK_N=block_n,
-                num_warps=warps,
-            )
+            ext = get_muse_glimmer_cuda_ext() if (is_centered and cuda_muse_glimmer_ops_enabled()) else None
+            if ext is not None and is_norm_vec8_bf16_aligned(width, x2d, weight, y):
+                ext.centered_rmsnorm_fwd_v8(x2d, weight, x2d, y, rstd, float(eps), False)
+            else:
+                block_n, warps = _norm_block(width)
+                _rmsnorm_fwd_kernel[(n_rows,)](
+                    x2d,
+                    weight,
+                    x2d,
+                    y,
+                    rstd,
+                    n_rows,
+                    x2d.stride(0),
+                    0,
+                    y.stride(0),
+                    eps,
+                    HAS_RESIDUAL=False,
+                    IS_CENTERED=is_centered,
+                    N=width,
+                    BLOCK_N=block_n,
+                    num_warps=warps,
+                )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.shape = shape
         ctx.is_centered = is_centered
@@ -761,24 +779,28 @@ class _CenteredRMSNormResidualAddFunction(torch.autograd.Function):
         y = torch.empty_like(x2d)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         if n_rows > 0:
-            block_n, warps = _norm_block(width)
-            _rmsnorm_fwd_kernel[(n_rows,)](
-                x2d,
-                weight,
-                res2d,
-                y,
-                rstd,
-                n_rows,
-                x2d.stride(0),
-                res2d.stride(0),
-                y.stride(0),
-                eps,
-                HAS_RESIDUAL=True,
-                IS_CENTERED=True,
-                N=width,
-                BLOCK_N=block_n,
-                num_warps=warps,
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_norm_vec8_bf16_aligned(width, x2d, weight, res2d, y):
+                ext.centered_rmsnorm_fwd_v8(x2d, weight, res2d, y, rstd, float(eps), True)
+            else:
+                block_n, warps = _norm_block(width)
+                _rmsnorm_fwd_kernel[(n_rows,)](
+                    x2d,
+                    weight,
+                    res2d,
+                    y,
+                    rstd,
+                    n_rows,
+                    x2d.stride(0),
+                    res2d.stride(0),
+                    y.stride(0),
+                    eps,
+                    HAS_RESIDUAL=True,
+                    IS_CENTERED=True,
+                    N=width,
+                    BLOCK_N=block_n,
+                    num_warps=warps,
+                )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.shape = shape
         return y.view(shape)
@@ -821,27 +843,33 @@ class _CenteredRMSNormResidualPreNormFunction(torch.autograd.Function):
         rstd_post = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         rstd_pre = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         if n_rows > 0:
-            block_n, warps = _norm_block(width)
-            _centered_rmsnorm_residual_pre_norm_fwd_kernel[(n_rows,)](
-                x2d,
-                res2d,
-                post_weight,
-                pre_weight,
-                res_mid,
-                y,
-                rstd_post,
-                rstd_pre,
-                n_rows,
-                x2d.stride(0),
-                res2d.stride(0),
-                res_mid.stride(0),
-                y.stride(0),
-                post_eps,
-                pre_eps,
-                N=width,
-                BLOCK_N=block_n,
-                num_warps=warps,
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_norm_vec8_bf16_aligned(width, x2d, res2d, post_weight, pre_weight, res_mid, y):
+                ext.centered_rmsnorm_res_prenorm_fwd_v8(
+                    x2d, res2d, post_weight, pre_weight, res_mid, y, rstd_post, rstd_pre, float(post_eps), float(pre_eps)
+                )
+            else:
+                block_n, warps = _norm_block(width)
+                _centered_rmsnorm_residual_pre_norm_fwd_kernel[(n_rows,)](
+                    x2d,
+                    res2d,
+                    post_weight,
+                    pre_weight,
+                    res_mid,
+                    y,
+                    rstd_post,
+                    rstd_pre,
+                    n_rows,
+                    x2d.stride(0),
+                    res2d.stride(0),
+                    res_mid.stride(0),
+                    y.stride(0),
+                    post_eps,
+                    pre_eps,
+                    N=width,
+                    BLOCK_N=block_n,
+                    num_warps=warps,
+                )
         ctx.save_for_backward(x2d, res_mid, post_weight, pre_weight, rstd_post, rstd_pre)
         ctx.shape = shape
         return res_mid.view(shape), y.view(shape)
@@ -871,9 +899,39 @@ class _CenteredRMSNormResidualPreNormFunction(torch.autograd.Function):
 
         drs2d = d_res_skip.contiguous().view(-1, width) if has_drs else x2d
         dy2d = dy.contiguous().view(-1, width) if has_dy else x2d
-        n_ctas = min(n_rows, _NORM_MAX_CTAS)
         dx = torch.empty_like(x2d) if need_dx else x2d
         dres_mid = torch.empty_like(x2d) if need_dres else x2d
+        if not need_dw_post and not need_dw_pre and (need_dx or need_dres) and cuda_muse_glimmer_ops_enabled():
+            ext = get_muse_glimmer_cuda_ext()
+            if ext is not None and is_norm_vec8_bf16_aligned(
+                width, x2d, res_mid, post_weight, pre_weight, drs2d, dy2d, dx, dres_mid
+            ):
+                ext.centered_rmsnorm_res_prenorm_bwd_dx_v8(
+                    x2d,
+                    res_mid,
+                    post_weight,
+                    pre_weight,
+                    drs2d,
+                    dy2d,
+                    rstd_post,
+                    rstd_pre,
+                    dx,
+                    dres_mid,
+                    has_drs,
+                    has_dy,
+                    need_dx,
+                    need_dres,
+                )
+                return (
+                    dx.view(ctx.shape) if need_dx else None,
+                    dres_mid.view(ctx.shape) if need_dres else None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+
+        n_ctas = min(n_rows, _NORM_MAX_CTAS)
         dw_post_partial = torch.empty((n_ctas, width), device=x2d.device, dtype=torch.float32) if need_dw_post else rstd_post
         dw_pre_partial = (
             torch.empty((n_ctas, width), device=x2d.device, dtype=torch.float32) if (need_dw_pre and has_dy) else rstd_pre
@@ -1216,9 +1274,13 @@ class _SigmoidGateFunction(torch.autograd.Function):
         out = torch.empty_like(a)
         n = a.numel()
         if n > 0:
-            _sigmoid_gate_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                a, g, out, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_vec8_bf16_aligned(a, g, out):
+                ext.sigmoid_gate_fwd_v8(a, g, out)
+            else:
+                _sigmoid_gate_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    a, g, out, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
+                )
         ctx.save_for_backward(a, g)
         return out
 
@@ -1230,9 +1292,13 @@ class _SigmoidGateFunction(torch.autograd.Function):
         dg = torch.empty_like(g)
         n = a.numel()
         if n > 0:
-            _sigmoid_gate_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                a, g, do, da, dg, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_vec8_bf16_aligned(a, g, do, da, dg):
+                ext.sigmoid_gate_bwd_v8(a, g, do, da, dg)
+            else:
+                _sigmoid_gate_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    a, g, do, da, dg, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
+                )
         return da, dg
 
 
@@ -1244,9 +1310,13 @@ class _FusedSwiGLUFunction(torch.autograd.Function):
         out = torch.empty_like(g)
         n = g.numel()
         if n > 0:
-            _swiglu_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                g, u, out, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_vec8_bf16_aligned(g, u, out):
+                ext.swiglu_fwd_v8(g, u, out)
+            else:
+                _swiglu_fwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    g, u, out, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
+                )
         ctx.save_for_backward(g, u)
         return out
 
@@ -1258,9 +1328,13 @@ class _FusedSwiGLUFunction(torch.autograd.Function):
         du = torch.empty_like(u)
         n = g.numel()
         if n > 0:
-            _swiglu_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
-                g, u, do, dg, du, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
-            )
+            ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
+            if ext is not None and is_vec8_bf16_aligned(g, u, do, dg, du):
+                ext.swiglu_bwd_v8(g, u, do, dg, du)
+            else:
+                _swiglu_bwd_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    g, u, do, dg, du, n, BLOCK=_ELEMWISE_BLOCK, num_warps=_ELEMWISE_WARPS
+                )
         return dg, du
 
 
@@ -1592,6 +1666,94 @@ class _FusedSharedLoRA3Function(torch.autograd.Function):
         return dx, None, da0, db0, None, None, da1, db1, None, None, da2, db2, None, None
 
 
+class _FusedSharedLoRA3PlusLinearFunction(torch.autograd.Function):
+    """Three frozen-base LoRA projections (``q, k, v``) plus one frozen biasless linear (``gate``) sharing input ``x``."""
+
+    @staticmethod
+    def forward(ctx, x, w0, a0, b0, s0: float, w1, a1, b1, s1: float, w2, a2, b2, s2: float, w3, dropout_p: float):
+        shape = x.shape
+        x2d = x.contiguous().view(-1, shape[-1])
+        if dropout_p > 0.0:
+            x_drop, drop_mask = torch._fused_dropout(x2d, p=1.0 - dropout_p)
+        else:
+            x_drop = x2d
+            drop_mask = x.new_empty(0, dtype=torch.uint8)
+        r0 = a0.shape[0]
+        r1 = r0 + a1.shape[0]
+        a_cat = torch.cat((a0, a1, a2), dim=0)
+        m_all = torch.mm(x_drop, a_cat.t())
+        o0 = torch.mm(x2d, w0.t())
+        o0.addmm_(m_all[:, :r0], b0.t(), beta=1.0, alpha=s0)
+        o1 = torch.mm(x2d, w1.t())
+        o1.addmm_(m_all[:, r0:r1], b1.t(), beta=1.0, alpha=s1)
+        o2 = torch.mm(x2d, w2.t())
+        o2.addmm_(m_all[:, r1:], b2.t(), beta=1.0, alpha=s2)
+        o3 = torch.mm(x2d, w3.t())
+        ctx.save_for_backward(x_drop, drop_mask, w0, w1, w2, w3, a_cat, b0, b1, b2, m_all)
+        ctx.splits = (r0, r1)
+        ctx.scales = (s0, s1, s2)
+        ctx.dropout_p = dropout_p
+        ctx.shape = shape
+        return (
+            o0.view(*shape[:-1], w0.shape[0]),
+            o1.view(*shape[:-1], w1.shape[0]),
+            o2.view(*shape[:-1], w2.shape[0]),
+            o3.view(*shape[:-1], w3.shape[0]),
+        )
+
+    @staticmethod
+    def backward(ctx, do0: torch.Tensor, do1: torch.Tensor, do2: torch.Tensor, do3: torch.Tensor):
+        x_drop, drop_mask, w0, w1, w2, w3, a_cat, b0, b1, b2, m_all = ctx.saved_tensors
+        r0, r1 = ctx.splits
+        s0, s1, s2 = ctx.scales
+        do0_2d = do0.contiguous().view(-1, w0.shape[0])
+        do1_2d = do1.contiguous().view(-1, w1.shape[0])
+        do2_2d = do2.contiguous().view(-1, w2.shape[0])
+        do3_2d = do3.contiguous().view(-1, w3.shape[0])
+
+        dm0 = torch.mm(do0_2d, b0)
+        dm0.mul_(s0)
+        dm1 = torch.mm(do1_2d, b1)
+        dm1.mul_(s1)
+        dm2 = torch.mm(do2_2d, b2)
+        dm2.mul_(s2)
+        dm_all = torch.cat((dm0, dm1, dm2), dim=-1)
+
+        db0 = torch.mm(do0_2d.t(), m_all[:, :r0]).mul_(s0) if ctx.needs_input_grad[3] else None
+        db1 = torch.mm(do1_2d.t(), m_all[:, r0:r1]).mul_(s1) if ctx.needs_input_grad[7] else None
+        db2 = torch.mm(do2_2d.t(), m_all[:, r1:]).mul_(s2) if ctx.needs_input_grad[11] else None
+        if ctx.needs_input_grad[2] or ctx.needs_input_grad[6] or ctx.needs_input_grad[10]:
+            da_all = torch.mm(dm_all.t(), x_drop)
+            da0 = da_all[:r0] if ctx.needs_input_grad[2] else None
+            da1 = da_all[r0:r1] if ctx.needs_input_grad[6] else None
+            da2 = da_all[r1:] if ctx.needs_input_grad[10] else None
+        else:
+            da0 = da1 = da2 = None
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(do0_2d, w0)
+            dx.addmm_(do1_2d, w1, beta=1.0, alpha=1.0)
+            dx.addmm_(do2_2d, w2, beta=1.0, alpha=1.0)
+            dx.addmm_(do3_2d, w3, beta=1.0, alpha=1.0)
+            if ctx.dropout_p > 0.0:
+                dx_lora = torch.mm(dm_all, a_cat)
+                n = dx.numel()
+                _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
+                    dx,
+                    dx_lora,
+                    drop_mask,
+                    n,
+                    1.0 / (1.0 - ctx.dropout_p),
+                    BLOCK=_ELEMWISE_BLOCK,
+                    num_warps=_ELEMWISE_WARPS,
+                )
+            else:
+                dx.addmm_(dm_all, a_cat, beta=1.0, alpha=1.0)
+            dx = dx.view(ctx.shape)
+        return dx, None, da0, db0, None, None, da1, db1, None, None, da2, db2, None, None, None
+
+
 class _FusedSharedLoRA4Function(torch.autograd.Function):
     """Four frozen-base LoRA projections sharing input ``x`` (``q, k, v, gate``) with one concatenated ``lora_A`` GEMM."""
 
@@ -1905,6 +2067,36 @@ def fused_shared_lora_3(
     )
 
 
+def fused_shared_lora_3_plus_linear(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    a0: torch.Tensor,
+    b0: torch.Tensor,
+    s0: float,
+    w1: torch.Tensor,
+    a1: torch.Tensor,
+    b1: torch.Tensor,
+    s1: float,
+    w2: torch.Tensor,
+    a2: torch.Tensor,
+    b2: torch.Tensor,
+    s2: float,
+    w3: torch.Tensor,
+    dropout_p: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Three frozen-base LoRA projections plus one frozen biasless linear sharing input ``x``."""
+    if x.is_cuda and w0.is_cuda and w1.is_cuda and w2.is_cuda and w3.is_cuda and dropout_p < 1.0:
+        return _FusedSharedLoRA3PlusLinearFunction.apply(
+            x, w0, a0, b0, s0, w1, a1, b1, s1, w2, a2, b2, s2, w3, dropout_p
+        )
+    return (
+        fused_lora_linear(x, w0, a0, b0, s0, dropout_p),
+        fused_lora_linear(x, w1, a1, b1, s1, dropout_p),
+        fused_lora_linear(x, w2, a2, b2, s2, dropout_p),
+        F.linear(x, w3),
+    )
+
+
 def fused_shared_lora_4(
     x: torch.Tensor,
     w0: torch.Tensor,
@@ -1939,9 +2131,11 @@ def fused_shared_lora_4(
 
 
 def warm_muse_glimmer_kernels(device: torch.device, dtype: torch.dtype, hidden_size: int, head_dim: int) -> None:
-    """Pre-compile Muse Glimmer's Triton binaries (forward and backward) at load time."""
+    """Pre-compile Muse Glimmer's CUDA C++ and Triton binaries (forward and backward) at load time."""
     if device.type != "cuda":
         return
+    if cuda_muse_glimmer_ops_enabled():
+        get_muse_glimmer_cuda_ext()
     if hidden_size <= _MAX_NORM_BLOCK:
         x = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
         res = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
