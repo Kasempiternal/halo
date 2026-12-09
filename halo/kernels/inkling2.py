@@ -1174,20 +1174,38 @@ class _FusedRMSNorm(torch.autograd.Function):
         y = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         if n_rows > 0:
-            _rms_norm_fwd_kernel[(n_rows,)](
-                x2d,
-                w1d,
-                y,
-                rstd,
-                n_rows,
-                x2d.stride(0),
-                y.stride(0),
-                float(eps),
-                H=hidden,
-                BLOCK_H=_BAR_BLOCK_H,
-                EXACT_H=(hidden % _BAR_BLOCK_H == 0),
-                num_warps=4,
+            ext = (
+                _get_ink2_fused_ext()
+                if (
+                    hidden == 2304
+                    and n_rows >= 2048
+                    and x2d.dtype in (torch.bfloat16, torch.float32)
+                    and w1d.dtype in (torch.bfloat16, torch.float32)
+                    and out_dtype in (torch.bfloat16, torch.float32)
+                    and (x2d.data_ptr() & 15) == 0
+                    and (x2d.stride(0) & 7) == 0
+                    and (w1d.data_ptr() & 15) == 0
+                    and os.environ.get("HALO_CUDA_RMS_FWD", "1") != "0"
+                )
+                else None
             )
+            if ext is not None:
+                ext.rms_norm_fwd_2304(x2d, w1d, y, rstd, float(eps))
+            else:
+                _rms_norm_fwd_kernel[(n_rows,)](
+                    x2d,
+                    w1d,
+                    y,
+                    rstd,
+                    n_rows,
+                    x2d.stride(0),
+                    y.stride(0),
+                    float(eps),
+                    H=hidden,
+                    BLOCK_H=_BAR_BLOCK_H,
+                    EXACT_H=(hidden % _BAR_BLOCK_H == 0),
+                    num_warps=4,
+                )
         ctx.save_for_backward(x2d, w1d, rstd)
         ctx.shape = shape
         ctx.w_dtype = weight.dtype
@@ -3499,34 +3517,68 @@ class _FusedHeadNorm(torch.autograd.Function):
         block_d = triton.next_power_of_2(head_dim)
         block_s = 8 if block_d >= 128 else (16 if block_d >= 64 else 32)
         if batch > 0 and seq_len > 0:
-            _head_norm_fwd_kernel[(triton.cdiv(seq_len, block_s), num_heads, batch)](
-                x_c,
-                sc_c,
-                pos_c,
-                out,
-                stat,
-                batch,
-                seq_len,
-                x_c.stride(0),
-                x_c.stride(1),
-                x_c.stride(2),
-                sc_c.stride(0) if scale is not None else 0,
-                spb,
-                syb,
-                syh,
-                sys,
-                float(threshold),
-                float(log_alpha),
-                1.0 / float(log_n_floor) if log_n_floor > 0 else 1.0,
-                float(eps),
-                MODE=mode,
-                NUM_HEADS=num_heads,
-                HEAD_DIM=head_dim,
-                BLOCK_S=block_s,
-                BLOCK_D=block_d,
-                ROUND_BF16_MID=(x.dtype == torch.bfloat16),
-                num_warps=4 if block_d >= 64 else 2,
+            ext = (
+                _get_ink2_fused_ext()
+                if (
+                    x_c.dtype == torch.bfloat16
+                    and head_dim in (64, 128, 256)
+                    and (x_c.data_ptr() & 15) == 0
+                    and (x_c.stride(0) & 7) == 0
+                    and (x_c.stride(1) & 7) == 0
+                    and (x_c.stride(2) & 7) == 0
+                    and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
+                    and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
+                    and os.environ.get("HALO_CUDA_HEAD_NORM", "1") != "0"
+                )
+                else None
             )
+            inv_log_floor = 1.0 / float(log_n_floor) if log_n_floor > 0 else 1.0
+            if ext is not None:
+                ext.head_norm_bf16_fwd(
+                    x_c,
+                    sc_c if scale is not None else None,
+                    pos_c if position_ids is not None else None,
+                    out,
+                    stat,
+                    spb,
+                    syb,
+                    syh,
+                    sys,
+                    float(threshold),
+                    float(log_alpha),
+                    inv_log_floor,
+                    float(eps),
+                    int(mode),
+                )
+            else:
+                _head_norm_fwd_kernel[(triton.cdiv(seq_len, block_s), num_heads, batch)](
+                    x_c,
+                    sc_c,
+                    pos_c,
+                    out,
+                    stat,
+                    batch,
+                    seq_len,
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    sc_c.stride(0) if scale is not None else 0,
+                    spb,
+                    syb,
+                    syh,
+                    sys,
+                    float(threshold),
+                    float(log_alpha),
+                    inv_log_floor,
+                    float(eps),
+                    MODE=mode,
+                    NUM_HEADS=num_heads,
+                    HEAD_DIM=head_dim,
+                    BLOCK_S=block_s,
+                    BLOCK_D=block_d,
+                    ROUND_BF16_MID=(x.dtype == torch.bfloat16),
+                    num_warps=4 if block_d >= 64 else 2,
+                )
         ctx.save_for_backward(x_c, scale, position_ids, stat)
         ctx.mode = mode
         ctx.threshold = float(threshold)
@@ -3550,36 +3602,74 @@ class _FusedHeadNorm(torch.autograd.Function):
         block_d = triton.next_power_of_2(head_dim)
         block_s = 8 if block_d >= 128 else (16 if block_d >= 64 else 32)
         if ctx.needs_input_grad[0] and batch > 0 and seq_len > 0:
-            _head_norm_bwd_kernel[(triton.cdiv(seq_len, block_s), num_heads, batch)](
-                x_c,
-                sc_c,
-                pos_c,
-                dy_c,
-                stat,
-                dx,
-                batch,
-                seq_len,
-                x_c.stride(0),
-                x_c.stride(1),
-                x_c.stride(2),
-                sc_c.stride(0) if scale is not None else 0,
-                spb,
-                sdyb,
-                sdyh,
-                sdys,
-                dx.stride(0),
-                dx.stride(1),
-                dx.stride(2),
-                ctx.threshold,
-                ctx.log_alpha,
-                ctx.inv_log_floor,
-                MODE=ctx.mode,
-                NUM_HEADS=num_heads,
-                HEAD_DIM=head_dim,
-                BLOCK_S=block_s,
-                BLOCK_D=block_d,
-                num_warps=4 if block_d >= 64 else 2,
+            ext = (
+                _get_ink2_fused_ext()
+                if (
+                    x_c.dtype == torch.bfloat16
+                    and dy_c.dtype == torch.bfloat16
+                    and head_dim in (64, 128, 256)
+                    and (x_c.data_ptr() & 15) == 0
+                    and (dy_c.data_ptr() & 15) == 0
+                    and (x_c.stride(0) & 7) == 0
+                    and (x_c.stride(1) & 7) == 0
+                    and (x_c.stride(2) & 7) == 0
+                    and (sdyb & 7) == 0
+                    and (sdyh & 7) == 0
+                    and (sdys & 7) == 0
+                    and (scale is None or (sc_c.dtype in (torch.bfloat16, torch.float32) and (sc_c.data_ptr() & 15) == 0 and (sc_c.stride(0) & 7) == 0))
+                    and (position_ids is None or pos_c.dtype in (torch.int64, torch.int32))
+                    and os.environ.get("HALO_CUDA_HEAD_NORM", "1") != "0"
+                )
+                else None
             )
+            if ext is not None:
+                ext.head_norm_bf16_bwd(
+                    x_c,
+                    sc_c if scale is not None else None,
+                    pos_c if position_ids is not None else None,
+                    dy_c,
+                    stat,
+                    dx,
+                    spb,
+                    sdyb,
+                    sdyh,
+                    sdys,
+                    ctx.threshold,
+                    ctx.log_alpha,
+                    ctx.inv_log_floor,
+                    int(ctx.mode),
+                )
+            else:
+                _head_norm_bwd_kernel[(triton.cdiv(seq_len, block_s), num_heads, batch)](
+                    x_c,
+                    sc_c,
+                    pos_c,
+                    dy_c,
+                    stat,
+                    dx,
+                    batch,
+                    seq_len,
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_c.stride(2),
+                    sc_c.stride(0) if scale is not None else 0,
+                    spb,
+                    sdyb,
+                    sdyh,
+                    sdys,
+                    dx.stride(0),
+                    dx.stride(1),
+                    dx.stride(2),
+                    ctx.threshold,
+                    ctx.log_alpha,
+                    ctx.inv_log_floor,
+                    MODE=ctx.mode,
+                    NUM_HEADS=num_heads,
+                    HEAD_DIM=head_dim,
+                    BLOCK_S=block_s,
+                    BLOCK_D=block_d,
+                    num_warps=4 if block_d >= 64 else 2,
+                )
         else:
             dx = None
         return dx, None, None, None, None, None, None, None, None
@@ -3721,19 +3811,37 @@ class _FusedSigmoidGate(torch.autograd.Function):
             y = torch.empty(a.shape, device=a.device, dtype=a.dtype)
             y2d = y.view(n_rows, cols)
             if n_rows > 0 and cols > 0:
-                block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
-                _sigmoid_gate_2d_fwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
-                    a2d,
-                    g2d,
-                    y2d,
-                    n_rows,
-                    a2d.stride(0),
-                    g2d.stride(0),
-                    y2d.stride(0),
-                    COLS=cols,
-                    BLOCK_C=block_c,
-                    num_warps=4,
+                ext = (
+                    _get_ink2_fused_ext()
+                    if (
+                        cols == 2304
+                        and n_rows >= 2048
+                        and a2d.dtype == torch.bfloat16
+                        and g2d.dtype == torch.bfloat16
+                        and (a2d.data_ptr() & 15) == 0
+                        and (g2d.data_ptr() & 15) == 0
+                        and (a2d.stride(0) & 7) == 0
+                        and (g2d.stride(0) & 7) == 0
+                        and os.environ.get("HALO_CUDA_SIGMOID_GATE", "1") != "0"
+                    )
+                    else None
                 )
+                if ext is not None:
+                    ext.sigmoid_gate_2304_bf16_fwd(a2d, g2d, y2d)
+                else:
+                    block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
+                    _sigmoid_gate_2d_fwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
+                        a2d,
+                        g2d,
+                        y2d,
+                        n_rows,
+                        a2d.stride(0),
+                        g2d.stride(0),
+                        y2d.stride(0),
+                        COLS=cols,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
             ctx.save_for_backward(a2d, g2d)
             ctx.strided_2d = True
             ctx.shape = a.shape
@@ -3759,23 +3867,43 @@ class _FusedSigmoidGate(torch.autograd.Function):
             da = torch.empty((n_rows, cols), device=a2d.device, dtype=a2d.dtype)
             dg = torch.empty((n_rows, cols), device=g2d.device, dtype=g2d.dtype)
             if n_rows > 0 and cols > 0:
-                block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
-                _sigmoid_gate_2d_bwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
-                    a2d,
-                    g2d,
-                    dy2d,
-                    da,
-                    dg,
-                    n_rows,
-                    a2d.stride(0),
-                    g2d.stride(0),
-                    dy2d.stride(0),
-                    da.stride(0),
-                    dg.stride(0),
-                    COLS=cols,
-                    BLOCK_C=block_c,
-                    num_warps=4,
+                ext = (
+                    _get_ink2_fused_ext()
+                    if (
+                        cols == 2304
+                        and a2d.dtype == torch.bfloat16
+                        and g2d.dtype == torch.bfloat16
+                        and dy2d.dtype == torch.bfloat16
+                        and (a2d.data_ptr() & 15) == 0
+                        and (g2d.data_ptr() & 15) == 0
+                        and (dy2d.data_ptr() & 15) == 0
+                        and (a2d.stride(0) & 7) == 0
+                        and (g2d.stride(0) & 7) == 0
+                        and (dy2d.stride(0) & 7) == 0
+                        and os.environ.get("HALO_CUDA_SIGMOID_GATE", "1") != "0"
+                    )
+                    else None
                 )
+                if ext is not None:
+                    ext.sigmoid_gate_2304_bf16_bwd(a2d, g2d, dy2d, da, dg)
+                else:
+                    block_c = 1024 if cols >= 1024 else max(64, triton.next_power_of_2(cols))
+                    _sigmoid_gate_2d_bwd_kernel[(n_rows, triton.cdiv(cols, block_c))](
+                        a2d,
+                        g2d,
+                        dy2d,
+                        da,
+                        dg,
+                        n_rows,
+                        a2d.stride(0),
+                        g2d.stride(0),
+                        dy2d.stride(0),
+                        da.stride(0),
+                        dg.stride(0),
+                        COLS=cols,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
             return da.view(ctx.shape), dg.view(ctx.shape)
         a_c, g_c = ctx.saved_tensors
         dy_c = dy.contiguous()
@@ -3981,14 +4109,17 @@ class _FusedSharedLoraN(torch.autograd.Function):
                         a_rank_list.append(ctx.ranks[i])
                 if need_bi:
                     db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
-            if len(dh_a_list) > 1:
-                da_cat = torch.mm(torch.cat(dh_a_list, dim=1).t(), x2d)
-                for idx_i, chunk in zip(a_idx_list, da_cat.split(a_rank_list, dim=0), strict=True):
-                    da_list[idx_i] = chunk
-            elif len(dh_a_list) == 1:
-                da_list[a_idx_list[0]] = torch.mm(dh_a_list[0].t(), x2d)
+            same_dh = len(dh_a_list) == len(dh_x_list) and all(a is b for a, b in zip(dh_a_list, dh_x_list, strict=True))
+            dh_a_cat = torch.cat(dh_a_list, dim=1) if len(dh_a_list) > 1 else (dh_a_list[0] if dh_a_list else None)
+            if dh_a_cat is not None:
+                da_cat = torch.mm(dh_a_cat.t(), x2d)
+                if len(dh_a_list) > 1:
+                    for idx_i, chunk in zip(a_idx_list, da_cat.split(a_rank_list, dim=0), strict=True):
+                        da_list[idx_i] = chunk
+                else:
+                    da_list[a_idx_list[0]] = da_cat
             if len(dh_x_list) > 1:
-                return torch.cat(dh_x_list, dim=1), torch.cat(a_x_list, dim=0)
+                return (dh_a_cat if same_dh else torch.cat(dh_x_list, dim=1)), torch.cat(a_x_list, dim=0)
             if len(dh_x_list) == 1:
                 return dh_x_list[0], a_x_list[0]
             return None, None
@@ -4160,14 +4291,17 @@ class _FusedSharedLoraPacked(torch.autograd.Function):
                         a_rk.append(ctx.ranks[i])
                 if need_bi:
                     db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
-            if len(dh_a) > 1:
-                da_cat = torch.mm(torch.cat(dh_a, dim=1).t(), x2d)
-                for idx_i, chunk in zip(a_idx, da_cat.split(a_rk, dim=0), strict=True):
-                    da_list[idx_i] = chunk
-            elif len(dh_a) == 1:
-                da_list[a_idx[0]] = torch.mm(dh_a[0].t(), x2d)
+            same_dh = len(dh_a) == len(dh_x) and all(a is b for a, b in zip(dh_a, dh_x, strict=True))
+            dh_a_cat = torch.cat(dh_a, dim=1) if len(dh_a) > 1 else (dh_a[0] if dh_a else None)
+            if dh_a_cat is not None:
+                da_cat = torch.mm(dh_a_cat.t(), x2d)
+                if len(dh_a) > 1:
+                    for idx_i, chunk in zip(a_idx, da_cat.split(a_rk, dim=0), strict=True):
+                        da_list[idx_i] = chunk
+                else:
+                    da_list[a_idx[0]] = da_cat
             if len(dh_x) > 1:
-                return torch.cat(dh_x, dim=1), torch.cat(a_x, dim=0)
+                return (dh_a_cat if same_dh else torch.cat(dh_x, dim=1)), torch.cat(a_x, dim=0)
             if len(dh_x) == 1:
                 return dh_x[0], a_x[0]
             return None, None
