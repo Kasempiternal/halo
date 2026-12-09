@@ -1361,13 +1361,14 @@ def _install_fast_collectives_on_group(group: FSDPParamGroup) -> None:
             group._halo_early_rs_ev = None
             if early_ev is not None:
                 group.device_handle.current_stream().wait_event(early_ev)
-            group._training_state = TrainingState.POST_BACKWARD
-            if group.reshard_after_backward:
-                group.reshard()
-            bwd_ev = _group_event(group, "_halo_bwd_ev")
-            bwd_ev.record(group.device_handle.current_stream())
-            group._halo_last_bwd_event = bwd_ev
-            return
+            if not _holds_unsharded_grad(group):
+                group._training_state = TrainingState.POST_BACKWARD
+                if group.reshard_after_backward:
+                    group.reshard()
+                bwd_ev = _group_event(group, "_halo_bwd_ev")
+                bwd_ev.record(group.device_handle.current_stream())
+                group._halo_last_bwd_event = bwd_ev
+                return
         can_fast_rs = (
             isinstance(group.mesh_info, FSDPMeshInfo)
             and not isinstance(group.mesh_info, DDPMeshInfo)
@@ -1932,17 +1933,17 @@ def install_root_rs_grad_norm_overlap(
             and backbone_group._training_state != TrainingState.POST_BACKWARD
         ):
             backbone_group.post_backward()
-        early_rs_done = getattr(root_group, "_halo_early_rs_done", False)
+        early_rs_only = getattr(root_group, "_halo_early_rs_done", False) and not _holds_unsharded_grad(root_group)
         orig_post_backward(*unused)
         if not should_overlap:
             return
         rs_state = getattr(root_group.comm_ctx, "reduce_scatter_state", None)
-        if rs_state is None and not early_rs_done:
+        if rs_state is None and not early_rs_only:
             return
         if prev_post_ev is not None:
             root_group.device_handle.current_stream().wait_event(prev_post_ev)
         pending: list[torch.Tensor] = []
-        if early_rs_done:
+        if early_rs_only:
             for fp in root_group.fsdp_params:
                 g = fp.sharded_param.grad
                 if g is None:

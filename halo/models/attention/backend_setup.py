@@ -186,6 +186,7 @@ def prefetch_attention_mask_all_ones(attention_mask: torch.Tensor | None) -> Non
         weakref.ref(attention_mask),
         attention_mask.data_ptr(),
         attention_mask.numel(),
+        attention_mask._version,
         done_ev,
         host_pin,
     )
@@ -202,9 +203,10 @@ def consume_attention_mask_all_ones(attention_mask: torch.Tensor) -> bool:
         and pending[0]() is attention_mask
         and pending[1] == attention_mask.data_ptr()
         and pending[2] == attention_mask.numel()
+        and pending[3] == attention_mask._version
     ):
-        pending[3].synchronize()
-        return bool(pending[4].item())
+        pending[4].synchronize()
+        return bool(pending[5].item())
     return bool(attention_mask.bool().all().item())
 
 
