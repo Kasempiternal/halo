@@ -121,7 +121,7 @@ def test_dtypes():
                 f"exp_avg_sq is {state['exp_avg_sq'].dtype}, expected bf16"
             )
 
-    # 2. Default mode: on SM90+, eligible bf16 params (numel >= 128, % 128 == 0) use FP8 E4M3 moments + BF16 scales.
+    # 2. Default mode: on SM90+, eligible 2D+ bf16 hidden weights (numel >= 128, % 128 == 0) use FP8 E4M3 moments.
     model = create_model(torch.bfloat16)
     opt = AdamWBF16(model.named_parameters(), lr=1e-4)
     x = torch.randn(2, 16, HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
@@ -131,7 +131,7 @@ def test_dtypes():
     for name, p in model.named_parameters():
         assert p.dtype == torch.bfloat16, f"Param {name} is {p.dtype}, expected bf16"
         state = opt.state[p]
-        if fp8_active and is_fp8_sqrtv_eligible(p):
+        if fp8_active and is_fp8_sqrtv_eligible(p, name):
             assert is_fp8_sqrtv_state(state), f"{name}: expected FP8 SqrtV state on SM90+"
             assert state["exp_avg_scale"].dtype == torch.bfloat16
             assert state["exp_avg_scale"].shape == (p.numel() // FP8_SCALE_BLOCK_SIZE,)

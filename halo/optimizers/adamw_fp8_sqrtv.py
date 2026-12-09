@@ -18,6 +18,7 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor, Shard
 
 from halo.env import env_flag
+from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS
 from halo.optimizers.stochastic_rounding import sr_param_index, sr_round_to_bf16, sr_seed_pair
 from halo.runtime.dtensor import to_local
 
@@ -306,15 +307,31 @@ def fp8_sqrtv_enabled(device: torch.device, override: bool | None = None) -> boo
     return env_flag("HALO_ADAMW_FP8_SQRTV", default=True)
 
 
-def is_fp8_sqrtv_eligible(local_param: Tensor) -> bool:
-    """True for contiguous BF16 local shards whose element count is a positive multiple of ``B=128``."""
+_FP8_EXCLUDED_SEGMENTS = frozenset({"shared", "head", "router", "gate"})
+_FP8_EXCLUDED_SUBSTRINGS = (*EMBEDDING_HEAD_MARKERS, "embed", "lora", "conv")
+
+
+def _is_fp8_excluded_name(name: str) -> bool:
+    """Keep high-sensitivity roles (embeddings/heads, MoE routers, LoRA adapters, convs) on BF16 moments."""
+    lower = name.lower()
+    if any(marker in lower for marker in _FP8_EXCLUDED_SUBSTRINGS):
+        return True
+    return not _FP8_EXCLUDED_SEGMENTS.isdisjoint(lower.split("."))
+
+
+def is_fp8_sqrtv_eligible(local_param: Tensor, name: str | None = None) -> bool:
+    """True for contiguous 2D+ BF16 hidden-weight shards (excluding 1D norms/scales, embeddings/heads, routers, LoRA,
+    and convs) whose element count is a positive multiple of ``B=128``."""
     n = local_param.numel()
-    return (
-        local_param.dtype == torch.bfloat16
-        and n >= FP8_SCALE_BLOCK_SIZE
-        and n % FP8_SCALE_BLOCK_SIZE == 0
-        and local_param.is_contiguous()
-    )
+    if (
+        local_param.dtype != torch.bfloat16
+        or local_param.ndim < 2
+        or n < FP8_SCALE_BLOCK_SIZE
+        or n % FP8_SCALE_BLOCK_SIZE != 0
+        or not local_param.is_contiguous()
+    ):
+        return False
+    return name is None or not _is_fp8_excluded_name(name)
 
 
 def _wrap_like(param: Tensor, local_tensor: Tensor) -> Tensor:
