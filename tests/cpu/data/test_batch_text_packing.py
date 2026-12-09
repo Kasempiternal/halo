@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """CPU contract tests for batched Rust/gigatoken tokenization, bitset BFD packing, and parallel Parquet reading."""
 
+import json
 import pickle
 import random
 import struct
@@ -9,8 +10,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
-from tokenizers import Tokenizer, models, pre_tokenizers
+from datasets import Dataset, load_from_disk
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
@@ -22,7 +23,13 @@ from halo.data.preprocessed.batch_text_packing import (
     fast_tokenize_and_pack_text_dataset,
     fast_tokenize_text_dataset,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
+from halo.data.preprocessed.native_prep import (
+    get_native_lib,
+    load_native_bpe_model,
+    native_bfd_pack_flat,
+    try_load_fast_native_tokenizer,
+)
 from halo.data.preprocessed.parquet_reader import (
     _decode_plain_slices,
     _decode_rle_bitpacked,
@@ -281,6 +288,298 @@ def test_explicit_gigatoken_backend_enforces_fail_loud_in_fused_pack(monkeypatch
     )
     with pytest.raises(ValueError, match="forced gigatoken divergence"):
         preprocess_dataset(ds, tok, cfg)
+
+
+def _build_synthetic_qwen3_bytelevel_dir(model_dir):
+    """Create a real local ByteLevel BPE tokenizer matching Qwen3's regex + NFC + non-self-consistent tiebreak."""
+    byte_chars = {}
+    n = 0
+    for b in range(256):
+        if (33 <= b <= 126) or (161 <= b <= 172) or (174 <= b <= 255):
+            byte_chars[b] = chr(b)
+        else:
+            byte_chars[b] = chr(256 + n)
+            n += 1
+    vocab = {byte_chars[b]: b for b in range(256)}
+    # Add multi-byte merges including non-self-consistent "abab" (rank(ab,a) < rank(a,b) -> ["aba","b"]).
+    extra_tokens = ["ab", "aba", "abab", "th", "the", "\u0120th", "\u0120the", "caf", "caf\u00c3\u00a9", "aa", "aaaa"]
+    for tok_s in extra_tokens:
+        if tok_s not in vocab:
+            vocab[tok_s] = len(vocab)
+    merges = [
+        ("ab", "a"),
+        ("a", "b"),
+        ("t", "h"),
+        ("th", "e"),
+        ("\u0120", "t"),
+        ("\u0120t", "h"),
+        ("\u0120th", "e"),
+        ("a", "a"),
+        ("aa", "aa"),
+    ]
+    # Note: "\u0120t" isn't in vocab above; add intermediate tokens explicitly so every merge resolves.
+    for inter in ("\u0120t", "ca", "caf", "c", "f"):
+        if inter not in vocab:
+            vocab[inter] = len(vocab)
+
+    qwen3_regex = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    raw = Tokenizer(models.BPE(vocab=vocab, merges=merges, ignore_merges=False))
+    raw.normalizer = normalizers.NFC()
+    raw.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(qwen3_regex), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    raw.decoder = decoders.ByteLevel()
+    raw.add_special_tokens(
+        [
+            AddedToken("<|im|>", special=True, lstrip=False, rstrip=False, single_word=False, normalized=False),
+            AddedToken("<|im_end|>", special=True, lstrip=False, rstrip=False, single_word=False, normalized=False),
+        ]
+    )
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<|im_end|>", pad_token="<|im_end|>")
+    tok.save_pretrained(model_dir)
+    # Write minimal config.json so AutoConfig.from_pretrained succeeds for pack_sequences=True.
+    with open(model_dir / "config.json", "w", encoding="utf-8") as handle:
+        json.dump({"model_type": "qwen3", "vocab_size": len(tok)}, handle)
+    return tok
+
+
+@pytest.mark.parametrize("strategy,overflow", [("bfd", "truncate"), ("bfd_split", "split")])
+def test_native_c99_bfd_packer_matches_trl_both_strategies(strategy, overflow):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    rng = random.Random(2026)
+    seq_length = 64
+    seqs = [
+        [rng.randint(1, 500) for _ in range(rng.choice([1, 3, 15, 31, 32, 63, 64, 99]))] + [7]
+        for _ in range(250)
+    ]
+    raw_seqs = [s[:-1] for s in seqs]
+    offsets = np.cumsum([0] + [len(s) for s in raw_seqs], dtype=np.int64)
+    values = np.array([tok for s in raw_seqs for tok in s], dtype=np.int32)
+
+    # Pack across multiple 60-row batches and 4 threads, comparing batch-by-batch against TRL _pack_bfd.
+    batches = native_bfd_pack_flat(
+        offsets,
+        values,
+        eos_id=7,
+        seq_length=seq_length,
+        strategy=strategy,
+        pack_batch_rows=60,
+        num_threads=4,
+    )
+    assert batches is not None
+    got = pa.Table.from_batches(batches)
+    exp_ids, exp_lens = [], []
+    for start in range(0, len(seqs), 60):
+        trl_in = pa.Table.from_arrays([pa.array(seqs[start : start + 60], type=pa.list_(pa.int64()))], names=["input_ids"])
+        trl_out = _pack_bfd(trl_in, seq_length, on_seq_length_overflow=overflow)
+        exp_ids.extend(trl_out.column("input_ids").to_pylist())
+        exp_lens.extend(trl_out.column("seq_lengths").to_pylist())
+    assert got.column("input_ids").to_pylist() == exp_ids
+    assert got.column("seq_lengths").to_pylist() == exp_lens
+
+
+def test_native_c99_bpe_nfc_long_tiebreak_and_fused_parquet_parity(tmp_path, monkeypatch):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    model_dir = tmp_path / "qwen3_synth"
+    hf_tok = _build_synthetic_qwen3_bytelevel_dir(model_dir)
+
+    native_model = load_native_bpe_model(str(model_dir), num_threads=2)
+    assert native_model is not None
+    assert native_model.vocab_size == len(hf_tok)
+
+    # Edge cases: non-self-consistent "abab", decomposed NFC "cafe\u0301", long >64B pretoken, overlapping specials.
+    samples = [
+        "the abab test It's DON'T we've I'll 12345",
+        "cafe\u0301 and na\u0069\u0308ve with combining mark e\u0301",
+        "a" * 100 + " " + "b" * 80,
+        "<|im|>hello<|im_end|>world<|im_end|><|im|>",
+        "   \r\n\n  trailing   spaces   ",
+    ]
+    for text in samples:
+        exp = hf_tok(text, add_special_tokens=False)["input_ids"]
+        assert native_model.encode_single(text) == exp
+
+    # Verify FastNativeTextTokenizer lazy hydration and pickling.
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    fast_tok = try_load_fast_native_tokenizer(cfg, num_threads=2)
+    assert fast_tok is not None
+    assert len(fast_tok) == len(hf_tok)
+    assert fast_tok.eos_token_id == hf_tok.eos_token_id
+    restored = pickle.loads(pickle.dumps(fast_tok))
+    assert restored.eos_token_id == hf_tok.eos_token_id
+    assert fast_tok.backend_tokenizer.to_str() == hf_tok.backend_tokenizer.to_str()
+
+    # Build a multi-page Snappy Parquet with empty rows, decomposed NFC rows, long rows, and specials.
+    corpus = (samples + [""]) * 80
+    pq_path = tmp_path / "corpus.parquet"
+    pq.write_table(pa.table({"text": corpus}), pq_path, compression="snappy", data_page_size=4096)
+
+    out_native = tmp_path / "out_native"
+    out_ref = tmp_path / "out_ref"
+
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_native)), cfg)
+
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_ref)), cfg)
+
+    ds_native = load_from_disk(str(out_native))["train"]
+    ds_ref = load_from_disk(str(out_ref))["train"]
+    assert ds_native["input_ids"] == ds_ref["input_ids"]
+    assert ds_native["seq_lengths"] == ds_ref["seq_lengths"]
+
+    meta_native = load_preprocessed_metadata(str(out_native))
+    meta_ref = load_preprocessed_metadata(str(out_ref))
+    assert meta_native.total_train_examples == meta_ref.total_train_examples
+    assert meta_native.tokenizer_vocab_size == meta_ref.tokenizer_vocab_size
+    assert meta_native.packed is True
+
+    # Also verify unpacked tokenize_dataset parity (including NFC patching!).
+    raw_ds = Dataset.from_dict({"text": corpus})
+    cfg_tok = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=2,
+    )
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    tok_native = tokenize_dataset(raw_ds, try_load_fast_native_tokenizer(cfg_tok, num_threads=2), cfg_tok, "train")
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    tok_ref = tokenize_dataset(raw_ds, hf_tok, cfg_tok, "train")
+    assert tok_native["input_ids"] == tok_ref["input_ids"]
+    assert tok_native["attention_mask"] == tok_ref["attention_mask"]
+
+
+def _build_synthetic_gemma4_dir(model_dir, *, add_invalid_barrier_merge: bool = False):
+    """Create a local Gemma-4 style raw-UTF-8 BPE tokenizer (Replace ' '->'▁' + Split + <0xXX> byte fallback)."""
+    vocab = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "\u2581": 4}
+    for b in range(256):
+        vocab[f"<0x{b:02X}>"] = len(vocab)
+    # Include printable ASCII except space (0x20) and omit control bytes so <0x00>/<0x0D> test byte fallback.
+    for cp in range(33, 127):
+        vocab[chr(cp)] = len(vocab)
+    vocab["\n"] = len(vocab)
+    vocab["\u00e9"] = len(vocab)  # 'é' in vocab; emoji '🚀' omitted to exercise multi-byte <0xXX> fallback
+    for tok_s in (
+        "\u2581\u2581",
+        "\u2581\u2581\u2581",
+        "\u2581t",
+        "\u2581th",
+        "\u2581the",
+        "</",
+        "\u2581</",
+        ">\u2581</",
+        "he",
+        "hel",
+        "hell",
+        "hello",
+    ):
+        vocab[tok_s] = len(vocab)
+    merges = [
+        ("\u2581", "\u2581"),
+        ("\u2581\u2581", "\u2581"),
+        ("\u2581", "t"),
+        ("\u2581t", "h"),
+        ("\u2581th", "e"),
+        ("<", "/"),
+        ("\u2581", "</"),
+        (">", "\u2581</"),
+        ("h", "e"),
+        ("he", "l"),
+        ("hel", "l"),
+        ("hell", "o"),
+    ]
+    if add_invalid_barrier_merge:
+        vocab["\u2581\u2581t"] = len(vocab)
+        merges.append(("\u2581\u2581", "t"))
+
+    raw = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=True, fuse_unk=True, unk_token="<unk>"))
+    raw.normalizer = normalizers.Replace(" ", "\u2581")
+    raw.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    raw.add_special_tokens(
+        [
+            AddedToken("<pad>", special=True, lstrip=False, rstrip=False, single_word=False, normalized=False),
+            AddedToken("<eos>", special=True, lstrip=False, rstrip=False, single_word=False, normalized=False),
+            AddedToken("<|tool>", special=True, lstrip=False, rstrip=False, single_word=False, normalized=False),
+        ]
+    )
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>", pad_token="<pad>")
+    tok.save_pretrained(model_dir)
+    with open(model_dir / "config.json", "w", encoding="utf-8") as handle:
+        json.dump({"model_type": "gemma4", "vocab_size": len(tok)}, handle)
+    return tok
+
+
+def test_native_c99_gemma4_space_metaspace_byte_fallback_parity(tmp_path, monkeypatch):
+    if get_native_lib() is None:
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    model_dir = tmp_path / "gemma4_synth"
+    hf_tok = _build_synthetic_gemma4_dir(model_dir)
+
+    native_model = load_native_bpe_model(str(model_dir), num_threads=2)
+    assert native_model is not None
+    assert native_model.vocab_size == len(hf_tok)
+
+    samples = [
+        "hello the world  two   three spaces",
+        "a> </b> and a>  </b> and a>\n</b>",
+        "caf\u00e9 \U0001f680 \x00\r\n literal \u2581a and \u2581 a",
+        "<|tool>hello the<eos> world",
+        "h" * 80 + " " + "hello" * 20,
+    ]
+    for text in samples:
+        exp = hf_tok(text, add_special_tokens=False)["input_ids"]
+        assert native_model.encode_single(text) == exp
+
+    # Invalid multi-space+word merge must trip dynamic barrier verification and cleanly return None.
+    bad_dir = tmp_path / "gemma4_bad"
+    _build_synthetic_gemma4_dir(bad_dir, add_invalid_barrier_merge=True)
+    assert load_native_bpe_model(str(bad_dir), num_threads=2) is None
+
+    corpus = (samples + [""]) * 40
+    pq_path = tmp_path / "gemma4.parquet"
+    pq.write_table(pa.table({"text": corpus}), pq_path, compression="snappy", data_page_size=4096)
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=2,
+    )
+    out_native = tmp_path / "out_g4_native"
+    out_ref = tmp_path / "out_g4_ref"
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_native)), cfg)
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_ref)), cfg)
+
+    ds_native = load_from_disk(str(out_native))["train"]
+    ds_ref = load_from_disk(str(out_ref))["train"]
+    assert ds_native["input_ids"] == ds_ref["input_ids"]
+    assert ds_native["seq_lengths"] == ds_ref["seq_lengths"]
 
 
 if __name__ == "__main__":

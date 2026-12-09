@@ -8,7 +8,7 @@ import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import pyarrow.parquet as pq
 from accelerate import PartialState
@@ -22,14 +22,26 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.batch_text_packing import (
     cache_prebuilt_gigatoken,
+    check_dropped_rows,
     preload_gigatoken_from_dir,
     speculative_encode_text_dataset,
 )
-from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.parquet_reader import gc_paused, read_parquet_table
+from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
+from halo.data.preprocessed.native_prep import (
+    fast_parquet_fingerprint,
+    native_fused_parquet_tokenize_and_pack,
+    try_load_fast_native_tokenizer,
+    write_packed_arrow_dataset_fast,
+)
+from halo.data.preprocessed.parquet_reader import gc_paused, parse_native_parquet_pages, read_parquet_table
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -93,6 +105,14 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig, *, hf_config=None, preload_gigatoken: bool = True) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    fast_num_proc = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
+    fast_tok = try_load_fast_native_tokenizer(config, hf_config=hf_config, num_threads=fast_num_proc)
+    if fast_tok is not None:
+        logger.info(f"Tokenizer vocab size: {len(fast_tok)}")
+        logger.info(f"Pad token: {fast_tok.pad_token}")
+        logger.info(f"EOS token: {fast_tok.eos_token}")
+        return fast_tok  # type: ignore[return-value]
+
     local_only = os.path.isdir(config.model_name_or_path)
     load_kwargs: dict[str, object] = {"trust_remote_code": config.trust_remote_code, "local_files_only": local_only}
     if hf_config is not None:
@@ -124,6 +144,7 @@ def load_tokenizer(config: PreprocessingConfig, *, hf_config=None, preload_gigat
 
 
 _default_load_tokenizer = load_tokenizer
+_default_preprocess_dataset = preprocess_dataset
 
 
 def _invoke_load_tokenizer(
@@ -156,7 +177,8 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     if str(args.input).endswith(".parquet") and os.path.isfile(args.input):
         with gc_paused():
             table = read_parquet_table(args.input, num_proc=bake_num_proc())
-            dataset: Dataset | DatasetDict = DatasetDict({"train": Dataset(InMemoryTable(table))})
+            fp = fast_parquet_fingerprint(args.input, None, table.num_rows)
+            dataset: Dataset | DatasetDict = DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fp)})
     else:
         dataset = load_dataset_from_source(args.input)
 
@@ -190,6 +212,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
             logger.info(f"    columns: {ds.column_names}")
 
     return dataset
+
+
+_default_load_input_dataset = load_input_dataset
 
 
 def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
@@ -409,6 +434,90 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             ):
                 needed_cols = [config.text_field]
             total_workers = config.num_proc if config.num_proc and config.num_proc > 0 else bake_num_proc()
+
+            can_fused_native = (
+                needed_cols is not None
+                and load_tokenizer is _default_load_tokenizer
+                and load_input_dataset is _default_load_input_dataset
+                and preprocess_dataset is _default_preprocess_dataset
+                and config.pack_sequences
+                and config.packing_strategy in ("bfd", "bfd_split")
+                and config.append_eos
+                and config.tokenizer_backend == "hf"
+                and not config.train_on_completions_only
+                and not config.chat_template
+                and config.num_shards == 1
+                and all(not getattr(config, knob) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field"))
+            )
+            if can_fused_native:
+                with gc_paused():
+                    fast_tok = try_load_fast_native_tokenizer(config, hf_config=hf_config, num_threads=total_workers)
+                    pages = (
+                        parse_native_parquet_pages(args.input, pq_file, config.text_field)
+                        if fast_tok is not None and fast_tok.eos_token_id is not None
+                        else None
+                    )
+                    if fast_tok is not None and fast_tok.eos_token_id is not None and pages is not None:
+                        logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0)...")
+                        fused_res = native_fused_parquet_tokenize_and_pack(
+                            args.input,
+                            pages,
+                            pq_file.num_row_groups,
+                            fast_tok._native_model,
+                            eos_id=fast_tok.eos_token_id,
+                            seq_length=config.max_length,
+                            strategy=config.packing_strategy,
+                            pack_batch_rows=PACK_BATCH_ROWS,
+                            num_threads=total_workers,
+                        )
+                        if fused_res is not None:
+                            batches, orig_rows, valid_rows = fused_res
+                            if valid_rows == 0:
+                                check_dropped_rows(orig_rows, 0, "train", config)
+                                raise ValueError("Cannot pack the train split: it has no rows.")
+                            check_dropped_rows(orig_rows, valid_rows, "train", config)
+                            logger.info("[fused native parquet+tokenize+pack (train)] Main (rank 0) completed")
+                            total_train = sum(b.num_rows for b in batches)
+                            metadata = PreprocessedDatasetMetadata(
+                                model_name=config.model_name_or_path,
+                                tokenizer_vocab_size=len(fast_tok),
+                                rendered_chat_template=None,
+                                eos_token_ids=None,
+                                final_turn_closer_ids=None,
+                                max_length=config.max_length,
+                                packed=True,
+                                packing_strategy=config.packing_strategy,
+                                train_on_completions_only=False,
+                                is_vlm=False,
+                                has_pixel_values=False,
+                                num_shards=1,
+                                total_train_examples=total_train,
+                                total_test_examples=0,
+                                config=asdict(config),
+                            )
+                            try:
+                                shutil.rmtree(scratch, ignore_errors=True)
+                                write_packed_arrow_dataset_fast(
+                                    staged, {"train": batches}, metadata, num_threads=total_workers
+                                )
+                                if output_type == "local":
+                                    publish_local_output(staged, destination)
+                            except BaseException:
+                                shutil.rmtree(staged, ignore_errors=True)
+                                raise
+                            if output_type != "local":
+                                publish_remote_output(staged, output_type, output_key, args)
+                            logger.info("=" * 60)
+                            logger.info("Preprocessing Complete")
+                            logger.info("=" * 60)
+                            logger.info(f"Train examples: {metadata.total_train_examples}")
+                            logger.info(f"Test examples: {metadata.total_test_examples}")
+                            logger.info(f"Num shards: {metadata.num_shards}")
+                            logger.info(f"Packed: {metadata.packed}")
+                            logger.info("=" * 60)
+                            logger.info("Done!")
+                            return
+
             pq_workers = max(1, total_workers - 2)
             can_spec_encode = (
                 needed_cols is not None
@@ -422,7 +531,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     table = read_parquet_table(
                         args.input, columns=needed_cols, num_proc=pq_workers, parquet_file=pq_file
                     )
-                    return DatasetDict({"train": Dataset(InMemoryTable(table))})
+                    fp = fast_parquet_fingerprint(args.input, needed_cols, table.num_rows)
+                    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fp)})
                 return load_input_dataset(args)
 
             with gc_paused(), ThreadPoolExecutor(max_workers=3) as pool:

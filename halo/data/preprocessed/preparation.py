@@ -5,12 +5,14 @@ import os
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.batch_text_packing import can_fuse_text_pack, fast_tokenize_and_pack_text_dataset
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.native_prep import write_packed_arrow_dataset_fast
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -175,6 +177,26 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _can_write_packed_fast(splits: dict[str, Dataset], config: PreprocessingConfig) -> bool:
+    if config.num_shards != 1 or not config.pack_sequences or config.is_vlm or config.train_on_completions_only:
+        return False
+    if not splits:
+        return False
+    expected = ("input_ids", "seq_lengths")
+    for ds in splits.values():
+        if ds._indices is not None or tuple(ds.column_names) != expected:
+            return False
+        schema = ds.data.schema
+        if not (
+            pa.types.is_list(schema.field("input_ids").type)
+            and pa.types.is_int32(schema.field("input_ids").type.value_type)
+            and pa.types.is_list(schema.field("seq_lengths").type)
+            and pa.types.is_int32(schema.field("seq_lengths").type.value_type)
+        ):
+            return False
+    return True
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -189,6 +211,11 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
+    elif _can_write_packed_fast(splits, config):
+        num_threads = resolve_map_num_proc(config.num_proc)
+        split_batches = {name: ds.data.table.to_batches() for name, ds in splits.items()}
+        write_packed_arrow_dataset_fast(output_dir, split_batches, metadata, num_threads=num_threads)
+        return None
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)

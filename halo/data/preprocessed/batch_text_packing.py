@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import logging
 import os
 import struct
@@ -10,6 +11,7 @@ import weakref
 from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -21,14 +23,27 @@ from transformers import PreTrainedTokenizerBase
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.native_prep import (
+    FastNativeTextTokenizer,
+    fast_derived_fingerprint,
+    get_native_bpe_model,
+    native_bfd_pack_flat,
+    native_tokenize_arrow_column,
+)
 from halo.data.preprocessed.parquet_reader import gc_paused
 
-try:
-    import awkward as ak
-    import gigatoken
-except ImportError:
-    ak = None
-    gigatoken = None
+_gigatoken_mods: tuple[Any, Any] | None = None
+
+
+def _get_gigatoken_modules() -> tuple[Any, Any]:
+    """Lazily import ``awkward`` and ``gigatoken`` only when the native C99 path does not handle the tokenizer."""
+    global _gigatoken_mods
+    if _gigatoken_mods is None:
+        try:
+            _gigatoken_mods = (importlib.import_module("awkward"), importlib.import_module("gigatoken"))
+        except ImportError:
+            _gigatoken_mods = (None, None)
+    return _gigatoken_mods
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +96,7 @@ def cache_speculative_text_encoding(
 
 def speculative_encode_text_dataset(dataset: Dataset, text_field: str, gt: object, num_proc: int) -> None:
     """Filter and encode ``dataset[text_field]`` via ``gt`` while ``AutoTokenizer`` finishes loading."""
+    ak, _ = _get_gigatoken_modules()
     if gt is None or ak is None or text_field not in dataset.column_names:
         return
     try:
@@ -96,11 +112,13 @@ def speculative_encode_text_dataset(dataset: Dataset, text_field: str, gt: objec
 
 
 def can_fast_tokenize_text(tokenizer: PreTrainedTokenizerBase, config: PreprocessingConfig) -> bool:
-    """True when ``tokenizer`` exposes a fast Rust backend matching ``build_text_row_processor``."""
+    """True when ``tokenizer`` exposes a fast native or Rust backend matching ``build_text_row_processor``."""
     if config.mode != "text" or config.is_vlm or config.train_on_completions_only:
         return False
     if config.tokenizer_backend not in ("hf", "gigatoken"):
         return False
+    if type(tokenizer) is FastNativeTextTokenizer:
+        return len(tokenizer) < _INT32_MAX
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None or not hasattr(backend, "encode_batch_fast"):
         return False
@@ -471,6 +489,7 @@ def _flat_tokens_to_tokenized_batch(
 
 def preload_gigatoken_from_dir(model_dir: str):
     """Load a ``gigatoken.Tokenizer`` directly from ``model_dir/tokenizer.json`` when available, else ``None``."""
+    ak, gigatoken = _get_gigatoken_modules()
     if gigatoken is None or ak is None or not model_dir:
         return None
     tok_json = os.path.join(model_dir, "tokenizer.json")
@@ -486,6 +505,7 @@ def preload_gigatoken_from_dir(model_dir: str):
 
 def _try_build_verified_gigatoken(tokenizer: PreTrainedTokenizerBase):
     """Build a ``gigatoken.Tokenizer`` when installed and verified bit-identical to ``tokenizer`` on probes."""
+    ak, gigatoken = _get_gigatoken_modules()
     if gigatoken is None or ak is None:
         return None
     cache_key = _unwrap_tokenizer(tokenizer)
@@ -556,6 +576,7 @@ def _try_build_verified_gigatoken(tokenizer: PreTrainedTokenizerBase):
 
 def _arrow_strings_to_awkward(col: pa.ChunkedArray | pa.Array):
     """Zero-copy non-nullable Awkward string array directly from a PyArrow string/large_string column."""
+    ak, _ = _get_gigatoken_modules()
     if isinstance(col, pa.ChunkedArray):
         if col.num_chunks == 0:
             return ak.Array([])
@@ -695,7 +716,7 @@ def _run_threaded_batches(
             backend.enable_truncation(**saved_trunc)
 
 
-def _check_all_dropped(original_len: int, valid_len: int, split_name: str, config: PreprocessingConfig) -> None:
+def check_dropped_rows(original_len: int, valid_len: int, split_name: str, config: PreprocessingConfig) -> None:
     if original_len > 0 and valid_len == 0:
         raise ValueError(
             f"Every example in the '{split_name}' split was dropped during tokenization "
@@ -706,6 +727,40 @@ def _check_all_dropped(original_len: int, valid_len: int, split_name: str, confi
     report_rejected_rows(
         original_len, valid_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     )
+
+
+def _tokenized_table_to_flat_tokens(table: pa.Table) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten a chunked ``list<int32>`` ``input_ids`` column into contiguous ``(offsets[int64], values[int32])``."""
+    col = table.column("input_ids")
+    chunks = col.chunks
+    total_rows = len(col)
+    if len(chunks) == 1:
+        arr = chunks[0]
+        offs = arr.offsets.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+        if offs[0] != 0:
+            offs = offs - offs[0]
+        vals = arr.values.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
+        return offs, vals
+    total_toks = sum(len(ch.values) for ch in chunks)
+    offs = np.empty(total_rows + 1, dtype=np.int64)
+    vals = np.empty(total_toks, dtype=np.int32)
+    offs[0] = 0
+    row_pos = 0
+    tok_pos = 0
+    for ch in chunks:
+        n_r = len(ch)
+        if n_r == 0:
+            continue
+        ch_offs = ch.offsets.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+        base_off = int(ch_offs[0])
+        n_t = int(ch_offs[n_r] - base_off)
+        offs[row_pos + 1 : row_pos + n_r + 1] = (ch_offs[1 : n_r + 1] - base_off) + tok_pos
+        if n_t > 0:
+            ch_vals = ch.values.to_numpy(zero_copy_only=False)
+            vals[tok_pos : tok_pos + n_t] = ch_vals[base_off : base_off + n_t]
+        row_pos += n_r
+        tok_pos += n_t
+    return offs, vals
 
 
 def fast_tokenize_text_dataset(
@@ -725,6 +780,38 @@ def fast_tokenize_text_dataset(
         truncate = not config.pack_sequences
         max_length = config.max_length
 
+        native_model = get_native_bpe_model(tokenizer, num_threads=num_proc) if spec is None else None
+        if native_model is not None:
+            valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
+            valid_len = len(valid_texts)
+            if valid_len == 0:
+                check_dropped_rows(original_len, 0, split_name, config)
+                return Dataset(InMemoryTable(pa.Table.from_batches([], schema=schema)))
+            native_table = native_tokenize_arrow_column(
+                native_model,
+                valid_texts,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                truncate=truncate,
+                max_length=max_length,
+                num_threads=num_proc,
+            )
+            if native_table is not None:
+                check_dropped_rows(original_len, native_table.num_rows, split_name, config)
+                fp = fast_derived_fingerprint(
+                    dataset._fingerprint,
+                    getattr(tokenizer, "name_or_path", ""),
+                    len(tokenizer),
+                    eos_id,
+                    config.text_field,
+                    max_length,
+                    add_eos,
+                    truncate,
+                    split_name,
+                )
+                logger.info(f"[fast text tokenization ({split_name})] Main (rank 0) completed")
+                return Dataset(InMemoryTable(native_table), fingerprint=fp)
+
         gt = _try_build_verified_gigatoken(tokenizer)
         if gt is not None and spec is not None and spec[0] == config.text_field and spec[1] is gt:
             _, _, valid_len, original_len, tok_offsets, tok_values = spec
@@ -733,7 +820,7 @@ def fast_tokenize_text_dataset(
             valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
             valid_len = len(valid_texts)
             if valid_len == 0:
-                _check_all_dropped(original_len, 0, split_name, config)
+                check_dropped_rows(original_len, 0, split_name, config)
                 return Dataset(InMemoryTable(pa.Table.from_batches([], schema=schema)))
             tok_offsets = tok_values = None
 
@@ -785,9 +872,20 @@ def fast_tokenize_text_dataset(
             )
 
         table = pa.Table.from_batches(batches, schema=schema)
-    _check_all_dropped(original_len, table.num_rows, split_name, config)
+    check_dropped_rows(original_len, table.num_rows, split_name, config)
+    fp = fast_derived_fingerprint(
+        dataset._fingerprint,
+        getattr(tokenizer, "name_or_path", ""),
+        len(tokenizer),
+        eos_id,
+        config.text_field,
+        max_length,
+        add_eos,
+        truncate,
+        split_name,
+    )
     logger.info(f"[fast text tokenization ({split_name})] Main (rank 0) completed")
-    return Dataset(InMemoryTable(table))
+    return Dataset(InMemoryTable(table), fingerprint=fp)
 
 
 def fast_tokenize_and_pack_text_dataset(
@@ -807,6 +905,54 @@ def fast_tokenize_and_pack_text_dataset(
     logger.info(f"[fused text tokenize+pack ({split_name})] Main (rank 0)...")
     with gc_paused():
         spec = _speculative_encode_cache.pop(dataset, None)
+        seq_length = config.max_length
+        strategy = config.packing_strategy
+        schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
+
+        native_model = get_native_bpe_model(tokenizer, num_threads=num_proc) if spec is None else None
+        if native_model is not None:
+            valid_texts, original_len = _filter_non_empty_texts(dataset, config.text_field)
+            valid_len = len(valid_texts)
+            if valid_len == 0:
+                check_dropped_rows(original_len, 0, split_name, config)
+                raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
+            check_dropped_rows(original_len, valid_len, split_name, config)
+            native_tok_tbl = native_tokenize_arrow_column(
+                native_model,
+                valid_texts,
+                eos_id=None,
+                add_eos=False,
+                truncate=False,
+                max_length=seq_length,
+                num_threads=num_proc,
+            )
+            if native_tok_tbl is not None:
+                tok_offsets, tok_values = _tokenized_table_to_flat_tokens(native_tok_tbl)
+                packed_batches = native_bfd_pack_flat(
+                    tok_offsets,
+                    tok_values,
+                    eos_id=eos_id,
+                    seq_length=seq_length,
+                    strategy=strategy,
+                    pack_batch_rows=PACK_BATCH_ROWS,
+                    num_threads=num_proc,
+                    schema=schema,
+                )
+                if packed_batches is not None:
+                    table = pa.Table.from_batches(packed_batches, schema=schema)
+                    fp = fast_derived_fingerprint(
+                        dataset._fingerprint,
+                        getattr(tokenizer, "name_or_path", ""),
+                        len(tokenizer),
+                        eos_id,
+                        config.text_field,
+                        seq_length,
+                        strategy,
+                        split_name,
+                    )
+                    logger.info(f"[fused text tokenize+pack ({split_name})] Main (rank 0) completed")
+                    return Dataset(InMemoryTable(table), fingerprint=fp)
+
         gt = _try_build_verified_gigatoken(tokenizer)
         if gt is not None and spec is not None and spec[0] == config.text_field and spec[1] is gt:
             _, _, valid_len, original_len, tok_offsets, tok_values = spec
@@ -817,40 +963,49 @@ def fast_tokenize_and_pack_text_dataset(
             tok_offsets = tok_values = None
 
         if valid_len == 0:
-            _check_all_dropped(original_len, 0, split_name, config)
+            check_dropped_rows(original_len, 0, split_name, config)
             raise ValueError(f"Cannot pack the {split_name} split: it has no rows.")
 
-        _check_all_dropped(original_len, valid_len, split_name, config)
-
-        seq_length = config.max_length
-        strategy = config.packing_strategy
-        schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
+        check_dropped_rows(original_len, valid_len, split_name, config)
 
         if gt is not None:
             if tok_offsets is None or tok_values is None:
                 tok_offsets, tok_values = _gigatoken_encode_flat(gt, valid_texts, num_proc)  # type: ignore[arg-type]
-            n_batches = (valid_len + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
-            ranges = [(b * PACK_BATCH_ROWS, min((b + 1) * PACK_BATCH_ROWS, valid_len)) for b in range(n_batches)]
-            contig_vals = np.ascontiguousarray(tok_values, dtype=np.int32)
-            tok_mv = memoryview(contig_vals).cast("B")
-            try:
-                # Single-threaded bitset packing + C bytes.join avoids GIL contention and NumPy view overhead.
-                batches = [
-                    _pack_bfd_flat_batch(
-                        tok_offsets,
-                        contig_vals,
-                        rs,
-                        re,
-                        eos_id=eos_id,
-                        seq_length=seq_length,
-                        strategy=strategy,
-                        schema=schema,
-                        tok_byte_view=tok_mv,
-                    )
-                    for rs, re in ranges
-                ]
-            finally:
-                tok_mv.release()
+            native_batches = native_bfd_pack_flat(
+                tok_offsets,
+                tok_values,
+                eos_id=eos_id,
+                seq_length=seq_length,
+                strategy=strategy,
+                pack_batch_rows=PACK_BATCH_ROWS,
+                num_threads=num_proc,
+                schema=schema,
+            )
+            if native_batches is not None:
+                batches = native_batches
+            else:
+                n_batches = (valid_len + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
+                ranges = [(b * PACK_BATCH_ROWS, min((b + 1) * PACK_BATCH_ROWS, valid_len)) for b in range(n_batches)]
+                contig_vals = np.ascontiguousarray(tok_values, dtype=np.int32)
+                tok_mv = memoryview(contig_vals).cast("B")
+                try:
+                    # Single-threaded bitset packing + C bytes.join avoids GIL contention and NumPy view overhead.
+                    batches = [
+                        _pack_bfd_flat_batch(
+                            tok_offsets,
+                            contig_vals,
+                            rs,
+                            re,
+                            eos_id=eos_id,
+                            seq_length=seq_length,
+                            strategy=strategy,
+                            schema=schema,
+                            tok_byte_view=tok_mv,
+                        )
+                        for rs, re in ranges
+                    ]
+                finally:
+                    tok_mv.release()
         else:
             backend = tokenizer.backend_tokenizer
 
@@ -869,5 +1024,15 @@ def fast_tokenize_and_pack_text_dataset(
             )
 
         table = pa.Table.from_batches(batches, schema=schema)
+    fp = fast_derived_fingerprint(
+        dataset._fingerprint,
+        getattr(tokenizer, "name_or_path", ""),
+        len(tokenizer),
+        eos_id,
+        config.text_field,
+        seq_length,
+        strategy,
+        split_name,
+    )
     logger.info(f"[fused text tokenize+pack ({split_name})] Main (rank 0) completed")
-    return Dataset(InMemoryTable(table))
+    return Dataset(InMemoryTable(table), fingerprint=fp)
