@@ -273,11 +273,15 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
         self.scalar_optimizer._fused_meta_cache.clear()
         self.scalar_optimizer._fp8_meta_cache.clear()
         fp8_dev_cache: dict[torch.device, bool] = {}
-        scalar_ids = {id(p) for g in self.scalar_optimizer.param_groups for p in g["params"]}
-        for p in [p for p in self.state if id(p) in scalar_ids]:
+        scalar_names = {
+            id(p): name
+            for g in self.scalar_optimizer.param_groups
+            for p, name in zip(g["params"], g["param_names"], strict=True)
+        }
+        for p in [p for p in self.state if id(p) in scalar_names]:
             entry = self.state.pop(p)
             if isinstance(entry, dict):
-                self.scalar_optimizer._restore_state_entry(p, entry, fp8_dev_cache)
+                self.scalar_optimizer._restore_state_entry(p, entry, fp8_dev_cache, name=scalar_names[id(p)])
             self.scalar_optimizer.state[p] = entry
 
 

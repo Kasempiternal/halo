@@ -57,14 +57,39 @@ class _FakeCudaParameter(nn.Parameter):
         return True
 
 
-def test_fp8_eligibility_requires_bf16_contiguous_multiple_of_128():
-    assert is_fp8_sqrtv_eligible(torch.zeros(128, dtype=torch.bfloat16))
+def test_fp8_eligibility_requires_bf16_contiguous_2d_hidden_multiple_of_128():
+    assert is_fp8_sqrtv_eligible(torch.zeros(2, 64, dtype=torch.bfloat16))
     assert is_fp8_sqrtv_eligible(torch.zeros(2816, 704, dtype=torch.bfloat16))
-    assert not is_fp8_sqrtv_eligible(torch.zeros(0, dtype=torch.bfloat16))
-    assert not is_fp8_sqrtv_eligible(torch.zeros(64, dtype=torch.bfloat16))
-    assert not is_fp8_sqrtv_eligible(torch.zeros(129, dtype=torch.bfloat16))
-    assert not is_fp8_sqrtv_eligible(torch.zeros(128, dtype=torch.float32))
+    assert is_fp8_sqrtv_eligible(torch.zeros(4, 2816, 704, dtype=torch.bfloat16), "model.layers.0.experts.down_proj")
+    assert is_fp8_sqrtv_eligible(
+        torch.zeros(2816, 704, dtype=torch.bfloat16), "model.layers.0.self_attn.q_proj.weight"
+    )
+    assert is_fp8_sqrtv_eligible(
+        torch.zeros(2816, 704, dtype=torch.bfloat16), "model.layers.0.shared_experts.gate_proj.weight"
+    )
+    # 0D/1D norms, scales, biases, and misaligned/non-bf16/non-contiguous tensors stay BF16.
+    assert not is_fp8_sqrtv_eligible(torch.zeros((), dtype=torch.bfloat16))
+    assert not is_fp8_sqrtv_eligible(torch.zeros(128, dtype=torch.bfloat16))
+    assert not is_fp8_sqrtv_eligible(torch.zeros(2816, dtype=torch.bfloat16), "model.layers.0.input_layernorm.weight")
+    assert not is_fp8_sqrtv_eligible(torch.zeros(0, 128, dtype=torch.bfloat16))
+    assert not is_fp8_sqrtv_eligible(torch.zeros(1, 64, dtype=torch.bfloat16))
+    assert not is_fp8_sqrtv_eligible(torch.zeros(1, 129, dtype=torch.bfloat16))
+    assert not is_fp8_sqrtv_eligible(torch.zeros(2, 64, dtype=torch.float32))
     assert not is_fp8_sqrtv_eligible(torch.zeros(16, 16, dtype=torch.bfloat16).t())
+    # High-sensitivity 2D/3D roles (embeddings/heads, routers, LoRA, convs) stay BF16.
+    w = torch.zeros(128, 2816, dtype=torch.bfloat16)
+    for excluded_name in (
+        "model.language_model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.embed_vision.embedding_projection.weight",
+        "model.layers.0.router.proj.weight",
+        "model.layers.0.mlp.gate.weight",
+        "model.layers.0.self_attn.q_proj.lora_A.default.weight",
+        "model.layers.0.short_conv.conv1d.weight",
+        "shared.weight",
+        "score.weight",
+    ):
+        assert not is_fp8_sqrtv_eligible(w, excluded_name), excluded_name
 
 
 @pytest.mark.parametrize(
@@ -178,26 +203,41 @@ def test_adamw_bf16_routes_eligible_params_to_fp8_and_small_params_to_bf16(monke
         ),
     )
 
-    p_big1 = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
+    p_big1 = _FakeCudaParameter(torch.randn(2, 128, dtype=torch.bfloat16))
     p_big2 = _FakeCudaParameter(torch.randn(8, 128, dtype=torch.bfloat16))
-    p_small = _FakeCudaParameter(torch.randn(64, dtype=torch.bfloat16))
-    p_odd = _FakeCudaParameter(torch.randn(130, dtype=torch.bfloat16))
-    p_fp32 = nn.Parameter(torch.randn(256, dtype=torch.float32))
-    params = [p_big1, p_big2, p_small, p_odd, p_fp32]
-    for p in params:
+    p_norm = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
+    p_embed = _FakeCudaParameter(torch.randn(4, 128, dtype=torch.bfloat16))
+    p_router = _FakeCudaParameter(torch.randn(4, 128, dtype=torch.bfloat16))
+    p_small = _FakeCudaParameter(torch.randn(2, 32, dtype=torch.bfloat16))
+    p_odd = _FakeCudaParameter(torch.randn(2, 65, dtype=torch.bfloat16))
+    p_fp32 = nn.Parameter(torch.randn(2, 128, dtype=torch.float32))
+    named = [
+        ("model.layers.0.mlp.up_proj.weight", p_big1),
+        ("model.layers.0.experts.down_proj", p_big2),
+        ("model.layers.0.input_layernorm.weight", p_norm),
+        ("model.embed_tokens.weight", p_embed),
+        ("model.layers.0.router.proj.weight", p_router),
+        ("model.layers.0.small.weight", p_small),
+        ("model.layers.0.odd.weight", p_odd),
+        ("model.layers.0.fp32.weight", p_fp32),
+    ]
+    for _, p in named:
         p.grad = torch.randn_like(p)
 
-    opt = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-3, fp8_sqrtv=True)
+    opt = AdamWBF16(named, lr=1e-3, fp8_sqrtv=True)
     clip = torch.tensor(0.5)
     opt.defer_grad_scale(clip)
-    versions_before = [p._version for p in params[:4]]
+    bf16_params = [p_big1, p_big2, p_norm, p_embed, p_router, p_small, p_odd]
+    versions_before = [p._version for p in bf16_params]
     opt.step()
 
     assert [ids for ids, _ in fp8_launches] == [[id(p_big1), id(p_big2)]]
     assert torch.equal(fp8_launches[0][1], clip)
-    assert sorted(pid for ids, _ in bf16_launches for pid in ids) == sorted([id(p_small), id(p_odd)])
+    assert sorted(pid for ids, _ in bf16_launches for pid in ids) == sorted(
+        [id(p_norm), id(p_embed), id(p_router), id(p_small), id(p_odd)]
+    )
     assert all(torch.equal(scale, clip) for _, scale in bf16_launches)
-    assert [p._version for p in params[:4]] == [v + 1 for v in versions_before]
+    assert [p._version for p in bf16_params] == [v + 1 for v in versions_before]
 
     for p in (p_big1, p_big2):
         st = opt.state[p]
@@ -206,7 +246,7 @@ def test_adamw_bf16_routes_eligible_params_to_fp8_and_small_params_to_bf16(monke
         assert st["exp_avg_sq"].shape == p.shape
         assert st["exp_avg_scale"].shape == (p.numel() // FP8_SCALE_BLOCK_SIZE,)
         assert st["exp_avg_sq_scale"].shape == (p.numel() // FP8_SCALE_BLOCK_SIZE,)
-    for p in (p_small, p_odd):
+    for p in (p_norm, p_embed, p_router, p_small, p_odd):
         st = opt.state[p]
         assert not is_fp8_sqrtv_state(st)
         assert st["exp_avg"].dtype == torch.bfloat16
@@ -215,8 +255,8 @@ def test_adamw_bf16_routes_eligible_params_to_fp8_and_small_params_to_bf16(monke
 
 def test_quantize_dequantize_roundtrip_and_state_dict_conversion():
     torch.manual_seed(0)
-    m = torch.randn(512, dtype=torch.bfloat16) * 0.05
-    v = torch.rand(512, dtype=torch.bfloat16) * 1e-4 + 1e-6
+    m = torch.randn(4, 128, dtype=torch.bfloat16) * 0.05
+    v = torch.rand(4, 128, dtype=torch.bfloat16) * 1e-4 + 1e-6
 
     mq, ms = quantize_moment_to_fp8_blockwise(m, take_sqrt=False)
     svq, svs = quantize_moment_to_fp8_blockwise(v, take_sqrt=True)
@@ -229,7 +269,7 @@ def test_quantize_dequantize_roundtrip_and_state_dict_conversion():
     assert (m_rec.float() - m.float()).abs().max() < 0.015
     assert ((v_rec.float() - v.float()).abs() / v.float().clamp_min(1e-8)).mean() < 0.05
 
-    p_fp8 = _FakeCudaParameter(torch.randn(512, dtype=torch.bfloat16))
+    p_fp8 = _FakeCudaParameter(torch.randn(4, 128, dtype=torch.bfloat16))
     opt_fp8 = AdamWBF16([("w", p_fp8)], lr=1e-3, fp8_sqrtv=True)
     opt_fp8.state[p_fp8] = {
         "step": 7,
@@ -260,6 +300,14 @@ def test_quantize_dequantize_roundtrip_and_state_dict_conversion():
     assert "exp_avg_scale" not in st_b and "exp_avg_sq_scale" not in st_b
     assert st_b["exp_avg"].dtype == torch.bfloat16 and st_b["exp_avg_sq"].dtype == torch.bfloat16
     assert torch.equal(st_b["exp_avg"], m_rec) and torch.equal(st_b["exp_avg_sq"], v_rec)
+
+    # 2b. FP8 checkpoint restored into an excluded name (embed_tokens) dequantizes cleanly back to BF16.
+    p_emb = _FakeCudaParameter(p_fp8.detach().clone())
+    opt_emb = AdamWBF16([("model.embed_tokens.weight", p_emb)], lr=1e-3, fp8_sqrtv=True)
+    opt_emb.load_state_dict(copy.deepcopy(saved_fp8))
+    st_emb = opt_emb.state[p_emb]
+    assert not is_fp8_sqrtv_state(st_emb)
+    assert torch.equal(st_emb["exp_avg"], m_rec) and torch.equal(st_emb["exp_avg_sq"], v_rec)
 
     # 3. Legacy BF16 -> FP8 quantizes seamlessly on load.
     saved_bf16 = copy.deepcopy(opt_bf16.state_dict())
@@ -341,13 +389,15 @@ def test_dcp_sharded_state_dict_roundtrip_mixed_dtensor_and_plain(monkeypatch):
 
 
 def test_muon_load_state_dict_preserves_scalar_fp8_moments_and_clears_caches(monkeypatch):
-    """Muon.load_state_dict must box/unbox scalar_optimizer's FP8 moments so PyTorch does not cast them to BF16."""
+    """Muon.load_state_dict must box/unbox scalar_optimizer's FP8 moments (preserving eligible 2D+ tensors and
+    dequantizing legacy 1D norm FP8 states cleanly to BF16) while clearing stale meta caches."""
     model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.LayerNorm(128)).to(torch.bfloat16)
     opt = build_muon_optimizer(model, lr=1e-2, ns_use_kernels=False)
     scalar_opt = opt.scalar_optimizer
     assert scalar_opt is not None
     scalar_opt._fp8_sqrtv = True
 
+    # Legacy 1D norm FP8 state dequantizes cleanly to BF16 on restore.
     norm_w = model[1].weight
     st = {"step": 4}
     init_fp8_sqrtv_state(norm_w, st)
@@ -367,12 +417,48 @@ def test_muon_load_state_dict_preserves_scalar_fp8_moments_and_clears_caches(mon
     opt2.load_state_dict(copy.deepcopy(saved))
 
     restored = opt2.scalar_optimizer.state[model2[1].weight]
-    assert is_fp8_sqrtv_state(restored)
-    assert torch.equal(restored["exp_avg"].view(torch.uint8), st["exp_avg"].view(torch.uint8))
-    assert torch.equal(restored["exp_avg_sq"].view(torch.uint8), st["exp_avg_sq"].view(torch.uint8))
-    assert torch.equal(restored["exp_avg_scale"], st["exp_avg_scale"])
-    assert torch.equal(restored["exp_avg_sq_scale"], st["exp_avg_sq_scale"])
+    assert not is_fp8_sqrtv_state(restored)
+    assert torch.equal(restored["exp_avg"], torch.full((128,), 1.5, dtype=torch.bfloat16))
+    assert torch.equal(restored["exp_avg_sq"], torch.full((128,), 9.0, dtype=torch.bfloat16))
     assert opt2.scalar_optimizer._fp8_meta_cache == {}
+
+    # Eligible 2D+ param in scalar_optimizer preserves exact FP8 bits across Muon.load_state_dict.
+    w_muon = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+    w_sc = nn.Parameter(torch.randn(2, 64, dtype=torch.bfloat16))
+    sc_opt1 = AdamWBF16([("w_sc", w_sc)], lr=1e-3, fp8_sqrtv=True)
+    m_opt1 = type(opt)(
+        params=[{"params": [w_muon], "param_names": ["w_muon"], "weight_decay": 0.0}],
+        lr=1e-2,
+        ns_use_kernels=False,
+        scalar_optimizer=sc_opt1,
+    )
+    st2d = {"step": 6}
+    init_fp8_sqrtv_state(w_sc, st2d)
+    st2d["exp_avg"].copy_(torch.full((2, 64), 3.0).to(torch.float8_e4m3fn))
+    st2d["exp_avg_sq"].copy_(torch.full((2, 64), 12.0).to(torch.float8_e4m3fn))
+    st2d["exp_avg_scale"].fill_(0.5)
+    st2d["exp_avg_sq_scale"].fill_(0.25)
+    sc_opt1.state[w_sc] = st2d
+    saved2d = copy.deepcopy(m_opt1.state_dict())
+
+    w_muon2 = nn.Parameter(w_muon.detach().clone())
+    w_sc2 = nn.Parameter(w_sc.detach().clone())
+    sc_opt2 = AdamWBF16([("w_sc", w_sc2)], lr=1e-3, fp8_sqrtv=True)
+    sc_opt2._fp8_meta_cache[777] = ("stale",)
+    m_opt2 = type(opt)(
+        params=[{"params": [w_muon2], "param_names": ["w_muon"], "weight_decay": 0.0}],
+        lr=1e-2,
+        ns_use_kernels=False,
+        scalar_optimizer=sc_opt2,
+    )
+    m_opt2.load_state_dict(copy.deepcopy(saved2d))
+    restored2d = sc_opt2.state[w_sc2]
+    assert is_fp8_sqrtv_state(restored2d)
+    assert torch.equal(restored2d["exp_avg"].view(torch.uint8), st2d["exp_avg"].view(torch.uint8))
+    assert torch.equal(restored2d["exp_avg_sq"].view(torch.uint8), st2d["exp_avg_sq"].view(torch.uint8))
+    assert torch.equal(restored2d["exp_avg_scale"], st2d["exp_avg_scale"])
+    assert torch.equal(restored2d["exp_avg_sq_scale"], st2d["exp_avg_sq_scale"])
+    assert sc_opt2._fp8_meta_cache == {}
 
 
 def test_live_env_toggle_dispatches_existing_state_by_actual_format_without_cache_crash(monkeypatch):
@@ -395,8 +481,8 @@ def test_live_env_toggle_dispatches_existing_state_by_actual_format_without_cach
         lambda updates, index, hp, nprog, scale, skip, width: bf16_ids.extend(id(u.param) for u in updates),
     )
 
-    p1 = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
-    p2 = _FakeCudaParameter(torch.randn(256, dtype=torch.bfloat16))
+    p1 = _FakeCudaParameter(torch.randn(2, 128, dtype=torch.bfloat16))
+    p2 = _FakeCudaParameter(torch.randn(2, 128, dtype=torch.bfloat16))
     opt = AdamWBF16([("p1", p1), ("p2", p2)], lr=1e-3)
 
     # Step 1: env=1 -> p1 initializes FP8; p2 has no grad yet.

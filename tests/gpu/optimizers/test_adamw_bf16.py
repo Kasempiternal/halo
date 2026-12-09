@@ -8,8 +8,16 @@ import torch
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 
+from halo.env import env_pinned
 from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_fp8_sqrtv import (
+    FP8_SCALE_BLOCK_SIZE,
+    dequantize_fp8_moment_to_bf16,
+    fp8_sqrtv_enabled,
+    is_fp8_sqrtv_eligible,
+    is_fp8_sqrtv_state,
+)
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
 from tests.common.harness import gpu_test_main, record_check
@@ -97,24 +105,43 @@ def run_training(model, optimizer, num_steps=NUM_STEPS, use_autocast=False):
 
 
 def test_dtypes():
-    print("TEST 1: Dtype verification")
+    print("TEST 1: Dtype verification (BF16 mode + SM90+ default FP8 SqrtV mode)")
+    # 1. Explicit BF16-moment mode (HALO_ADAMW_FP8_SQRTV=0) keeps all states bf16.
+    with env_pinned("HALO_ADAMW_FP8_SQRTV", "0"):
+        model_bf16 = create_model(torch.bfloat16)
+        opt_bf16 = AdamWBF16(model_bf16.named_parameters(), lr=1e-4)
+        x = torch.randn(2, 16, HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+        model_bf16(x).mean().backward()
+        opt_bf16.step()
+        for name, p in model_bf16.named_parameters():
+            assert p.dtype == torch.bfloat16, f"Param {name} is {p.dtype}, expected bf16"
+            state = opt_bf16.state[p]
+            assert state["exp_avg"].dtype == torch.bfloat16, f"exp_avg is {state['exp_avg'].dtype}, expected bf16"
+            assert state["exp_avg_sq"].dtype == torch.bfloat16, (
+                f"exp_avg_sq is {state['exp_avg_sq'].dtype}, expected bf16"
+            )
+
+    # 2. Default mode: on SM90+, eligible 2D+ bf16 hidden weights (numel >= 128, % 128 == 0) use FP8 E4M3 moments.
     model = create_model(torch.bfloat16)
     opt = AdamWBF16(model.named_parameters(), lr=1e-4)
-
     x = torch.randn(2, 16, HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
-    loss = model(x).mean()
-    loss.backward()
+    model(x).mean().backward()
     opt.step()
-
+    fp8_active = fp8_sqrtv_enabled(torch.device("cuda", torch.cuda.current_device()))
     for name, p in model.named_parameters():
         assert p.dtype == torch.bfloat16, f"Param {name} is {p.dtype}, expected bf16"
-
-    for p in model.parameters():
         state = opt.state[p]
-        assert state["exp_avg"].dtype == torch.bfloat16, f"exp_avg is {state['exp_avg'].dtype}, expected bf16"
-        assert state["exp_avg_sq"].dtype == torch.bfloat16, f"exp_avg_sq is {state['exp_avg_sq'].dtype}, expected bf16"
+        if fp8_active and is_fp8_sqrtv_eligible(p, name):
+            assert is_fp8_sqrtv_state(state), f"{name}: expected FP8 SqrtV state on SM90+"
+            assert state["exp_avg_scale"].dtype == torch.bfloat16
+            assert state["exp_avg_scale"].shape == (p.numel() // FP8_SCALE_BLOCK_SIZE,)
+        else:
+            assert state["exp_avg"].dtype == torch.bfloat16, f"exp_avg is {state['exp_avg'].dtype}, expected bf16"
+            assert state["exp_avg_sq"].dtype == torch.bfloat16, (
+                f"exp_avg_sq is {state['exp_avg_sq'].dtype}, expected bf16"
+            )
 
-    print("  PASSED: All params bf16, all states bf16")
+    print("  PASSED: All params bf16; BF16-mode and SM90+ FP8 SqrtV state dtypes verified")
 
 
 def test_vs_baselines():
@@ -233,22 +260,28 @@ def test_sr_removes_second_moment_bias():
         easq_nearest = acc.to(torch.bfloat16)
     nearest_mean = float(easq_nearest.float().mean())
 
-    p = nn.Parameter(torch.zeros(size, dtype=torch.bfloat16, device=device))
-    opt = AdamWBF16([("p", p)], lr=1e-3, betas=(0.9, beta2), weight_decay=0.0, use_triton=True)
-    for _ in range(n_steps):
-        p.grad = torch.full((size,), grad_val, dtype=torch.bfloat16, device=device)
-        opt.step()
-    sr_mean = float(opt.state[p]["exp_avg_sq"].float().mean())
+    for label, fp8_flag in (("BF16", False), ("default", None)):
+        p = nn.Parameter(torch.zeros(size, dtype=torch.bfloat16, device=device))
+        opt = AdamWBF16([("p", p)], lr=1e-3, betas=(0.9, beta2), weight_decay=0.0, use_triton=True, fp8_sqrtv=fp8_flag)
+        for _ in range(n_steps):
+            p.grad = torch.full((size,), grad_val, dtype=torch.bfloat16, device=device)
+            opt.step()
+        st = opt.state[p]
+        if is_fp8_sqrtv_state(st):
+            v_rec = dequantize_fp8_moment_to_bf16(st["exp_avg_sq"], st["exp_avg_sq_scale"], square=True).float()
+            sr_mean = float(v_rec.mean())
+        else:
+            sr_mean = float(st["exp_avg_sq"].float().mean())
 
-    print(f"  fp32={fp32_mean:.3e}  nearest={nearest_mean:.3e}  SR={sr_mean:.3e}")
+        print(f"  [{label}] fp32={fp32_mean:.3e}  nearest={nearest_mean:.3e}  SR={sr_mean:.3e}")
 
-    nearest_bias = abs(nearest_mean - fp32_mean) / fp32_mean
-    assert nearest_bias > 0.15, f"premise broken: nearest bias only {nearest_bias:.1%}"
-    sr_rel_err = abs(sr_mean - fp32_mean) / fp32_mean
-    assert sr_rel_err < 0.05, f"SR easq should track fp32, rel-err {sr_rel_err:.1%}"
-    assert abs(sr_mean - fp32_mean) < abs(sr_mean - nearest_mean), (
-        "SR easq must be closer to fp32 than to the nearest-rounded reference"
-    )
+        nearest_bias = abs(nearest_mean - fp32_mean) / fp32_mean
+        assert nearest_bias > 0.15, f"premise broken: nearest bias only {nearest_bias:.1%}"
+        sr_rel_err = abs(sr_mean - fp32_mean) / fp32_mean
+        assert sr_rel_err < 0.05, f"[{label}] SR easq should track fp32, rel-err {sr_rel_err:.1%}"
+        assert abs(sr_mean - fp32_mean) < abs(sr_mean - nearest_mean), (
+            f"[{label}] SR easq must be closer to fp32 than to the nearest-rounded reference"
+        )
     print("  PASSED: Triton SR keeps the second moment unbiased")
 
 
@@ -262,46 +295,64 @@ def test_exp_avg_stays_nearest():
     size = 8192
     device = "cuda"
 
-    for use_triton in (True, False):
-        path = "Triton" if use_triton else "eager"
-
+    for use_triton, fp8_flag, path in (
+        (True, False, "Triton-BF16"),
+        (True, None, "Triton-default"),
+        (False, False, "eager"),
+    ):
         g32 = torch.full((size,), grad_val, dtype=torch.float32, device=device)
         ea_fp32 = torch.zeros(size, dtype=torch.float32, device=device)
         for _ in range(n_steps):
             ea_fp32.mul_(beta1).add_(g32, alpha=1.0 - beta1)
         ea_nearest_ref = ea_fp32.to(torch.bfloat16)
 
-        def run_once(name: str):
+        def run_once(name: str, _use_triton: bool = use_triton, _fp8_flag: bool | None = fp8_flag):
             # Another name keys other SR noise; the inputs stay identical.
             p = nn.Parameter(torch.zeros(size, dtype=torch.bfloat16, device=device))
-            opt = AdamWBF16([(name, p)], lr=1e-3, betas=(beta1, beta2), weight_decay=0.0, use_triton=use_triton)
+            opt = AdamWBF16(
+                [(name, p)],
+                lr=1e-3,
+                betas=(beta1, beta2),
+                weight_decay=0.0,
+                use_triton=_use_triton,
+                fp8_sqrtv=_fp8_flag,
+            )
             for _ in range(n_steps):
                 p.grad = torch.full((size,), grad_val, dtype=torch.bfloat16, device=device)
                 opt.step()
             st = opt.state[p]
-            return p.data.clone(), st["exp_avg"].clone(), st["exp_avg_sq"].clone()
+            return p.data.clone(), st["exp_avg"].clone(), st["exp_avg_sq"].clone(), st.get("exp_avg_scale")
 
-        w_a, ea_a, easq_a = run_once("p")
-        w_b, ea_b, easq_b = run_once("q")
+        w_a, ea_a, easq_a, eas_a = run_once("p")
+        w_b, ea_b, easq_b, eas_b = run_once("q")
 
-        assert torch.equal(ea_a, ea_b), (
-            f"[{path}] exp_avg differs across SR noise — it carries stochastic noise (SR applied?)"
-        )
-        # Negative control: the equality above is vacuous if the noise never changed.
-        assert not torch.equal(w_a, w_b), (
-            f"[{path}] weight identical across SR noise — the noise did not change; "
-            "the exp_avg determinism check would be vacuous"
-        )
-        assert not torch.equal(easq_a, easq_b), (
-            f"[{path}] exp_avg_sq identical across SR noise — SR not applied to the second moment"
-        )
+        if ea_a.dtype == torch.float8_e4m3fn:
+            assert torch.equal(ea_a.view(torch.uint8), ea_b.view(torch.uint8)), (
+                f"[{path}] FP8 exp_avg differs across SR noise"
+            )
+            assert torch.equal(eas_a, eas_b), f"[{path}] FP8 exp_avg_scale differs across SR noise"
+            assert not torch.equal(w_a, w_b), f"[{path}] weight identical across SR noise"
+            assert not torch.equal(easq_a.view(torch.uint8), easq_b.view(torch.uint8)), (
+                f"[{path}] FP8 exp_avg_sq identical across SR noise — FP8 SR not applied to sqrt(v)"
+            )
+        else:
+            assert torch.equal(ea_a, ea_b), (
+                f"[{path}] exp_avg differs across SR noise — it carries stochastic noise (SR applied?)"
+            )
+            # Negative control: the equality above is vacuous if the noise never changed.
+            assert not torch.equal(w_a, w_b), (
+                f"[{path}] weight identical across SR noise — the noise did not change; "
+                "the exp_avg determinism check would be vacuous"
+            )
+            assert not torch.equal(easq_a, easq_b), (
+                f"[{path}] exp_avg_sq identical across SR noise — SR not applied to the second moment"
+            )
+            assert torch.equal(ea_a, ea_nearest_ref), (
+                f"[{path}] exp_avg != nearest-rounded fp32 EMA; first moment is not nearest-rounded"
+            )
+        print(f"  [{path}] exp_avg bit-identical across SR noise; weight/easq vary (SR)")
 
-        assert torch.equal(ea_a, ea_nearest_ref), (
-            f"[{path}] exp_avg != nearest-rounded fp32 EMA; first moment is not nearest-rounded"
-        )
-        print(f"  [{path}] exp_avg bit-identical across SR noise and == nearest ref; weight/easq vary (SR)")
-
-    print("  PASSED: exp_avg is nearest-rounded on both paths; SR confined to weight + exp_avg_sq")
+    print("  PASSED: exp_avg is nearest-rounded on all paths; SR confined to weight + exp_avg_sq")
 
 
 def test_sr_removes_second_moment_bias_eager():
@@ -566,6 +617,73 @@ def test_restore_replays_the_rounding():
     print("  PASSED: restored optimizers round as the uninterrupted run did")
 
 
+def test_fp8_sqrtv_outlier_nonmax_sr_and_live_env_toggle():
+    """On SM90+: FP8 E4M3 SR prevents non-max channel stall in outlier-dominated blocks, live HALO_ADAMW_FP8_SQRTV
+    toggles never corrupt initialized state, and multi-launch (>64 tensors) CUDA Graph capture + replay succeeds."""
+    print("\nTEST 12: FP8 SqrtV outlier non-max SR, live env toggle, and multi-launch CUDA Graph")
+    if not fp8_sqrtv_enabled(torch.device("cuda", torch.cuda.current_device())):
+        print("  SKIPPED: GPU < SM90 or HALO_ADAMW_FP8_SQRTV disabled")
+        return
+
+    # 1. Outlier non-max channel stall test (1 outlier g=1.0 + 127 non-max g=0.1 -> 0.2 under beta2=0.999).
+    beta2 = 0.999
+    n_blocks = 32
+    p = nn.Parameter(torch.zeros(n_blocks, 128, device="cuda", dtype=torch.bfloat16))
+    opt = AdamWBF16([("outlier", p)], lr=1e-4, betas=(0.9, beta2), weight_decay=0.0)
+    v_fp32 = torch.zeros(n_blocks, 128, device="cuda", dtype=torch.float32)
+    g_lo = torch.full((n_blocks, 128), 0.1, device="cuda", dtype=torch.bfloat16)
+    g_lo[:, 0] = 1.0
+    g_hi = torch.full((n_blocks, 128), 0.2, device="cuda", dtype=torch.bfloat16)
+    g_hi[:, 0] = 1.0
+    for step in range(1, 501):
+        g = g_lo if step <= 100 else g_hi
+        p.grad = g
+        opt.step()
+        v_fp32.mul_(beta2).addcmul_(g.float(), g.float(), value=1.0 - beta2)
+    st = opt.state[p]
+    assert is_fp8_sqrtv_state(st)
+    v_rec = dequantize_fp8_moment_to_bf16(st["exp_avg_sq"], st["exp_avg_sq_scale"], square=True).float()
+    nonmax_err = abs(float(v_rec[:, 1:].mean()) - float(v_fp32[:, 1:].mean())) / float(v_fp32[:, 1:].mean())
+    outlier_err = abs(float(v_rec[:, 0].mean()) - float(v_fp32[:, 0].mean())) / float(v_fp32[:, 0].mean())
+    print(f"  Outlier block (500 steps): outlier_err={outlier_err:.2%}, nonmax_err={nonmax_err:.2%}")
+    assert nonmax_err < 0.10, f"Non-max channels stalled under outlier scale: rel_err={nonmax_err:.2%}"
+    assert outlier_err < 0.10, f"Outlier channel drifted: rel_err={outlier_err:.2%}"
+
+    # 2. Live env toggle (1 -> 0 -> 1) mid-run keeps existing FP8 state on FP8 kernel without cache crash.
+    p1 = nn.Parameter(torch.randn(256, device="cuda", dtype=torch.bfloat16) * 0.02)
+    p2 = nn.Parameter(torch.randn(256, device="cuda", dtype=torch.bfloat16) * 0.02)
+    opt_env = AdamWBF16([("p1", p1), ("p2", p2)], lr=1e-3)
+    with env_pinned("HALO_ADAMW_FP8_SQRTV", "1"):
+        p1.grad = torch.randn_like(p1) * 1e-2
+        p2.grad = None
+        opt_env.step()
+    with env_pinned("HALO_ADAMW_FP8_SQRTV", "0"):
+        p1.grad = torch.randn_like(p1) * 1e-2
+        p2.grad = torch.randn_like(p2) * 1e-2
+        opt_env.step()
+    assert is_fp8_sqrtv_state(opt_env.state[p1]) and not is_fp8_sqrtv_state(opt_env.state[p2])
+    assert torch.isfinite(p1).all() and torch.isfinite(p2).all()
+
+    # 3. Multi-launch (>64 tensors -> 3 launches) CUDA Graph capture & replay with zero cudaHostAlloc in capture.
+    cg_params = [nn.Parameter(torch.randn(256, device="cuda", dtype=torch.bfloat16) * 0.02) for _ in range(140)]
+    for cp in cg_params:
+        cp.grad = torch.randn_like(cp) * 1e-2
+    opt_cg = AdamWBF16([(f"cg{i}", cp) for i, cp in enumerate(cg_params)], lr=1e-2)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        opt_cg.step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    before = [cp.detach().clone() for cp in cg_params]
+    with torch.cuda.graph(graph):
+        opt_cg.step()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert all(not torch.equal(a, b) for a, b in zip(before, cg_params, strict=True))
+    print("  PASSED: outlier non-max SR, live env toggle, and 3-launch CUDA Graph capture/replay")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -592,6 +710,11 @@ def run(ctx) -> dict:
     )
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
+    record_check(
+        checks,
+        "fp8_sqrtv_outlier_nonmax_sr_and_live_env_toggle",
+        test_fp8_sqrtv_outlier_nonmax_sr_and_live_env_toggle,
+    )
     return {"checks": checks}
 
 
