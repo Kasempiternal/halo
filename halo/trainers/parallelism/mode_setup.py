@@ -21,7 +21,7 @@ from halo.model_loading.dtype import has_packed_quantized_params, resolve_traini
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
 from halo.runtime.collectives import nccl_safe_broadcast
-from halo.runtime.consensus import reject_across_ranks
+from halo.runtime.consensus import rank_consensus, reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import (
     reject_cp_trainer_args,
@@ -204,6 +204,37 @@ class ModeSetupMixin:
             reshard_after_forward=config.fsdp_reshard_after_forward,
         )
 
+    def _can_fit_ep_replicated_non_expert(self, top_model: nn.Module, expert_ids: set[int]) -> bool:
+        """COLLECTIVE over ``dp_scope_group``: fall back cleanly to FSDP2 on low-VRAM GPUs or huge hidden test points."""
+        local_ok = torch.cuda.is_available()
+        if local_ok:
+            try:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(torch.cuda.current_device())
+                non_expert_bytes = sum(
+                    p.numel() * p.element_size()
+                    for p in top_model.parameters()
+                    if p.requires_grad and id(p) not in expert_ids
+                )
+                bs = max(1, int(getattr(self.args, "per_device_train_batch_size", 1) or 1))
+                seq = int(
+                    getattr(self.args, "max_completion_length", 0)
+                    or getattr(self.args, "max_length", 0)
+                    or getattr(self.args, "max_seq_length", 0)
+                    or 0
+                )
+                prompt = int(getattr(self.args, "max_prompt_length", 0) or 0)
+                max_tokens_est = bs * (seq + prompt) if seq > 0 else 0
+                # Replicated non-experts hold weight + grad + 2 bf16 moments (~4x param bytes); keep >= 18 GiB margin
+                # for activations/DeepEP and fall back to FSDP2 if worst-case unpacked tokens exceed 131,072.
+                needed_bytes = 4 * non_expert_bytes + (18 << 30)
+                local_ok = (total_bytes >= (64 << 30)) and (free_bytes + non_expert_bytes >= needed_bytes) and (
+                    max_tokens_est <= 131072
+                )
+            except Exception:
+                local_ok = False
+        group = self._ep_config.dp_scope_group if self._ep_config is not None else None
+        return rank_consensus(local_ok, group=group).all_ok
+
     def _apply_ep_fsdp2(self) -> None:
         """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded."""
         config = self.parallelism_config
@@ -211,7 +242,7 @@ class ModeSetupMixin:
         if config.stage_world_size <= 1:
             return
         if (
-            env_flag("HALO_EP_REPLICATED_NON_EXPERT", False)
+            env_flag("HALO_EP_REPLICATED_NON_EXPERT", True)
             and self._ep_config is not None
             and not config.is_tp_mode
             and not config.is_cp_mode
@@ -220,23 +251,30 @@ class ModeSetupMixin:
             and not config.experts_fsdp_managed
         ):
             top_model = self._top_level_model()
-            detached = detach_ep_layer_grad_hooks(top_model)
-            sync_mgr = EPReplicatedGradSync(
-                top_model,
-                expert_param_ids=self._get_sharded_expert_param_ids(),
-                group=self._ep_config.dp_scope_group,
-                fp32_reduce=config.fsdp_reduces_in_fp32,
-                bucket_mb=env_positive_float("HALO_EP_REPLICATED_BUCKET_MB", 256.0),
-            )
-            self._fsdp_wrapped = False
-            self._ep_replicated_sync = sync_mgr
+            expert_ids = self._get_sharded_expert_param_ids()
+            if self._can_fit_ep_replicated_non_expert(top_model, expert_ids):
+                detached = detach_ep_layer_grad_hooks(top_model)
+                sync_mgr = EPReplicatedGradSync(
+                    top_model,
+                    expert_param_ids=expert_ids,
+                    group=self._ep_config.dp_scope_group,
+                    fp32_reduce=config.fsdp_reduces_in_fp32,
+                    bucket_mb=env_positive_float("HALO_EP_REPLICATED_BUCKET_MB", 256.0),
+                )
+                self._fsdp_wrapped = False
+                self._ep_replicated_sync = sync_mgr
+                if is_global_main_process():
+                    logger.info(
+                        f"✓ EPReplicatedGradSync installed for 1D EP={self._ep_config.ep_group_size} "
+                        f"({len(sync_mgr.params)} replicated non-expert params across {len(sync_mgr.buckets)} buckets, "
+                        f"detached {detached} per-layer EP hooks, FSDP2 skipped)"
+                    )
+                return
+            os.environ.setdefault("HALO_FIX_EP_COALESCER", "1")
             if is_global_main_process():
                 logger.info(
-                    f"✓ EPReplicatedGradSync installed for 1D EP={self._ep_config.ep_group_size} "
-                    f"({len(sync_mgr.params)} replicated non-expert params across {len(sync_mgr.buckets)} buckets, "
-                    f"detached {detached} per-layer EP hooks, FSDP2 skipped)"
+                    "EPReplicatedGradSync VRAM/token headroom guard triggered: falling back cleanly to FSDP2 + HALO_FIX_EP_COALESCER=1"
                 )
-            return
         self._apply_ep_aware_dp_fsdp2(
             self.model,
             excluded_params=self._fsdp_excluded_params(),

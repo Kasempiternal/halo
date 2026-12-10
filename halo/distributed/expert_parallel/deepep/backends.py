@@ -144,6 +144,7 @@ class _ElasticArena(_Arena):
         arena_slot: int = 0,
         allow_hybrid_mode: bool = True,
         prefer_overlap_with_compute: bool = True,
+        use_fp8_dispatch: bool = False,
     ):
         super().__init__(group, key)
         self.padded_hidden = padded_hidden
@@ -154,6 +155,7 @@ class _ElasticArena(_Arena):
         self.arena_slot = arena_slot
         self.allow_hybrid_mode = allow_hybrid_mode
         self.prefer_overlap_with_compute = prefer_overlap_with_compute
+        self.use_fp8_dispatch = use_fp8_dispatch
         self.capacity = 0
         # A grow retires the old buffer rather than freeing it: an in-flight microbatch's backward may still name
         # it until the optimizer step's backwards are done, where the trainer frees it (free_retired_ep_buffers).
@@ -174,6 +176,7 @@ class _ElasticArena(_Arena):
         arena_slot: int = 0,
         allow_hybrid_mode: bool = True,
         prefer_overlap_with_compute: bool = True,
+        use_fp8_dispatch: bool = False,
     ) -> Self:
         key = (
             cls.__name__,
@@ -185,6 +188,7 @@ class _ElasticArena(_Arena):
             arena_slot,
             allow_hybrid_mode,
             prefer_overlap_with_compute,
+            use_fp8_dispatch,
         )
         arena = _Arena._registry.get(key) if cls.is_shared() else None
         if not isinstance(arena, cls):
@@ -199,6 +203,7 @@ class _ElasticArena(_Arena):
                 arena_slot=arena_slot,
                 allow_hybrid_mode=allow_hybrid_mode,
                 prefer_overlap_with_compute=prefer_overlap_with_compute,
+                use_fp8_dispatch=use_fp8_dispatch,
             )
             _Arena._registry[arena.key] = arena
         arena._users += 1
@@ -222,6 +227,7 @@ class _ElasticArena(_Arena):
             num_max_tokens_per_rank=needed,
             hidden=self.padded_hidden,
             num_topk=self.num_topk,
+            use_fp8_dispatch=self.use_fp8_dispatch,
             deterministic=self.deterministic,
             allow_hybrid_mode=self.allow_hybrid_mode,
             prefer_overlap_with_compute=self.prefer_overlap_with_compute,
@@ -275,7 +281,7 @@ def _configure_deepep_env(spans_domains: bool) -> None:
     if _deepep_env_configured:
         return
     _deepep_env_configured = True
-    if env_flag("HALO_DEEPEP_AVOID_RECORD_STREAM", False):
+    if env_flag("HALO_DEEPEP_AVOID_RECORD_STREAM", True):
         os.environ.setdefault("EP_AVOID_RECORD_STREAM", "1")
     if not os.environ.get("EP_DISABLE_GIN", "").strip():
         os.environ["EP_DISABLE_GIN"] = "0" if spans_domains else "1"
@@ -369,8 +375,9 @@ class _ElasticBackend(DeepEPBackend):
         needed = self._resolve_capacity(num_tokens, num_topk)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
 
-        allow_hybrid = not (not d.spans_domains and env_flag("HALO_DEEPEP_INTRNODE_NO_HYBRID", False))
+        allow_hybrid = not (not d.spans_domains and env_flag("HALO_DEEPEP_INTRNODE_NO_HYBRID", True))
         prefer_overlap = env_flag("HALO_DEEPEP_PREFER_OVERLAP", True)
+        use_fp8 = False
 
         arena = self._arena_for_slot(slot)
         prev_topk = self._num_topk if slot == 0 else self._slot_num_topk.get(slot, 0)
@@ -380,6 +387,7 @@ class _ElasticBackend(DeepEPBackend):
             arena.deterministic != deterministic
             or arena.allow_hybrid_mode != allow_hybrid
             or arena.prefer_overlap_with_compute != prefer_overlap
+            or arena.use_fp8_dispatch != use_fp8
         )
         new_kind = num_topk != prev_topk or mode_changed
         if arena is not None and arena.buffer is not None and needed <= arena.capacity and not new_kind:
@@ -402,6 +410,7 @@ class _ElasticBackend(DeepEPBackend):
                 arena_slot=slot,
                 allow_hybrid_mode=allow_hybrid,
                 prefer_overlap_with_compute=prefer_overlap,
+                use_fp8_dispatch=use_fp8,
             )
             self._slot_arenas[slot] = arena
             if slot == 0:
@@ -409,7 +418,16 @@ class _ElasticBackend(DeepEPBackend):
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
         if needed > arena.capacity:
-            target = arena_capacity(needed, spans_domains=d.spans_domains)
+            static_cap = env_non_negative_int("HALO_DEEPEP_STATIC_CAP", 8192)
+            if (
+                static_cap > 0
+                and not d.spans_domains
+                and needed <= ep_dispatch_capacity(static_cap)
+                and env_flag("HALO_DEEPEP_EXACT_STATIC_CAP", True)
+            ):
+                target = needed
+            else:
+                target = arena_capacity(needed, spans_domains=d.spans_domains)
         built = arena.ensure(target)
         sms = self._resolve_num_sms(num_topk, buf=arena.buffer)
         self._slot_num_topk[slot] = num_topk
@@ -439,15 +457,17 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        static_cap = env_non_negative_int("HALO_DEEPEP_STATIC_CAP", 0)
-        if static_cap > 0 and num_tokens <= static_cap and not d.spans_domains:
-            needed = ep_dispatch_capacity(static_cap)
-            if EP_CAPACITY_DEDUP:
-                capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
-            return needed
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        try:
+            free_mib = torch.cuda.mem_get_info()[0] >> 20
+        except Exception:
+            free_mib = 0
+        cap = torch.tensor([num_tokens, -int(free_mib)], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        max_tok, neg_min_free_mib = cap.tolist()
+        needed = ep_dispatch_capacity(int(max_tok))
+        static_cap = env_non_negative_int("HALO_DEEPEP_STATIC_CAP", 8192)
+        if static_cap > 0 and not d.spans_domains and (-int(neg_min_free_mib)) >= 10240:
+            needed = max(needed, ep_dispatch_capacity(static_cap))
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
@@ -519,84 +539,8 @@ class _ElasticBackend(DeepEPBackend):
     def dispatch_forward(self, x, topk_idx, topk_weights, *, slot: int = 0):
         arena = self._arena_for_slot(slot)
         num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
+        x_wire = self._pad_wire_input(x)
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer_for_slot(slot).dispatch(
-            self._pad_wire_input(x),
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            num_experts=self._d.num_experts,
-            num_max_tokens_per_rank=arena.capacity,
-            num_sms=num_sms,
-            num_qps=DEEPEP_NUM_QPS,
-        )
-        recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice_wire_output(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
-
-    # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
-    # recomputes the QP count, so without it the knob would cover only the dispatch half.
-
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, *, slot: int = 0):
-        grad_x, grad_w, _ = self.buffer_for_slot(slot).combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
-        )
-        return self._slice(grad_x), grad_w
-
-    def combine_forward(self, x, topk_weights, handle, *, bias=None, slot: int = 0):
-        x_wire = self._pad(x)
-        use_bias = bias is not None and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
-        kwargs = {"handle": handle, "topk_weights": topk_weights, "num_qps": DEEPEP_NUM_QPS}
-        if use_bias:
-            kwargs["bias"] = self._pad_bias(bias)
-        combined_x, _, _ = self.buffer_for_slot(slot).combine(x_wire, **kwargs)
-        out = self._slice(combined_x)
-        if bias is not None and not use_bias:
-            out = self._add_eager_bias(out, bias)
-        return out
-
-    def combine_backward(self, grad_combined_x, handle, *, slot: int = 0):
-        # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
-        grad_x, _, _, _, _ = self.buffer_for_slot(slot).dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=num_sms, num_qps=DEEPEP_NUM_QPS
-        )
-        return self._slice(grad_x)
-
-    def dispatch_async(
-        self,
-        x,
-        topk_idx,
-        topk_weights,
-        *,
-        slot: int = 0,
-        do_cpu_sync: bool = False,
-        do_expand: bool = False,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-        already_padded: bool = False,
-    ):
-        arena = self._arena_for_slot(slot)
-        buf = self.buffer_for_slot(slot)
-        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
-        x_wire = x if already_padded else self._pad_wire_input(x)
-        # Capture AFTER padding when caller didn't pre-pad before capturing previous_event.
-        if async_with_compute_stream:
-            if previous_event is None or not already_padded:
-                previous_event = buf.capture()
-            allocate_on_comm_stream = True
-            comm_stream = buf.get_comm_stream()
-            if isinstance(x_wire, tuple):
-                for t in x_wire:
-                    if t is not None and t.is_cuda:
-                        t.record_stream(comm_stream)
-            elif x_wire.is_cuda:
-                x_wire.record_stream(comm_stream)
-            if topk_idx is not None and topk_idx.is_cuda:
-                topk_idx.record_stream(comm_stream)
-            if topk_weights is not None and topk_weights.is_cuda:
-                topk_weights.record_stream(comm_stream)
-        elif previous_event is not None:
-            allocate_on_comm_stream = True
-        recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap = buf.dispatch(
             x_wire,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
@@ -604,120 +548,44 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=arena.capacity,
             num_sms=num_sms,
             num_qps=DEEPEP_NUM_QPS,
-            previous_event=previous_event,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            do_cpu_sync=do_cpu_sync,
-            do_expand=do_expand,
+            do_cpu_sync=True,
         )
-        return self._slice_wire_output(recv_x), recv_topk_idx, recv_topk_weights, handle, event_overlap
+        handle._halo_arena_slot = slot
+        recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+        recv_out = self._slice_wire_output(recv_x)
+        return recv_out, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
-    def combine_async(
-        self,
-        x,
-        topk_weights,
-        handle,
-        *,
-        slot: int = 0,
-        bias=None,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        buf = self.buffer_for_slot(slot)
+    # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
+    # recomputes the QP count, so without it the knob would cover only the dispatch half.
+
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, *, slot: int = 0):
+        eff_slot = getattr(handle, "_halo_arena_slot", slot)
+        grad_x, grad_w, _ = self.buffer_for_slot(eff_slot).combine(
+            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+        )
+        return self._slice(grad_x), grad_w
+
+    def combine_forward(self, x, topk_weights, handle, *, bias=None, slot: int = 0):
+        eff_slot = getattr(handle, "_halo_arena_slot", slot)
         x_wire = self._pad(x)
-        bias_wire = self._pad_bias(bias) if bias is not None else None
-        if async_with_compute_stream:
-            previous_event = buf.capture()
-            allocate_on_comm_stream = True
-            comm_stream = buf.get_comm_stream()
-            if x_wire.is_cuda:
-                x_wire.record_stream(comm_stream)
-            if topk_weights is not None and topk_weights.is_cuda:
-                topk_weights.record_stream(comm_stream)
-            if bias_wire is not None:
-                for b in (bias_wire if isinstance(bias_wire, tuple) else (bias_wire,)):
-                    if b is not None and b.is_cuda:
-                        b.record_stream(comm_stream)
-        elif previous_event is not None:
-            allocate_on_comm_stream = True
-        kwargs = {
-            "handle": handle,
-            "topk_weights": topk_weights,
-            "num_qps": DEEPEP_NUM_QPS,
-            "previous_event": previous_event,
-            "async_with_compute_stream": async_with_compute_stream,
-            "allocate_on_comm_stream": allocate_on_comm_stream,
-        }
-        if bias_wire is not None:
-            kwargs["bias"] = bias_wire
-        combined_x, _, event_overlap = buf.combine(x_wire, **kwargs)
-        return self._slice(combined_x), event_overlap
+        use_bias = bias is not None and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
+        kwargs = {"handle": handle, "topk_weights": topk_weights, "num_qps": DEEPEP_NUM_QPS}
+        if use_bias:
+            kwargs["bias"] = self._pad_bias(bias)
+        combined_x, _, _ = self.buffer_for_slot(eff_slot).combine(x_wire, **kwargs)
+        out = self._slice(combined_x)
+        if bias is not None and not use_bias:
+            out = self._add_eager_bias(out, bias)
+        return out
 
-    def combine_backward_async(
-        self,
-        grad_combined_x,
-        handle,
-        *,
-        slot: int = 0,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        buf = self.buffer_for_slot(slot)
-        gx_wire = self._pad(grad_combined_x)
-        if async_with_compute_stream:
-            previous_event = buf.capture()
-            allocate_on_comm_stream = True
-            if gx_wire.is_cuda:
-                gx_wire.record_stream(buf.get_comm_stream())
-        elif previous_event is not None:
-            allocate_on_comm_stream = True
-        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
-        grad_x, _, _, _, event_overlap = buf.dispatch(
-            gx_wire,
-            handle=handle,
-            num_sms=num_sms,
-            num_qps=DEEPEP_NUM_QPS,
-            previous_event=previous_event,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+    def combine_backward(self, grad_combined_x, handle, *, slot: int = 0):
+        # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
+        eff_slot = getattr(handle, "_halo_arena_slot", slot)
+        num_sms = self._slot_num_sms.get(eff_slot, self._resolved_num_sms)
+        grad_x, _, _, _, _ = self.buffer_for_slot(eff_slot).dispatch(
+            self._pad(grad_combined_x), handle=handle, num_sms=num_sms, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x), event_overlap
-
-    def dispatch_backward_async(
-        self,
-        grad_recv_x,
-        grad_recv_topk_weights,
-        handle,
-        *,
-        slot: int = 0,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        buf = self.buffer_for_slot(slot)
-        gx_wire = self._pad(grad_recv_x)
-        if async_with_compute_stream:
-            previous_event = buf.capture()
-            allocate_on_comm_stream = True
-            comm_stream = buf.get_comm_stream()
-            if gx_wire.is_cuda:
-                gx_wire.record_stream(comm_stream)
-            if grad_recv_topk_weights is not None and grad_recv_topk_weights.is_cuda:
-                grad_recv_topk_weights.record_stream(comm_stream)
-        elif previous_event is not None:
-            allocate_on_comm_stream = True
-        grad_x, grad_w, event_overlap = buf.combine(
-            gx_wire,
-            handle=handle,
-            topk_weights=grad_recv_topk_weights,
-            num_qps=DEEPEP_NUM_QPS,
-            previous_event=previous_event,
-            async_with_compute_stream=async_with_compute_stream,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-        )
-        return self._slice(grad_x), grad_w, event_overlap
+        return self._slice(grad_x)
 
     def destroy(self, *, free_buffer: bool) -> None:
         arenas = list(self._slot_arenas.values())

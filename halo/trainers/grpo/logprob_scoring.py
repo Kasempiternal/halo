@@ -464,7 +464,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
         backbone = self._resolved_hidden_backbone(unwrapped_model)
-        if env_flag("HALO_NEMOTRON_PRUNE_L51", False):
+        if env_flag("HALO_NEMOTRON_PRUNE_L51", True):
             last_mixer_idx = can_prune_nemotron_tail(unwrapped_model)
             if last_mixer_idx is not None:
                 return nemotron_packed_forward_pruned(backbone, rows, last_mixer_idx)

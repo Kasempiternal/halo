@@ -4,8 +4,8 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 import weakref
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -122,7 +122,7 @@ class GradientClippingMixin:
             replicated_sync = getattr(self, "_ep_replicated_sync", None)
             if replicated_sync is not None:
                 replicated_sync.finish_step()
-            elif env_flag("HALO_FIX_EP_COALESCER", False):
+            elif env_flag("HALO_FIX_EP_COALESCER", True):
                 drain_all_ep_router_reduces()
             self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
@@ -181,7 +181,7 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
-        if env_flag("HALO_FAST_GRAD_NORM_CACHE", False):
+        if env_flag("HALO_FAST_GRAD_NORM_CACHE", True):
             first_p = params[0] if params else None
             last_p = params[-1] if params else None
             total_opt_params = sum(len(group["params"]) for group in optimizer.param_groups)
@@ -287,8 +287,8 @@ class GradientClippingMixin:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
         bucket_names = ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        if env_flag("HALO_FAST_GRAD_NORM_CACHE", False):
-            top_model = self._top_level_model()
+        if env_flag("HALO_FAST_GRAD_NORM_CACHE", True):
+            top_model = self._top_level_model() if hasattr(self, "_top_level_model") else self
             fsdp_wrapped = bool(getattr(self, "_fsdp_wrapped", False))
             cache_key = (id(top_model), len(params), fsdp_wrapped)
             first_p = params[0] if params else None

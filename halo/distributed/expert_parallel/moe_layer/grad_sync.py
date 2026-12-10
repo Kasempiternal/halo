@@ -4,10 +4,10 @@ sweep, which every rank enters."""
 
 from __future__ import annotations
 
+import weakref
 from collections import defaultdict
 from collections.abc import Callable
 from typing import NamedTuple
-import weakref
 
 import torch
 import torch.distributed as dist
@@ -24,7 +24,7 @@ _MAX_INFLIGHT_REDUCES_FIXED = 4
 
 
 def _max_inflight_reduces() -> int:
-    return _MAX_INFLIGHT_REDUCES_FIXED if env_flag("HALO_FIX_EP_COALESCER", False) else _MAX_INFLIGHT_REDUCES
+    return _MAX_INFLIGHT_REDUCES_FIXED if env_flag("HALO_FIX_EP_COALESCER", True) else _MAX_INFLIGHT_REDUCES
 
 
 class _PendingReduce(NamedTuple):
@@ -116,7 +116,7 @@ class _LayerGradCoalescer:
         if idx in self._ready:
             self.flush_remaining(inflight)
         self._ready[idx] = param.grad
-        if env_flag("HALO_FIX_EP_COALESCER", False):
+        if env_flag("HALO_FIX_EP_COALESCER", True):
             # Under reentrant checkpointing, queue_callback attaches to each layer's nested GraphTask and drains
             # per layer; instead launch full buckets asynchronously and flush/wait once via drain_all_ep_router_reduces().
             if torch._C._current_graph_task_id() == -1:

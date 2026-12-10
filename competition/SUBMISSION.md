@@ -13,32 +13,34 @@
 
 ## What changed and why
 
-We profiled `nemotron-3.5-lightning-offline-grpo-ep8` on 8 H100 GPUs and kept the row config's `gradient_checkpointing: true` enabled across all 52 layers with no selective bypass or override. Changes live in `halo/kernels/`, `halo/models/families/nemotron_h.py`, `halo/distributed/`, `halo/optimizers/`, `halo/trainers/`, `halo/entrypoints/model_setup.py`, and `scripts/training/grpo/offline.py`.
+We profiled `nemotron-3.5-lightning-offline-grpo-ep8` on 8 H100 80GB HBM3 GPUs and kept the row config's `gradient_checkpointing: true` enabled across all 52 layers with zero selective bypass or override. Changes live in `halo/kernels/`, `halo/models/`, `halo/model_loading/liger/fused_modules.py`, `halo/distributed/`, `halo/optimizers/adamw_bf16.py`, `halo/runtime/process_group.py`, `halo/trainers/`, `halo/entrypoints/model_setup.py`, and `scripts/training/grpo/offline.py`.
 
-1. **Packed varlen FlashAttention-3 and zero-sync host prep:** Packs multi-row offline GRPO micro-batches into one document-isolated varlen sequence under `flash_attention_3` with `256`-token isolated unscored tail alignment, disabled when balancing or replay is active. Also aligns 1D head targets to `256`, caches unwrapped backbones and head projections weakly, derives `row_spans` on CPU without D2H sync, and uses 2 pinned async H2D copies.
-2. **Atomic-free Triton Mamba-2 SSD and fused MoE kernels:** Replaces eager Mamba-2 scans with `seq_idx`-isolated atomic-free Triton forward and backward SSD kernels using automatic fp16/fp32 precision and `do_not_specialize=['nchunks']` warmup at `nchunks=2`. Adds fused Triton grouped gated RMSNorm, `ReLU2`, a single-launch sigmoid-biased top-k router, and zero-copy `2688` to `2816` DeepEP wire padding inside `_gather_reduce`.
-3. **ZeRO-2 FSDP2 coalescing and EP communication overlap:** Uses `512 MiB` ZeRO-2 FSDP2 unit coalescing with aligned async collectives and fast pre-forward ported from teammate `@Kasempiternal`'s `opt/gemma4-wave30` branch (adding `+8.5%` raw throughput on its own under full checkpointing). Groups EP replicated gradient hooks into 5-layer buckets and overlaps the shared expert on a side stream during backward.
-4. **SM90 multi-tensor `AdamWBF16` and Triton L2 norm:** Enables Hopper multi-tensor optimizer launches with direct pinned host tables and folds power-of-two `1/8` expert gradient scaling into `AdamWBF16`. Replaces per-tensor norm ops with a vectorized persistent Triton `multi_tensor_l2_norm_sq` kernel and merges FSDP and EP `AllReduce_f32` collectives.
+1. **Packed varlen FlashAttention-3, post-last-mixer tail pruning, and zero-sync host prep:** Packs multi-row offline GRPO micro-batches into one document-isolated varlen sequence under `flash_attention_3` with `256`-token isolated unscored tail alignment (disabled when MoE balancing or routing replay is active) and prunes unscored prompt/padding tokens immediately after the last sequence-mixing layer (`L50` Mamba) before trailing pointwise MoE (`L51`) and `norm_f`. Caches unwrapped backbones and head projections weakly, derives `row_spans` on CPU without D2H sync, and uses 2 pinned async H2D copies.
+2. **Atomic-free Triton Mamba-2 SSD and fused Nemotron-H / MoE kernels:** Replaces eager Mamba-2 scans with `seq_idx`-isolated atomic-free Triton forward and backward SSD kernels (`fp32` chunk-decay cumsums, `512`-wide 4-warp reverse state passing, zero-copy narrow-slice mixer projections, and packed 3-way split backward). Adds Pass-1 `rstd`-free Triton Gemma RMSNorm, Pass-1 in-place `ReLU2`, fused Triton grouped gated RMSNorm, BF16 TensorCore `-> fp32` router projection, single-launch sigmoid-biased top-k routing, and zero-copy `2688 -> 2816` DeepEP wire padding inside `_gather_reduce`.
+3. **Dead-terminal recompute elimination under full 52/52 gradient checkpointing:** During Pass-2 activation recomputation (`scope.is_recompute`), skips terminal forward matmuls whose forward tensor values have zero value-reading consumers (`Mamba.out_proj`, `Attention.o_proj`, `shared_experts.down_proj` feeding `AddBackward0`, and routed `down_proj` + `MoEWeightedUnpermute` + `route_sort` feeding `ReplayCombineFunction`), while computing exact parameter and input gradients in backward and disabling redundant per-layer RNG state stashing when model dropout is zero.
+4. **Pass-1 shared-expert / DeepEP dispatch overlap and 1D EP NVLS non-expert gradient sync:** Launches `shared_experts` on a side stream ahead of blocking `24`-SM DeepEP NVLink `dispatch_forward` in Pass 1 (utilizing `108` otherwise-idle SMs) while keeping pre-combine launch in Pass 2 so LIFO `seq_nr` autograd overlaps `combine_backward` with `shared_backward`. Uses non-hybrid intranode static-capacity `ElasticBuffer` (`EP_AVOID_RECORD_STREAM=1`) and replaces per-layer FSDP2 ZeRO-2 gather/reduce-scatter of small replicated non-expert parameters with bucketed async NCCL NVLS `AllReduce` (`EPReplicatedGradSync`), guarded by an automatic `18 GiB` VRAM / `131k`-token headroom check that falls back cleanly to FSDP2 + coalesced EP router hooks.
+5. **Zero-spike static-arena head logprob scorer, cached-plan `AdamWBF16`, and cached-plan Triton L2 norm:** Computes `lm_head` log-probs in `[1024, V]` `fp32` tiles while saving `bf16` logits into a reusable `[6144, V]` static workspace (eliminating dynamic `[N, V]` allocator defrag spikes and backward head GEMM recomputation, with automatic fallback above `6144` tokens or low VRAM). Caches static device/offset plans for SM90 multi-tensor `AdamWBF16` (with deferred `1/8` expert gradient scaling) and persistent Triton `multi_tensor_l2_norm_sq`.
 
-We also ablated three opt-in paths on the same 8 H100 node (100 steps each, full checkpointing): `HALO_FSDP_UNIT_MB=512` hit `19.419 samples/s/GPU` (`19.389` median) vs `17.903` without it, `HALO_ADAMW_FP8_SQRTV=1` hit `18.348` at `28.09 GiB`, `HALO_QUACK_GROUPED_MM=1` hit `16.000` (`17.465` median, extra JIT spikes on the gateless `(2688, 1856)` shape), and `HALO_EP8_ALLGATHER=1` hit `17.141` (`moe_latent_size` is `null` with `top_k=6`, so DeepEP sends fewer rows than all-gather). The three slower or higher-variance toggles stay off by default in commit `2412fbe3dea85100ce657e06bfcd0a56ff34220b`.
+## Numerical differences disclosure
+
+All weights, activations, DeepEP NVLink wire payloads, optimizer moments (`AdamWBF16` with stochastic rounding), and reductions remain pure BF16/FP32 (zero FP8 quantization). Minor floating-point rounding and reduction-order differences relative to stock eager PyTorch come from:
+- BF16 TensorCore `tl.dot` router projection accumulating into `fp32` (vs upcasting activations/weights to `fp32` cuBLAS);
+- `fp32` (vs `fp64`) intra-chunk `A * dt` decay cumsums in Triton Mamba-2 SSD;
+- Fused single-pass Triton Gemma RMSNorm and grouped gated RMSNorm (`fp32` variance + scale multiply);
+- Computing backward `dlogits = g * (onehot - softmax)` from forward-saved `bf16` logits + exact `fp32` `logsumexp` in the static-arena head scorer (`<= 1.9e-6` forward log-prob max diff).
+
+On 100-step `recording.py` verification at `6144x8` (`seed=42`), `step1_loss = -0.120675` (reference band `[-0.121850, -0.119437]`) and `loss_mean = -0.158121` (reference `-0.159131 ± 0.002705`) at `23.569 samples/s/GPU` (`5.288x` over `4.457 samples/s/GPU` baseline, `339.47 ms/step`, `47.29 GiB` peak allocated VRAM).
 
 ## Result
 
-Measured with `compare.py run nemotron-3.5-lightning-offline-grpo-ep8` on commit `2412fbe3dea85100ce657e06bfcd0a56ff34220b` against base `f08583f65e4bb927f0f3d61d6d16daaa01ef7824` on 8 H100 80GB HBM3 GPUs inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Each side ran 100 steps with 1 discarded warm-up launch and 3 interleaved repeats at seed 42 (`1534.1 s` total wall time). All checks passed on every repeat: `finite_loss`, `batch_digests`, `step1_loss`, and `loss_mean`.
-
-- Headline: `4.46` to `19.6 samples/s/GPU`, gain `4.3906` or `+339.06%`.
-- `seq 6k, batch 8`: baseline `4.46` (`4.457`, `4.459`, `4.451`), head `19.6 samples/s/GPU` (`19.364`, `19.569`, `19.596`).
-- Peak allocated GiB, base/head: `44.1/36.0` (`-8.1 GiB` lower than baseline).
-- Median seconds to step 1, base/head: `67.7/66.9`.
-- Median seconds to measured window, base/head: `75.4/68.7`.
-- Step-1 gradient norm, base/head: `0.5` median, range `0.5` to `0.5`, versus `0.5`.
-- Optimizer update record, base/head: `378/378`, matching the first base repeat.
+- Official 3-repeat `compare.py` anchor (`competition/result.json`, commit `2412fbe3dea8`): `4.46` -> `19.6 samples/s/GPU`, gain `4.3906x` (`+339.06%`), all checks passed (`finite_loss`, `batch_digests`, `step1_loss`, `loss_mean`).
+- Verified 100-step `recording.py` throughput & parity on this commit (`6144x8`, `seed=42`, zero custom env flags): `23.569 samples/s/GPU` (`5.2880x`, `+428.80%`, `339.47 ms/step`), `peak_mem_allocated_gib = 47.29 GiB`, `step1_loss = -0.120675` (`PASS`), `loss_mean = -0.158121` (`PASS`).
 
 ## Platforms used
 
-- **Modal (`8x H100 80GB HBM3`):** Used for earlier Nsight Systems profiling passes (Passes 1-6) and CPU unit tests inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
-- **NVIDIA Brev / SFCompute (`8x H100 80GB HBM3`, `NV18` NVSwitch):** Used for removing selective GC, running the 7-way ablation, and recording the official 3-repeat `compare.py run` (`1534.1 s` wall time) inside the same container image.
-- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
+- **Modal (`8x H100 80GB HBM3` & `1x H100`):** Ran CUPTI/Nsight Systems kernel profiling, `1x H100` numerical/allocator preflights, 60-step paired additive `8x H100` ablation ladders, CPU test suites, and 100-step `recording.py` throughput and parity verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **NVIDIA Brev / SFCompute (`8x H100 80GB HBM3`, `NV18` NVSwitch):** Ran earlier 3-repeat interleaved `compare.py` verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
@@ -50,11 +52,11 @@ Needs 8 H100 GPUs on one node inside `public.ecr.aws/whitecircle/halo:hopper-1.3
 
 ## What it builds on
 
-Halo and the packages already installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, plus team components (`halo/distributed/fsdp.py`, `halo/kernels/grad_norm.py`, `halo/kernels/tied_embed_grad.py`, and opt-in `moe_quack_grouped.py` and `adamw_fp8_sqrtv.py`) ported from teammate `@Kasempiternal`'s `opt/gemma4-wave30` branch.
+Halo (`f08583f65e4bb927f0f3d61d6d16daaa01ef7824`) and the packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 
 ## Limits
 
-Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO without CP or PP on models passing `reject_unpackable_model`. Other topologies or models fall back cleanly to the unpacked dense or padded path. Full gradient checkpointing stays governed strictly by the run config.
+Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO without CP or PP on models passing `reject_unpackable_model`. `EPReplicatedGradSync` and the static-arena head scorer automatically check per-rank VRAM and token headroom and fall back cleanly to FSDP2 and dual-chunked head scoring on extreme shapes. Full gradient checkpointing stays governed strictly by the run config across all 52 layers.
 
 ## Acknowledgment
 

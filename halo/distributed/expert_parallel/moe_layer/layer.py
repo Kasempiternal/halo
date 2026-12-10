@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -31,6 +32,33 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+_RECOMPUTE_ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _recompute_zero_like(a: torch.Tensor) -> torch.Tensor:
+    key = (a.device, a.dtype)
+    z = _RECOMPUTE_ZERO_SCALARS.get(key)
+    if z is None:
+        if a.is_cuda:
+            with torch.cuda.stream(torch.cuda.default_stream(a.device)):
+                z = torch.zeros((1,), device=a.device, dtype=a.dtype)
+            torch.cuda.current_stream(a.device).wait_stream(torch.cuda.default_stream(a.device))
+        else:
+            z = torch.zeros((1,), device=a.device, dtype=a.dtype)
+        _RECOMPUTE_ZERO_SCALARS[key] = z
+    return z.view(*([1] * a.ndim)).expand(a.shape)
+
+
+class _RecomputeAdd2Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return _recompute_zero_like(a)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out, grad_out
 
 
 class EPMoELayerBase(
@@ -313,11 +341,18 @@ class EPMoELayerBase(
                 with torch.cuda.stream(side):
                     shared_holder.append(shared_fn())
 
+            scope = active_recompute_scope()
+            is_recompute = scope is not None and scope.is_recompute
+            before_dispatch = (not is_recompute) and env_flag("HALO_SHARED_BEFORE_DISPATCH", True)
             uses_base = (
                 type(self)._dispatch_compute_combine is EPMoELayerBase._dispatch_compute_combine
                 or self._ACCEPTS_BEFORE_COMBINE
             )
-            if uses_base:
+            if before_dispatch and uses_base:
+                routed = self._dispatch_compute_combine(
+                    flat, experts, weights, input_dtype, _before_dispatch=_launch_shared
+                ).view(*orig_shape)
+            elif uses_base:
                 routed = self._dispatch_compute_combine(
                     flat, experts, weights, input_dtype, _before_combine=_launch_shared
                 ).view(*orig_shape)
@@ -329,6 +364,13 @@ class EPMoELayerBase(
             shared = shared_holder[0]
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
+            if (
+                is_recompute
+                and scope.grad_enabled
+                and not self._forward_hooks
+                and env_flag("HALO_GC_SKIP_DEAD_TERMINAL", True)
+            ):
+                return _RecomputeAdd2Function.apply(routed, shared)
             return routed + shared
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
@@ -341,6 +383,7 @@ class EPMoELayerBase(
         weights: torch.Tensor,
         input_dtype: torch.dtype,
         *,
+        _before_dispatch: Callable[[], None] | None = None,
         _before_combine: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
@@ -362,6 +405,13 @@ class EPMoELayerBase(
             weights = SumGradAcrossGroup.apply(weights, self.expert_tp_group)
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
+
+        if _before_dispatch is not None:
+            if not self.dispatcher._noop:
+                scope_pre = active_recompute_scope()
+                if scope_pre is None or not scope_pre.is_recompute:
+                    self.dispatcher._ensure_buffer(flat.shape[0], experts.shape[1], slot=self.dispatcher.arena_slot)
+            _before_dispatch()
 
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(

@@ -269,61 +269,327 @@ def fused_rms_norm_gated(
     return _FusedRMSNormGatedFunction.apply(hidden_states, weight, gate, group_size, eps, target_dtype)
 
 
+@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_y"])
+def _rms_norm_1pass_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    n_rows,
+    stride_x,
+    stride_y,
+    eps,
+    STORE_RSTD: tl.constexpr,
+    H_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H_DIM
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H_DIM + eps)
+    if STORE_RSTD:
+        tl.store(rstd_ptr + row, rstd)
+    tl.store(y_ptr + row * stride_y + cols, (x * rstd) * w, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "stride_x", "stride_dy", "stride_dx"])
+def _rms_norm_1pass_bwd_kernel(
+    x_ptr,
+    w_ptr,
+    dy_ptr,
+    rstd_ptr,
+    dx_ptr,
+    pdw_ptr,
+    n_rows,
+    stride_x,
+    stride_dy,
+    stride_dx,
+    H_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    n_ctas = tl.num_programs(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H_DIM
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for row in range(pid, n_rows, n_ctas):
+        xv = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        dyv = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row)
+        x_hat = xv * rstd
+        dw_acc += dyv * x_hat
+        dyw = dyv * w
+        c = tl.sum(dyw * x_hat, axis=0) / H_DIM
+        dxv = rstd * (dyw - x_hat * c)
+        tl.store(dx_ptr + row * stride_dx + cols, dxv, mask=mask)
+    tl.store(pdw_ptr + pid * H_DIM + cols, dw_acc, mask=mask)
+
+
+class _FastGemmaRMSNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        orig_shape = x.shape
+        hidden = orig_shape[-1]
+        x2d = x.reshape(-1, hidden)
+        if x2d.stride(-1) != 1:
+            x2d = x2d.contiguous()
+        w = weight if weight.is_contiguous() else weight.contiguous()
+        n_rows = x2d.shape[0]
+        need_bwd = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
+        y2d = torch.empty((n_rows, hidden), device=x.device, dtype=x.dtype)
+        rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if need_bwd else y2d
+        if n_rows > 0:
+            block_h = max(16, triton.next_power_of_2(hidden))
+            nw = 4 if block_h <= 1024 else (8 if block_h <= 2048 else 16)
+            _rms_norm_1pass_fwd_kernel[(n_rows,)](
+                x2d,
+                w,
+                y2d,
+                rstd,
+                n_rows,
+                x2d.stride(0),
+                y2d.stride(0),
+                float(eps),
+                STORE_RSTD=need_bwd,
+                H_DIM=hidden,
+                BLOCK_H=block_h,
+                num_warps=nw,
+            )
+        if need_bwd:
+            ctx.orig_shape = orig_shape
+            ctx.save_for_backward(x2d, w, rstd)
+        return y2d.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x2d, w, rstd = ctx.saved_tensors
+        n_rows, hidden = x2d.shape
+        if n_rows == 0:
+            dx = torch.empty_like(x2d).view(ctx.orig_shape)
+            dw = torch.zeros_like(w) if ctx.needs_input_grad[1] else None
+            return dx, dw, None
+        dy2d = dy.reshape(n_rows, hidden)
+        if dy2d.stride(-1) != 1:
+            dy2d = dy2d.contiguous()
+        dx2d = torch.empty_like(x2d)
+        n_ctas = min(n_rows, 264)
+        pdw = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32)
+        block_h = max(16, triton.next_power_of_2(hidden))
+        nw = 4 if block_h <= 1024 else (8 if block_h <= 2048 else 16)
+        _rms_norm_1pass_bwd_kernel[(n_ctas,)](
+            x2d,
+            w,
+            dy2d,
+            rstd,
+            dx2d,
+            pdw,
+            n_rows,
+            x2d.stride(0),
+            dy2d.stride(0),
+            dx2d.stride(0),
+            H_DIM=hidden,
+            BLOCK_H=block_h,
+            num_warps=nw,
+        )
+        dw = pdw.sum(dim=0).to(w.dtype) if ctx.needs_input_grad[1] else None
+        return dx2d.view(ctx.orig_shape), dw, None
+
+
+def fast_gemma_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Single-pass Triton RMSNorm (fp32 stats + fp32 weight multiply, persistent 1-pass backward)."""
+    if not hidden_states.is_cuda or hidden_states.shape[-1] > 8192 or hidden_states.shape[-1] == 0:
+        shape = (hidden_states.shape[-1],)
+        if weight.dtype != hidden_states.dtype:
+            return F.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+        return F.rms_norm(hidden_states, shape, weight, eps)
+    return _FastGemmaRMSNormFunction.apply(hidden_states, weight, eps)
+
+
+@triton.jit(do_not_specialize=["n_rows", "s0_m", "s1_m", "s2_m"])
+def _pack_split3_kernel(
+    d0_ptr,
+    d1_ptr,
+    d2_ptr,
+    out_ptr,
+    n_rows,
+    s0_m,
+    s1_m,
+    s2_m,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    WTOT: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_W + tl.arange(0, BLOCK_W)
+    m = cols < WTOT
+    in0 = cols < W0
+    in1 = (cols >= W0) & (cols < W0 + W1)
+    in2 = m & (cols >= W0 + W1)
+    v0 = tl.load(d0_ptr + row * s0_m + cols, mask=in0, other=0.0)
+    v1 = tl.load(d1_ptr + row * s1_m + (cols - W0), mask=in1, other=0.0)
+    v2 = tl.load(d2_ptr + row * s2_m + (cols - W0 - W1), mask=in2, other=0.0)
+    val = tl.where(in0, v0, tl.where(in1, v1, v2))
+    tl.store(out_ptr + row * WTOT + cols, val, mask=m)
+
+
+def pack_split3_grads(
+    d0: torch.Tensor,
+    d1: torch.Tensor,
+    d2: torch.Tensor,
+    out_shape: tuple[int, ...],
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Single-launch coalesced 3-way trailing-dim pack replacing ``CatArrayBatchedCopy`` in Mamba-2 backward."""
+    w0, w1, w2 = d0.shape[-1], d1.shape[-1], d2.shape[-1]
+    wtot = w0 + w1 + w2
+    d0_2d = d0.reshape(-1, w0)
+    d1_2d = d1.reshape(-1, w1)
+    d2_2d = d2.reshape(-1, w2)
+    if d0_2d.stride(-1) != 1:
+        d0_2d = d0_2d.contiguous()
+    if d1_2d.stride(-1) != 1:
+        d1_2d = d1_2d.contiguous()
+    if d2_2d.stride(-1) != 1:
+        d2_2d = d2_2d.contiguous()
+    n_rows = d0_2d.shape[0]
+    out = torch.empty((n_rows, wtot), device=d0.device, dtype=out_dtype)
+    if n_rows > 0 and wtot > 0:
+        block_w = 1024
+        grid = (n_rows, triton.cdiv(wtot, block_w))
+        _pack_split3_kernel[grid](
+            d0_2d,
+            d1_2d,
+            d2_2d,
+            out,
+            n_rows,
+            d0_2d.stride(0),
+            d1_2d.stride(0),
+            d2_2d.stride(0),
+            W0=w0,
+            W1=w1,
+            WTOT=wtot,
+            BLOCK_W=block_w,
+            num_warps=4,
+        )
+    return out.view(out_shape)
+
+
 # ============================================================================================================
 # Single-pass vectorized ReLU^2 activation for Nemotron-H MoE experts and shared MLPs
 # ============================================================================================================
 
 
 @triton.jit
-def _relu2_fwd_kernel(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.maximum(x, 0.0)
-    tl.store(y_ptr + offs, r * r, mask=mask)
+def _relu2_fwd_kernel(
+    x_ptr, y_ptr, valid_rows_ptr, n_elements, width, HAS_VALID_PTR: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    limit = (tl.load(valid_rows_ptr).to(tl.int64) * width) if HAS_VALID_PTR else n_elements
+    base = pid * BLOCK
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    while base < limit:
+        offs = base + tl.arange(0, BLOCK)
+        mask = offs < limit
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store(y_ptr + offs, r * r, mask=mask)
+        base += step
 
 
 @triton.jit
-def _relu2_bwd_kernel(dy_ptr, x_ptr, dx_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
-    tl.store(dx_ptr + offs, dx, mask=mask)
+def _relu2_bwd_kernel(
+    dy_ptr, x_ptr, dx_ptr, valid_rows_ptr, n_elements, width, HAS_VALID_PTR: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    limit = (tl.load(valid_rows_ptr).to(tl.int64) * width) if HAS_VALID_PTR else n_elements
+    base = pid * BLOCK
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    while base < limit:
+        offs = base + tl.arange(0, BLOCK)
+        mask = offs < limit
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
+        tl.store(dx_ptr + offs, dx, mask=mask)
+        base += step
 
 
 class _FusedReLU2Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor):
-        x_contig = x.contiguous()
-        y = torch.empty_like(x_contig)
+    def forward(ctx, x: torch.Tensor, valid_rows_ptr: torch.Tensor | None = None, inplace: bool = False):
+        need_bwd = bool(ctx.needs_input_grad[0])
+        x_contig = x if x.is_contiguous() else x.contiguous()
+        can_inplace = inplace and (not need_bwd) and (x_contig.data_ptr() == x.data_ptr()) and (not x_contig._is_view())
+        y = x_contig if can_inplace else torch.empty_like(x_contig)
         n = x_contig.numel()
+        width = x_contig.shape[-1] if x_contig.ndim >= 1 else 1
+        has_v = valid_rows_ptr is not None
         if n > 0:
             BLOCK = 1024
-            _relu2_fwd_kernel[(triton.cdiv(n, BLOCK),)](x_contig, y, n, BLOCK=BLOCK, num_warps=4)
-        ctx.save_for_backward(x_contig)
+            n_ctas = triton.cdiv(n, BLOCK)
+            if has_v:
+                n_ctas = min(n_ctas, 4224)
+            _relu2_fwd_kernel[(n_ctas,)](
+                x_contig,
+                y,
+                valid_rows_ptr if has_v else x_contig,
+                n,
+                width,
+                HAS_VALID_PTR=has_v,
+                BLOCK=BLOCK,
+                num_warps=4,
+            )
+        if need_bwd:
+            ctx.save_for_backward(x_contig)
+            ctx.valid_rows_ptr = valid_rows_ptr
         return y
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         (x_contig,) = ctx.saved_tensors
+        valid_rows_ptr = getattr(ctx, "valid_rows_ptr", None)
+        has_v = valid_rows_ptr is not None
         dy_contig = dy.contiguous()
         dx = torch.empty_like(x_contig)
         n = x_contig.numel()
+        width = x_contig.shape[-1] if x_contig.ndim >= 1 else 1
         if n > 0:
             BLOCK = 1024
-            _relu2_bwd_kernel[(triton.cdiv(n, BLOCK),)](dy_contig, x_contig, dx, n, BLOCK=BLOCK, num_warps=4)
-        return dx
+            n_ctas = triton.cdiv(n, BLOCK)
+            if has_v:
+                n_ctas = min(n_ctas, 4224)
+            _relu2_bwd_kernel[(n_ctas,)](
+                dy_contig,
+                x_contig,
+                dx,
+                valid_rows_ptr if has_v else x_contig,
+                n,
+                width,
+                HAS_VALID_PTR=has_v,
+                BLOCK=BLOCK,
+                num_warps=4,
+            )
+        return dx, None, None
 
 
-def fused_relu2(x: torch.Tensor) -> torch.Tensor:
+def fused_relu2(
+    x: torch.Tensor,
+    *,
+    valid_rows_ptr: torch.Tensor | None = None,
+    inplace: bool = False,
+) -> torch.Tensor:
     """Single-pass ``relu(x)^2`` keeping ``x.dtype`` (safe under autocast)."""
     if not x.is_cuda:
         return torch.relu(x).square()
-    return _FusedReLU2Function.apply(x)
+    return _FusedReLU2Function.apply(x, valid_rows_ptr, inplace)
 
 
 # ============================================================================================================
@@ -624,108 +890,69 @@ def fast_bf16_to_fp32_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
         return F.linear(x.float(), weight.float())
 
 
-@triton.jit(do_not_specialize=["M_rows"])
-def _relu2_fp8_rowwise_kernel(
-    x_ptr,
-    y_ptr,
-    scale_ptr,
-    M_rows,
-    K_cols,
-    stride_xm,
-    stride_ym,
-    BLOCK_K: tl.constexpr,
+@triton.jit(do_not_specialize=["n_rows", "stride_m"])
+def _relu2_bwd_gate_grad_kernel(
+    dact_ptr,
+    z_ptr,
+    w_ptr,
+    dz_ptr,
+    gw_ptr,
+    n_rows,
+    width,
+    stride_m,
+    HAS_GW: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
-    """Single-pass ``relu(x)^2`` and dynamic per-row E4M3FN quantization in one HBM read/write."""
     row = tl.program_id(0).to(tl.int64)
-    if row >= M_rows:
+    if row >= n_rows:
         return
-    offs = tl.arange(0, BLOCK_K)
-    mask = offs < K_cols
-    x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.maximum(x, 0.0)
-    y = r * r
-    amax = tl.max(tl.where(mask, y, 0.0), axis=0)
-    scale = tl.maximum(amax / 448.0, 1e-12)
-    inv_scale = 1.0 / scale
-    q = tl.clamp(y * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(scale_ptr + row, scale)
-    tl.store(y_ptr + row * stride_ym + offs, q, mask=mask)
+    base = row * stride_m
+    dot = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for c0 in range(0, width, BLOCK_W):
+        cols = c0 + tl.arange(0, BLOCK_W)
+        m = cols < width
+        z = tl.load(z_ptr + base + cols, mask=m, other=0.0).to(tl.float32)
+        da = tl.load(dact_ptr + base + cols, mask=m, other=0.0).to(tl.float32)
+        pos = z > 0.0
+        dz = tl.where(pos, 2.0 * z * da, 0.0)
+        tl.store(dz_ptr + base + cols, dz, mask=m)
+        if HAS_GW:
+            act = tl.where(pos, z * z, 0.0)
+            dot += act * da
+    if HAS_GW:
+        w = tl.load(w_ptr + row).to(tl.float32)
+        s = tl.sum(dot, axis=0)
+        gw = tl.where(tl.abs(w) > 1e-8, s / w, 0.0)
+        tl.store(gw_ptr + row, gw)
 
 
-@triton.jit(do_not_specialize=["M_rows"])
-def _relu2_fp8_rowwise_chunked_kernel(
-    x_ptr,
-    y_ptr,
-    scale_ptr,
-    M_rows,
-    stride_xm,
-    stride_ym,
-    K_cols: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """Chunked fallback for wide rows (``K_cols > 4096``) exceeding single-block SRAM budget."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= M_rows:
-        return
-    amax = 0.0
-    for k0 in range(0, K_cols, BLOCK_K):
-        offs = k0 + tl.arange(0, BLOCK_K)
-        mask = offs < K_cols
-        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-        r = tl.maximum(x, 0.0)
-        y = r * r
-        amax = tl.maximum(amax, tl.max(tl.where(mask, y, 0.0), axis=0))
-    scale = tl.maximum(amax / 448.0, 1e-12)
-    inv_scale = 1.0 / scale
-    tl.store(scale_ptr + row, scale)
-    for k0 in range(0, K_cols, BLOCK_K):
-        offs = k0 + tl.arange(0, BLOCK_K)
-        mask = offs < K_cols
-        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-        r = tl.maximum(x, 0.0)
-        y = r * r
-        q = tl.clamp(y * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(y_ptr + row * stride_ym + offs, q, mask=mask)
-
-
-def fused_relu2_fp8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``relu(x)^2`` and dynamic per-row FP8 E4M3FN ``(y_fp8, row_scale_fp32)``."""
-    k_cols = x.shape[-1]
-    x_2d = x.reshape(-1, k_cols)
-    if x_2d.stride(-1) != 1:
-        x_2d = x_2d.contiguous()
-    m_rows = x_2d.shape[0]
-    if not x.is_cuda:
-        y = torch.relu(x_2d.float()).square()
-        scale = (y.amax(dim=-1) / 448.0).clamp_min(1e-12)
-        y_fp8 = (y / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        return y_fp8.view(x.shape), scale.view(x.shape[:-1])
-    y_fp8 = torch.empty((m_rows, k_cols), device=x.device, dtype=torch.float8_e4m3fn)
-    row_scale = torch.empty((m_rows,), device=x.device, dtype=torch.float32)
-    if m_rows > 0 and k_cols > 0:
-        if k_cols <= 4096:
-            block_k = max(16, triton.next_power_of_2(k_cols))
-            _relu2_fp8_rowwise_kernel[(m_rows,)](
-                x_2d,
-                y_fp8,
-                row_scale,
-                m_rows,
-                k_cols,
-                x_2d.stride(0),
-                y_fp8.stride(0),
-                BLOCK_K=block_k,
-                num_warps=4 if block_k <= 2048 else 8,
-            )
-        else:
-            _relu2_fp8_rowwise_chunked_kernel[(m_rows,)](
-                x_2d,
-                y_fp8,
-                row_scale,
-                m_rows,
-                x_2d.stride(0),
-                y_fp8.stride(0),
-                K_cols=k_cols,
-                BLOCK_K=1024,
-                num_warps=4,
-            )
-    return y_fp8.view(x.shape), row_scale.view(x.shape[:-1])
+def relu2_bwd_and_gate_grad(
+    d_act: torch.Tensor,
+    z_up: torch.Tensor,
+    weights_bf16: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused ``dz_up = 2 * relu(z_up) * d_act`` and ``grad_weights = <relu(z_up)^2, d_act> / w`` in one HBM pass."""
+    d_c = d_act if d_act.is_contiguous() else d_act.contiguous()
+    z_c = z_up if z_up.is_contiguous() else z_up.contiguous()
+    n_rows, width = z_c.shape
+    dz = torch.empty_like(z_c)
+    has_gw = weights_bf16 is not None
+    gw = torch.empty((n_rows,), device=z_c.device, dtype=torch.float32) if has_gw else None
+    if n_rows > 0 and width > 0:
+        w_c = weights_bf16.contiguous() if has_gw else z_c
+        _relu2_bwd_gate_grad_kernel[(n_rows,)](
+            d_c,
+            z_c,
+            w_c,
+            dz,
+            gw if has_gw else d_c,
+            n_rows,
+            width,
+            z_c.stride(0),
+            HAS_GW=has_gw,
+            BLOCK_W=1024,
+            num_warps=4,
+        )
+    elif has_gw and gw is not None:
+        gw.zero_()
+    return dz, gw

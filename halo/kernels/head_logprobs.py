@@ -6,7 +6,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
@@ -412,6 +415,241 @@ def _validate_low_rank(hidden: torch.Tensor, weight: torch.Tensor, low_rank: Seq
             )
 
 
+_HEAD_STATIC_CHUNK_N = 1024
+_HEAD_STATIC_MAX_ROWS = 6144
+_HEAD_WORKSPACES: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_HEAD_ARENA_IN_USE: set[int] = set()
+
+
+class _HeadArenaLease:
+    __slots__ = ("dev_idx", "active")
+
+    def __init__(self, dev_idx: int) -> None:
+        self.dev_idx = dev_idx
+        self.active = True
+        _HEAD_ARENA_IN_USE.add(dev_idx)
+
+    def release(self) -> None:
+        if self.active:
+            self.active = False
+            _HEAD_ARENA_IN_USE.discard(self.dev_idx)
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _get_head_static_workspace(device: torch.device, v_cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    ws = _HEAD_WORKSPACES.get(dev_idx)
+    if ws is None or ws[1].shape[1] < v_cols:
+        tile_fp32 = torch.empty((_HEAD_STATIC_CHUNK_N, v_cols), device=device, dtype=torch.float32)
+        arena_bf16 = torch.empty((_HEAD_STATIC_MAX_ROWS, v_cols), device=device, dtype=torch.bfloat16)
+        ws = (tile_fp32, arena_bf16)
+        _HEAD_WORKSPACES[dev_idx] = ws
+    return ws
+
+
+@triton.jit(do_not_specialize=["V_cols", "in_stride", "out_stride"])
+def _lse_target_fwd_to_bf16_kernel(
+    logits_fp32_ptr,
+    logits_bf16_ptr,
+    tgt_ptr,
+    lp_ptr,
+    lse_ptr,
+    V_cols,
+    in_stride,
+    out_stride,
+    scale,
+    HAS_SCALE: tl.constexpr,
+    STORE_BF16: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    in_base = logits_fp32_ptr + row * in_stride
+    m_val = -float("inf")
+    s_val = 0.0
+    for v0 in range(0, V_cols, BLOCK_V):
+        cols = v0 + tl.arange(0, BLOCK_V)
+        mask = cols < V_cols
+        z_raw = tl.load(in_base + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        if STORE_BF16:
+            tl.store(logits_bf16_ptr + row * out_stride + cols, z_raw.to(tl.bfloat16), mask=mask)
+        z = z_raw * scale if HAS_SCALE else z_raw
+        z = tl.where(mask, z, -float("inf"))
+        b_max = tl.max(z, axis=0)
+        m_new = tl.maximum(m_val, b_max)
+        s_val = s_val * tl.exp(m_val - m_new) + tl.sum(tl.exp(z - m_new), axis=0)
+        m_val = m_new
+    lse = m_val + tl.log(s_val)
+    t_idx = tl.load(tgt_ptr + row).to(tl.int64)
+    in_bounds = (t_idx >= 0) & (t_idx < V_cols)
+    t_z = tl.load(in_base + tl.where(in_bounds, t_idx, 0), mask=in_bounds, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        t_z = t_z * scale
+    tl.store(lse_ptr + row, lse)
+    tl.store(lp_ptr + row, t_z - lse)
+
+
+@triton.jit(do_not_specialize=["V_cols", "stride_m"])
+def _dlogits_inplace_bf16_kernel(
+    logits_bf16_ptr,
+    tgt_ptr,
+    lse_ptr,
+    g_ptr,
+    V_cols,
+    stride_m,
+    scale,
+    HAS_SCALE: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    g = tl.load(g_ptr + row).to(tl.float32)
+    if HAS_SCALE:
+        g = g * scale
+    lse = tl.load(lse_ptr + row).to(tl.float32)
+    t_idx = tl.load(tgt_ptr + row).to(tl.int64)
+    base = logits_bf16_ptr + row * stride_m
+    for v0 in range(0, V_cols, BLOCK_V):
+        cols = v0 + tl.arange(0, BLOCK_V)
+        mask = cols < V_cols
+        z = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        if HAS_SCALE:
+            z = z * scale
+        prob = tl.exp(z - lse)
+        dl = tl.where(cols == t_idx, g - g * prob, -g * prob)
+        tl.store(base + cols, dl.to(tl.bfloat16), mask=mask)
+
+
+class _FastFullHeadLogprobFunction(torch.autograd.Function):
+    """Zero-spike tiled FP32-forward + static-BF16-arena no-recompute logprob scorer."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        h_in = hidden_2d if hidden_2d.is_contiguous() else hidden_2d.contiguous()
+        w_in = weight if weight.is_contiguous() else weight.contiguous()
+        n_rows = h_in.shape[0]
+        v_cols = w_in.shape[0]
+        need_bwd = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
+        tile_fp32, arena_bf16 = _get_head_static_workspace(h_in.device, v_cols)
+        saved_bf16 = arena_bf16[:n_rows, :v_cols]
+        lp = torch.empty((n_rows,), device=h_in.device, dtype=torch.float32)
+        lse = torch.empty((n_rows,), device=h_in.device, dtype=torch.float32)
+        block_v = 4096 if v_cols >= 4096 else max(16, triton.next_power_of_2(v_cols))
+        nw = 16 if block_v >= 4096 else 4
+        has_scale = scale != 1.0
+        w_t = w_in.t()
+        with _autocast_off(h_in.device):
+            for s0 in range(0, n_rows, _HEAD_STATIC_CHUNK_N):
+                s1 = min(s0 + _HEAD_STATIC_CHUNK_N, n_rows)
+                m = s1 - s0
+                t_view = tile_fp32[:m, :v_cols]
+                torch.mm(h_in[s0:s1], w_t, out_dtype=torch.float32, out=t_view)
+                _lse_target_fwd_to_bf16_kernel[(m,)](
+                    t_view,
+                    saved_bf16[s0:s1] if need_bwd else t_view,
+                    targets_1d[s0:s1],
+                    lp[s0:s1],
+                    lse[s0:s1],
+                    v_cols,
+                    t_view.stride(0),
+                    saved_bf16.stride(0),
+                    float(scale),
+                    HAS_SCALE=has_scale,
+                    STORE_BF16=need_bwd,
+                    BLOCK_V=block_v,
+                    num_warps=nw,
+                )
+        if need_bwd:
+            dev_idx = h_in.device.index if h_in.device.index is not None else torch.cuda.current_device()
+            ctx._arena_lease = _HeadArenaLease(dev_idx)
+            ctx.save_for_backward(h_in, w_in, targets_1d, lse)
+            ctx.n_rows = n_rows
+            ctx.v_cols = v_cols
+            ctx.scale = float(scale)
+        return lp
+
+    @staticmethod
+    def backward(ctx, grad_lp: torch.Tensor):
+        lease: _HeadArenaLease | None = getattr(ctx, "_arena_lease", None)
+        try:
+            h_in, w_in, targets_1d, lse = ctx.saved_tensors
+            needs_hidden, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+            if not (needs_hidden or needs_weight):
+                return None, None, None, None
+            n_rows, v_cols = ctx.n_rows, ctx.v_cols
+            _, arena_bf16 = _get_head_static_workspace(h_in.device, v_cols)
+            dl_half = arena_bf16[:n_rows, :v_cols]
+            block_v = 4096 if v_cols >= 4096 else max(16, triton.next_power_of_2(v_cols))
+            nw = 16 if block_v >= 4096 else 4
+            has_scale = ctx.scale != 1.0
+            with _autocast_off(h_in.device):
+                _dlogits_inplace_bf16_kernel[(n_rows,)](
+                    dl_half,
+                    targets_1d,
+                    lse,
+                    grad_lp.to(torch.float32).contiguous(),
+                    v_cols,
+                    dl_half.stride(0),
+                    ctx.scale,
+                    HAS_SCALE=has_scale,
+                    BLOCK_V=block_v,
+                    num_warps=nw,
+                )
+                grad_hidden = torch.mm(dl_half, w_in) if needs_hidden else None
+                grad_weight = torch.mm(dl_half.t(), h_in) if needs_weight else None
+            return grad_hidden, grad_weight, None, None
+        finally:
+            if lease is not None:
+                lease.release()
+
+
+def _can_use_fast_full_head_logprobs(
+    hidden_2d: torch.Tensor,
+    weight: torch.Tensor,
+    flat_targets: torch.Tensor,
+    bias: torch.Tensor | None,
+    softcap: float | None,
+    compute_entropy: bool,
+    low_rank: Sequence[LowRankDelta],
+    *,
+    multi: bool,
+) -> bool:
+    if (
+        multi
+        or low_rank
+        or bias is not None
+        or softcap is not None
+        or compute_entropy
+        or not hidden_2d.is_cuda
+        or not weight.is_cuda
+        or hidden_2d.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+    ):
+        return False
+    n_rows = hidden_2d.shape[0]
+    v_cols = weight.shape[0]
+    if n_rows <= 0 or n_rows > _HEAD_STATIC_MAX_ROWS or v_cols <= 0 or v_cols > 262144:
+        return False
+    dev_idx = hidden_2d.device.index if hidden_2d.device.index is not None else torch.cuda.current_device()
+    if dev_idx in _HEAD_ARENA_IN_USE:
+        return False
+    ws = _HEAD_WORKSPACES.get(dev_idx)
+    if ws is not None and ws[1].shape[1] >= v_cols:
+        return True
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(hidden_2d.device)
+    except Exception:
+        return False
+    ws_bytes = (_HEAD_STATIC_MAX_ROWS * v_cols * 2) + (_HEAD_STATIC_CHUNK_N * v_cols * 4)
+    return free_bytes >= ws_bytes + (8 << 30)
+
+
 def chunked_head_logprobs(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -434,13 +672,27 @@ def chunked_head_logprobs(
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
     flat_targets = targets.reshape(-1, targets.shape[-1]) if multi else targets.reshape(-1)
+    hidden_2d = hidden.reshape(-1, hidden.shape[-1])
+    if env_flag("HALO_FAST_HEAD_LOGPROBS", True) and _can_use_fast_full_head_logprobs(
+        hidden_2d,
+        weight,
+        flat_targets,
+        bias,
+        softcap,
+        compute_entropy,
+        low_rank,
+        multi=multi,
+    ):
+        scale = (1.0 if logit_scale is None else float(logit_scale)) / float(temperature)
+        logps = _FastFullHeadLogprobFunction.apply(hidden_2d, weight, flat_targets, scale)
+        return logps.reshape(targets.shape), None
     low_rank_tensors = [
         tensor
         for delta in low_rank
         for tensor in (delta.inputs.reshape(-1, delta.inputs.shape[-1]), delta.down, delta.up)
     ]
     logps, entropy = _HeadLogprobFunction.apply(
-        hidden.reshape(-1, hidden.shape[-1]),
+        hidden_2d,
         weight,
         flat_targets,
         bias,

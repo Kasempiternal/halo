@@ -171,6 +171,7 @@ class _CountingSort(torch.autograd.Function):
             LANE_BITS=_LANE_BITS,
             **block,
         )
+        inv_map._halo_sort_dest = dest
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
@@ -187,6 +188,29 @@ class _CountingSort(torch.autograd.Function):
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
         return grad.view(ctx.weights_shape), None, None, None
+
+
+class _ReplayCountingSort(torch.autograd.Function):
+    """Zero-kernel recompute replay of ``_CountingSort`` using Pass-1 ``(sorted_weights, dest)``."""
+
+    @staticmethod
+    def forward(ctx, weights: torch.Tensor, cached_sorted_weights: torch.Tensor, dest: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(dest)
+        ctx.weights_shape = weights.shape
+        return cached_sorted_weights.clone()
+
+    @staticmethod
+    def backward(ctx, sorted_weights_grad: torch.Tensor):
+        if sorted_weights_grad is None:
+            return None, None, None
+        (dest,) = ctx.saved_tensors
+        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
+        return grad.view(ctx.weights_shape), None, None
+
+
+@torch.compiler.disable
+def replay_route_sort(weights: torch.Tensor, cached_sorted_weights: torch.Tensor, dest: torch.Tensor) -> torch.Tensor:
+    return _ReplayCountingSort.apply(weights, cached_sorted_weights, dest)
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
@@ -231,11 +255,7 @@ def sort_routing_by_expert(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
-    ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
-    local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back and the kernels
-    take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
-    by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
-    paths return the same integers in the same order."""
+    ``offs`` the int32 group ends."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:

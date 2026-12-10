@@ -9,18 +9,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import FSDPModule
 from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.distributed.ep_replicated_sync import EPReplicatedGradSync
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher, _wire_ready
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin, coalesce_ep_layer_grad_hooks
-from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed_precision_policy
 from halo.entrypoints.model_setup import default_offline_grpo_attn_implementation
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.kernels.mamba2_ssd import mamba2_ssd_scan
@@ -35,9 +32,13 @@ from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated, fused_sig
 from halo.models.families.nemotron_h import (
     UPSTREAM_MLP_FORWARD,
     UPSTREAM_RMS_NORM_GATED_FORWARD,
+    _SkipRecomputeLinearFwd,
     apply_nemotron_h_patches,
 )
+from halo.models.families.nemotron_h_tbo import can_prune_nemotron_tail, nemotron_packed_forward_pruned
+from halo.models.gradient_checkpointing import _model_has_active_dropout, _split_enable_kwargs
 from halo.models.head_transform import HeadTransform
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.segment_markers import SegmentMarkers
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
@@ -445,62 +446,51 @@ def test_gather_reduce_padded_hidden_and_dispatcher_zero_copy():
     assert disp._zero_padded_buf is None
 
 
-def test_fsdp2_zero2_forward_prefetch_keeps_layer_units_and_runs_fwd_bwd(tmp_path):
-    class _TinyBackbone(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = nn.Embedding(32, 8)
-            self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(4)])
+def test_nemotron_tail_pruning_and_dropout_safe_gc_and_ep_replicated_sync():
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    model = NemotronHForCausalLM(cfg).eval()
+    last_idx = can_prune_nemotron_tail(model)
+    assert last_idx is not None and 0 <= last_idx < cfg.num_hidden_layers - 1
+    rows = build_packed_rows(
+        torch.randint(0, cfg.vocab_size, (2, 6)),
+        [(0, 5), (1, 6)],
+        [3, 4],
+        SegmentMarkers(seq_idx=True, cu_seq_lens=False),
+    )
+    bb = hidden_state_backbone(model)
+    pruned = nemotron_packed_forward_pruned(bb, rows, last_idx)
+    full = bb(
+        input_ids=rows.input_ids,
+        attention_mask=None,
+        position_ids=rows.position_ids,
+        use_cache=False,
+        **rows.kwargs,
+    ).last_hidden_state[0, rows.hidden_index]
+    torch.testing.assert_close(pruned, full, rtol=1e-5, atol=1e-5)
 
-        def forward(self, x):
-            h = self.embed(x)
-            for layer in self.layers:
-                h = layer(h)
-            return h
+    assert not _model_has_active_dropout(model)
+    kw_no_drop, _, _ = _split_enable_kwargs(None, model=model)
+    assert kw_no_drop == {"preserve_rng_state": False}
+    with_drop = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.1))
+    assert _model_has_active_dropout(with_drop)
+    kw_drop, _, _ = _split_enable_kwargs(None, model=with_drop)
+    assert kw_drop is None
 
-    class _TinyLM(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = _TinyBackbone()
-            self.lm_head = nn.Linear(8, 32, bias=False)
+    expert_p = next(iter(bb.layers[-1].parameters()))
+    sync = EPReplicatedGradSync(model, expert_param_ids={id(expert_p)}, group=None, bucket_mb=1.0)
+    assert id(expert_p) not in {id(p) for p in sync.params}
+    assert len(sync.buckets) >= 1
+    sync.remove_hooks()
+    assert len(sync._hooks) == 0
 
-        def forward(self, x):
-            return self.lm_head(self.model(x))
-
-    if dist.is_initialized():
-        pytest.skip("process group already initialized")
-    store = dist.FileStore(str(tmp_path / "gloo_store"), 1)
-    dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
-    try:
-        mesh = DeviceMesh("cpu", [0])
-        policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-        recorded: list[tuple[nn.Module, list[nn.Module]]] = []
-        orig_prefetch = FSDPModule.set_modules_to_forward_prefetch
-
-        def _spy_prefetch(self_mod, modules):
-            recorded.append((self_mod, list(modules)))
-            return orig_prefetch(self_mod, modules)
-
-        model = _TinyLM()
-        with patch.object(FSDPModule, "set_modules_to_forward_prefetch", autospec=True, side_effect=_spy_prefetch):
-            groups = apply_fsdp2_per_layer(model, mesh, policy, False, IdentityParamSet())
-        states = [layer._get_fsdp_state() for layer in model.model.layers]
-        units = [[i for i, s in enumerate(states) if s is each] for each in dict.fromkeys(states)]
-        assert units == [[0, 1], [2, 3]] and groups == 4
-        assert (model.model.layers[0], [model.model.layers[2]]) in recorded
-        out = model(torch.randint(0, 32, (2, 4)))
-        out.sum().backward()
-
-        recorded.clear()
-        model_z3 = _TinyLM()
-        with patch.object(FSDPModule, "set_modules_to_forward_prefetch", autospec=True, side_effect=_spy_prefetch):
-            groups_z3 = apply_fsdp2_per_layer(model_z3, mesh, policy, True, IdentityParamSet())
-        states_z3 = [layer._get_fsdp_state() for layer in model_z3.model.layers]
-        units_z3 = [[i for i, s in enumerate(states_z3) if s is each] for each in dict.fromkeys(states_z3)]
-        assert units_z3 == [[0], [1], [2], [3]] and groups_z3 == 6
-        assert recorded == []
-    finally:
-        dist.destroy_process_group()
+    x_lin = torch.randn(2, 5, 8, requires_grad=True)
+    w_lin = torch.randn(6, 8, requires_grad=True)
+    b_lin = torch.randn(6, requires_grad=True)
+    go_lin = torch.randn(2, 5, 6)
+    g_skip = torch.autograd.grad(_SkipRecomputeLinearFwd.apply(x_lin, w_lin, b_lin), (x_lin, w_lin, b_lin), go_lin)
+    g_ref = torch.autograd.grad(F.linear(x_lin, w_lin, b_lin), (x_lin, w_lin, b_lin), go_lin)
+    for gs, gr in zip(g_skip, g_ref, strict=True):
+        torch.testing.assert_close(gs, gr, rtol=1e-5, atol=1e-5)
 
 
 def test_packed_logps_target_alignment_matches_unpadded_grads():

@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
+
 
 @triton.jit
 def _seg_cumsum_combine(val_l, seg_l, val_r, seg_r):
@@ -43,6 +45,7 @@ def _chunk_cumsum_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_BF16_DT: tl.constexpr,
     Q_PAD: tl.constexpr,
+    FP32_DACS: tl.constexpr = False,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -71,8 +74,12 @@ def _chunk_cumsum_fwd_kernel(
     dt_val = tl.minimum(tl.maximum(dt_val, dt_min), dt_max)
     dt_val = tl.where(in_seq, dt_val, 0.0)
 
-    A_val = tl.load(A_ptr + pid_h).to(tl.float64)
-    dA = A_val * dt_val.to(tl.float64)
+    if FP32_DACS:
+        A_val = tl.load(A_ptr + pid_h).to(tl.float32)
+        dA = A_val * dt_val
+    else:
+        A_val = tl.load(A_ptr + pid_h).to(tl.float64)
+        dA = A_val * dt_val.to(tl.float64)
 
     if HAS_SEQ_IDX:
         t_clamped = tl.minimum(t, seq_len - 1)
@@ -1480,6 +1487,7 @@ def _chunk_cumsum_bwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_BF16_DT: tl.constexpr,
     Q_PAD: tl.constexpr,
+    FP32_DACS: tl.constexpr = False,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -1562,8 +1570,13 @@ def _mamba2_ssd_fwd(
     nchunks = math.ceil(seq_len / chunk_size)
     device = x.device
 
+    use_fp32_dacs = env_flag("HALO_MAMBA_FP32_DACS", True)
     dt_out = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-    dA_cs = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float64)
+    dA_cs = torch.empty(
+        (batch, nheads, nchunks, chunk_size),
+        device=device,
+        dtype=torch.float32 if use_fp32_dacs else torch.float64,
+    )
 
     has_seq_idx = seq_idx is not None
     si = seq_idx if has_seq_idx else dt  # dummy non-None pointer when HAS_SEQ_IDX=False
@@ -1595,6 +1608,7 @@ def _mamba2_ssd_fwd(
         HAS_SEQ_IDX=has_seq_idx,
         IS_BF16_DT=(dt.dtype == torch.bfloat16),
         Q_PAD=Q_PAD,
+        FP32_DACS=use_fp32_dacs,
         num_warps=4,
     )
 
@@ -1658,7 +1672,8 @@ def _mamba2_ssd_fwd(
         else None
     )
     fin_flat = final_states.view(batch, nheads, dim_pn) if return_final_states else states_flat
-    BLOCK_D = 64
+    BLOCK_D = 512 if use_fp32_dacs else 64
+    nw_pass = 4 if use_fp32_dacs else 1
     _state_passing_fwd_kernel[(batch, nheads, triton.cdiv(dim_pn, BLOCK_D))](
         dstates_flat,
         dA_cs,
@@ -1694,7 +1709,7 @@ def _mamba2_ssd_fwd(
         HAS_SEQ_IDX=has_seq_idx,
         STORE_FINAL=return_final_states,
         BLOCK_D=BLOCK_D,
-        num_warps=1,
+        num_warps=nw_pass,
     )
     del dstates, dstates_flat
 
@@ -1875,9 +1890,11 @@ def _mamba2_ssd_bwd(
         num_stages=3,
     )
 
-    # B2. Reverse state passing out-of-place (1 warp/block: pure warp-shuffle reduction, zero __syncthreads!)
+    # B2. Reverse state passing out-of-place
     dim_pn = headdim * dstate
-    BLOCK_D = 64
+    use_fp32_dacs = env_flag("HALO_MAMBA_FP32_DACS", True)
+    BLOCK_D = 512 if use_fp32_dacs else 64
+    nw_pass = 4 if use_fp32_dacs else 1
     num_d_blocks = triton.cdiv(dim_pn, BLOCK_D)
     ddstates = torch.empty((batch, nheads, nchunks, headdim, dstate), device=device, dtype=states.dtype)
     states_flat = states.view(batch, nheads, nchunks, dim_pn)
@@ -1930,7 +1947,7 @@ def _mamba2_ssd_bwd(
         HAS_INIT=has_initial_states,
         HAS_SEQ_IDX=has_seq_idx,
         BLOCK_D=BLOCK_D,
-        num_warps=1,
+        num_warps=nw_pass,
     )
     del dS_in, dS_in_flat
 

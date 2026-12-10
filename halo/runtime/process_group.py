@@ -12,6 +12,7 @@ from halo.env import nccl_timeout
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
+    get_local_world_size,
     has_process_group,
     is_global_main_process,
     launcher_global_rank,
@@ -114,6 +115,8 @@ def init_distributed(backend: str = "nccl") -> bool:
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
         kwargs["device_id"] = torch.device("cuda", local_rank)
+        if 1 < world <= get_local_world_size() and torch.cuda.get_device_capability(local_rank)[0] >= 9:
+            os.environ.setdefault("NCCL_NVLS_ENABLE", "1")
 
     dist.init_process_group(**kwargs)
     _apply_default_pg_timeout(timeout)

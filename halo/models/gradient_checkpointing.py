@@ -137,15 +137,36 @@ def install_recompute_scopes(model) -> int:
     return installed
 
 
+def _model_has_active_dropout(model: nn.Module | None) -> bool:
+    if model is None:
+        return True
+    for mod in model.modules():
+        if isinstance(mod, torch.nn.modules.dropout._DropoutNd) and float(getattr(mod, "p", 0.0) or 0.0) > 0.0:
+            return True
+        if float(getattr(mod, "attention_dropout", 0.0) or 0.0) > 0.0:
+            return True
+        if float(getattr(mod, "hidden_dropout", 0.0) or 0.0) > 0.0:
+            return True
+    cfg = getattr(model, "config", None)
+    for attr in ("attention_dropout", "hidden_dropout", "residual_dropout", "embd_pdrop", "resid_pdrop", "attn_pdrop"):
+        if float(getattr(cfg, attr, 0.0) or 0.0) > 0.0:
+            return True
+    return False
+
+
 def _split_enable_kwargs(
-    gradient_checkpointing_kwargs: dict | None, every_n_layers: int = 1, offload: bool = False
+    gradient_checkpointing_kwargs: dict | None,
+    every_n_layers: int = 1,
+    offload: bool = False,
+    *,
+    model: nn.Module | None = None,
 ) -> tuple[dict | None, int, bool]:
     """Left in the checkpoint kwargs they would reach ``torch.utils.checkpoint`` and fail the first recompute (TRL's
     re-enable passes the args dict unchanged)."""
     kwargs = dict(gradient_checkpointing_kwargs or {})
     every_n_layers = kwargs.pop("every_n_layers", every_n_layers)
     offload = kwargs.pop("offload", offload)
-    if env_flag("HALO_GC_NO_RNG", False):
+    if env_flag("HALO_GC_NO_RNG", True) and not _model_has_active_dropout(model):
         kwargs.setdefault("preserve_rng_state", False)
     return kwargs or None, every_n_layers, offload
 
@@ -156,7 +177,9 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
     @functools.wraps(enable)
     def enable_with_scopes(checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False, **named):
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
-        kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
+        kwargs, every_n_layers, offload = _split_enable_kwargs(
+            checkpointing_kwargs, every_n_layers, offload, model=model
+        )
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
         install_recompute_scopes(model)
         return result
@@ -188,7 +211,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"profile of a run that asked for it. Disable gradient_checkpointing for this model."
         )
 
-    kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs)
+    kwargs, every_n_layers, offload = _split_enable_kwargs(gradient_checkpointing_kwargs, model=model)
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
@@ -200,9 +223,8 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
-    no_rng_note = " (HALO_GC_NO_RNG=1: preserve_rng_state=False)" if env_flag("HALO_GC_NO_RNG", False) else ""
     logger.info(
-        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers}){no_rng_note}"
+        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
     )
 
 

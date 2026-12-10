@@ -20,7 +20,6 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.distributed.expert_parallel.deepep.ep_allgather import EPAllGatherBackend, clear_ep_ag_len_cache
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -112,9 +111,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, arena_slot: int = 0):
         x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(
-            torch.long if isinstance(dispatcher.backend, EPAllGatherBackend) else deep_ep().topk_idx_t
-        )
+        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         if arena_slot == 0:
@@ -266,16 +263,6 @@ class DeepEPDispatcher:
             if is_global_main_process():
                 logger.info(f"DeepEPDispatcher (noop): all experts local, ep_size={self.ep_size}")
             return
-        if (
-            not self.spans_domains
-            and self.dispatch_group is not None
-            and ep_config.expert_start_idx is not None
-            and ep_config.expert_end_idx is not None
-            and ep_config.ep_buffer_backend != "legacy"
-            and env_flag("HALO_EP8_ALLGATHER", False)
-        ):
-            self.backend = EPAllGatherBackend(self, ep_config)
-            return
         if not deep_ep_available():
             raise ImportError(
                 "DeepEP is required for Expert Parallelism but is not installed. "
@@ -396,123 +383,6 @@ class DeepEPDispatcher:
         slot["combined"] = combined.detach()
         return combined
 
-    def dispatch_async(
-        self,
-        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        *,
-        slot: int = 0,
-        do_cpu_sync: bool = False,
-        do_expand: bool = False,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        """Non-blocking DeepEP dispatch returning ``(recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap)``."""
-        if self._noop:
-            return x, topk_idx, topk_weights, None, None
-        x_in = (x[0].contiguous(), x[1].contiguous()) if isinstance(x, tuple) else x.contiguous()
-        num_tokens = x_in[0].shape[0] if isinstance(x_in, tuple) else x_in.shape[0]
-        topk_idx_in = topk_idx.contiguous().to(
-            torch.long if isinstance(self.backend, EPAllGatherBackend) else deep_ep().topk_idx_t
-        )
-        topk_weights_in = topk_weights.to(dtype=torch.float32).contiguous()
-        self._ensure_buffer(num_tokens, topk_idx_in.shape[1], slot=slot)
-        return self.backend.dispatch_async(
-            x_in,
-            topk_idx_in,
-            topk_weights_in,
-            slot=slot,
-            do_cpu_sync=do_cpu_sync,
-            do_expand=do_expand,
-            previous_event=previous_event,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            async_with_compute_stream=async_with_compute_stream,
-        )
-
-    def combine_async(
-        self,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        handle: object,
-        *,
-        slot: int = 0,
-        bias=None,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        """Non-blocking DeepEP combine returning ``(combined_x, event_overlap)``."""
-        if self._noop:
-            if bias is None:
-                return x, None
-            if isinstance(bias, tuple):
-                out = x
-                for b in bias:
-                    if b is not None:
-                        out = out + b
-                return out, None
-            return x + bias, None
-        x_wire = _wire_ready(x, self)
-        topk_weights_in = topk_weights.to(dtype=torch.float32).contiguous()
-        return self.backend.combine_async(
-            x_wire,
-            topk_weights_in,
-            handle,
-            slot=slot,
-            bias=bias,
-            previous_event=previous_event,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            async_with_compute_stream=async_with_compute_stream,
-        )
-
-    def combine_backward_async(
-        self,
-        grad_combined_x: torch.Tensor,
-        handle: object,
-        *,
-        slot: int = 0,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        """Non-blocking combine backward (dispatch reuse) returning ``(grad_x, event_overlap)``."""
-        if self._noop:
-            return grad_combined_x, None
-        return self.backend.combine_backward_async(
-            grad_combined_x.contiguous(),
-            handle,
-            slot=slot,
-            previous_event=previous_event,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            async_with_compute_stream=async_with_compute_stream,
-        )
-
-    def dispatch_backward_async(
-        self,
-        grad_recv_x: torch.Tensor,
-        grad_recv_topk_weights,
-        handle: object,
-        *,
-        slot: int = 0,
-        previous_event=None,
-        allocate_on_comm_stream: bool = True,
-        async_with_compute_stream: bool = True,
-    ):
-        """Non-blocking dispatch backward (combine) returning ``(grad_x, grad_w, event_overlap)``."""
-        if self._noop:
-            return grad_recv_x, grad_recv_topk_weights, None
-        return self.backend.dispatch_backward_async(
-            _wire_ready(grad_recv_x, self),
-            grad_recv_topk_weights,
-            handle,
-            slot=slot,
-            previous_event=previous_event,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            async_with_compute_stream=async_with_compute_stream,
-        )
-
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no
         layer on any rank claims it, so call only from a rank-synchronized point."""
@@ -544,6 +414,5 @@ def destroy_all_dispatchers() -> None:
     for dispatcher in list(_live_dispatchers.values()):
         dispatcher.destroy(free_buffer=False)
     free_all_ep_buffers()
-    clear_ep_ag_len_cache()
     # The capacity entries hold their EP groups, which would pin every communicator past teardown.
     capacity_scope.clear()

@@ -15,10 +15,11 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import env_flag
 from halo.kernels.mamba2_ssd import mamba2_ssd_scan
-from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated, fused_sigmoid_biased_topk
+from halo.kernels.nemotron_h import fused_relu2, fused_rms_norm_gated, fused_sigmoid_biased_topk, pack_split3_grads
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
@@ -38,6 +39,7 @@ UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
 UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMS_NORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
+UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -256,9 +258,93 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+_ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _zero_expand(x: torch.Tensor, out_features: int) -> torch.Tensor:
+    key = (x.device, x.dtype)
+    z = _ZERO_SCALARS.get(key)
+    if z is None:
+        if x.is_cuda:
+            with torch.cuda.stream(torch.cuda.default_stream(x.device)):
+                z = torch.zeros((1,), device=x.device, dtype=x.dtype)
+            torch.cuda.current_stream(x.device).wait_stream(torch.cuda.default_stream(x.device))
+        else:
+            z = torch.zeros((1,), device=x.device, dtype=x.dtype)
+        _ZERO_SCALARS[key] = z
+    return z.view(*([1] * (x.ndim - 1)), 1).expand(*x.shape[:-1], out_features)
+
+
+class _SkipRecomputeLinearFwd(torch.autograd.Function):
+    """Skip terminal linear matmul during GC recompute when its forward output has zero value-reading consumers."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.has_bias = bias is not None
+        return _zero_expand(x, weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        g2d = grad_output.reshape(-1, grad_output.shape[-1])
+        if g2d.stride(-1) != 1:
+            g2d = g2d.contiguous()
+        x2d = x.reshape(-1, x.shape[-1])
+        if x2d.stride(-1) != 1:
+            x2d = x2d.contiguous()
+        w_dt = weight if weight.dtype == g2d.dtype else weight.to(g2d.dtype)
+        dx = torch.mm(g2d, w_dt).to(x.dtype).view(x.shape) if ctx.needs_input_grad[0] else None
+        dw = torch.mm(g2d.t(), x2d.to(g2d.dtype)).to(weight.dtype) if ctx.needs_input_grad[1] else None
+        db = g2d.sum(dim=0).to(weight.dtype) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+        return dx, dw, db
+
+
+def _can_skip_terminal_recompute_linear(owner: nn.Module, proj: nn.Module, x: torch.Tensor) -> bool:
+    if not (x.is_cuda and type(proj) is nn.Linear and env_flag("HALO_GC_SKIP_DEAD_TERMINAL", True)):
+        return False
+    scope = active_recompute_scope()
+    if scope is None or not (scope.is_recompute and scope.grad_enabled):
+        return False
+    return not (owner._forward_hooks or proj._forward_hooks or proj._forward_pre_hooks)
+
+
+def _terminal_linear(owner: nn.Module, proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    if _can_skip_terminal_recompute_linear(owner, proj, x):
+        return _SkipRecomputeLinearFwd.apply(x, proj.weight, proj.bias)
+    return proj(x)
+
+
+class _DirectSliceSplit3(torch.autograd.Function):
+    """Zero-copy 3-way trailing-dim narrow split avoiding ``CatArrayBatchedCopy`` allocation/staging overhead."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, s0: int, s1: int, s2: int):
+        ctx.sizes = (s0, s1, s2)
+        ctx.shape = x.shape
+        ctx.dtype = x.dtype
+        ctx.device = x.device
+        return x.narrow(-1, 0, s0), x.narrow(-1, s0, s1), x.narrow(-1, s0 + s1, s2)
+
+    @staticmethod
+    def backward(ctx, d0: torch.Tensor | None, d1: torch.Tensor | None, d2: torch.Tensor | None):
+        s0, s1, s2 = ctx.sizes
+        if ctx.device.type == "cuda" and d0 is not None and d1 is not None and d2 is not None:
+            return pack_split3_grads(d0, d1, d2, ctx.shape, ctx.dtype), None, None, None
+        dx = torch.empty(ctx.shape, device=ctx.device, dtype=ctx.dtype)
+        for offset, width, grad in ((0, s0, d0), (s0, s1, d1), (s0 + s1, s2, d2)):
+            sl = dx.narrow(-1, offset, width)
+            if grad is None:
+                sl.zero_()
+            else:
+                sl.copy_(grad)
+        return dx, None, None, None
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
+    causal_conv1d_fn = getattr(nemotron_modeling, "causal_conv1d_fn", None)
 
     @functools.wraps(original_init)
     def __init__(self, config, *args, **kwargs):
@@ -267,13 +353,58 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if (
+            causal_conv1d_fn is not None
+            and cache is None
+            and attention_mask is None
+            and hidden_states.ndim == 3
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and _is_plain_cuda(hidden_states)
+            and self.chunk_size >= 16
+            and (
+                env_flag("HALO_FAST_MAMBA_MIXER", True)
+                or _can_skip_terminal_recompute_linear(self, self.out_proj, hidden_states)
+            )
+        ):
+            batch_size, seq_len, _ = hidden_states.shape
+            dtype = hidden_states.dtype
+            projected = self.in_proj(hidden_states)
+            gate, xbc, dt = _DirectSliceSplit3.apply(
+                projected, self.intermediate_size, self.conv_dim, self.num_heads
+            )
+            conv_out = causal_conv1d_fn(
+                xbc.transpose(1, 2),
+                self.conv1d.weight.squeeze(1),
+                self.conv1d.bias,
+                activation=self.activation,
+                seq_idx=kwargs.get("seq_idx"),
+            ).transpose(1, 2)
+            bg_dim = self.n_groups * self.ssm_state_size
+            x_ssm, b_ssm, c_ssm = _DirectSliceSplit3.apply(conv_out, self.intermediate_size, bg_dim, bg_dim)
+            scan_out = mamba2_ssd_scan(
+                x_ssm.view(batch_size, seq_len, self.num_heads, self.head_dim),
+                dt,
+                -torch.exp(self.A_log.float()),
+                b_ssm.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                c_ssm.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+                chunk_size=self.chunk_size,
+                D=self.D,
+                dt_bias=self.dt_bias,
+                initial_states=None,
+                dt_softplus=True,
+                dt_limit=self.time_step_limit,
+                return_final_states=False,
+                seq_idx=kwargs.get("seq_idx"),
+            ).reshape(batch_size, seq_len, -1)
+            normed = self.norm(scan_out, gate)
+            return _terminal_linear(self, self.out_proj, normed.to(dtype))
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
@@ -376,11 +507,46 @@ def _patch_mlp_relu2() -> None:
     @functools.wraps(original_forward)
     def forward(self, x):
         if _is_plain_cuda(x) and type(self.act_fn).__name__ == "ReLUSquaredActivation":
-            return self.down_proj(fused_relu2(self.up_proj(x)))
+            return _terminal_linear(self, self.down_proj, fused_relu2(self.up_proj(x), inplace=True))
         return original_forward(self, x)
 
     forward._halo_nemotron_patched = True
     patch_layer_forward(mlp_cls, forward)
+
+
+def _patch_attention_terminal() -> None:
+    attn_cls = nemotron_modeling.NemotronHAttention
+    if getattr(attn_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = UPSTREAM_ATTENTION_FORWARD
+    all_attn = nemotron_modeling.ALL_ATTENTION_FUNCTIONS
+    eager_attn = nemotron_modeling.eager_attention_forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, attention_mask=None, cache=None, **kwargs):
+        if cache is None and _can_skip_terminal_recompute_linear(self, self.o_proj, hidden_states):
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, self.head_dim)
+            q = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+            k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+            attn_fn = all_attn.get_interface(self.config._attn_implementation, eager_attn)
+            attn_out, attn_weights = attn_fn(
+                self,
+                q,
+                k,
+                v,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                **kwargs,
+            )
+            attn_out = attn_out.reshape(*input_shape, -1).contiguous()
+            return _SkipRecomputeLinearFwd.apply(attn_out, self.o_proj.weight, self.o_proj.bias), attn_weights
+        return original_forward(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
+
+    forward._halo_nemotron_patched = True
+    patch_layer_forward(attn_cls, forward)
 
 
 def _warm_nemotron_h_kernels(model: nn.Module) -> None:
@@ -478,6 +644,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_rms_norm_gated()
     _patch_mlp_relu2()
+    _patch_attention_terminal()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_kernels)
