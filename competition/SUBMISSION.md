@@ -6,7 +6,7 @@
 - Model: `mistralai/Mistral-Small-4-119B-2603`
 - Category: `data-processing`
 - Reference row: `mistral-small-4-data-processing-cpu16`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-mistral`
@@ -34,6 +34,7 @@ Measured on code commit `0113506106968cbe7839a719b2f44009b0b496b3` against base 
 
 - **Modal (`16-CPU` containers):** Used for stage-by-stage X-ray profiling and CPU test/convention verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **NVIDIA Brev (`GCP n2d-standard-16`, 16 vCPU AMD EPYC 7B13, 64 GiB RAM):** Used for the official 5-repeat interleaved `compare.py` runs (`56.650x` DP / `57.686x` TOK) inside the same container image.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
