@@ -6,7 +6,7 @@
 - Model: `google/gemma-4-26B-A4B-it`
 - Category (optimization tracks): `sft-step-time`
 - Reference row (optimization tracks): `gemma4-26b-a4b-sft-ep2`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-gemma`
@@ -40,6 +40,7 @@ Measured cleanly in a single container from committed code `HEAD` (`3b551b9d0ef2
 ## Platforms used
 
 - **Modal (`2× NVIDIA H200 141GB HBM3e SXM`, `1× H200`, CPU workers):** Used for all Nsight Systems (`nsys`) profiling, kernel microbenchmarks, parity gates, and the complete single-container 65-launch 3-repeat official `compare.py run` (`3b551b9d0ef2`) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with persistent Modal Volume v2 caching.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
