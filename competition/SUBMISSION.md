@@ -6,7 +6,7 @@
 - Model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`
 - Category: `async-rl`
 - Reference row: `nemotron-3.5-lightning-offline-grpo-ep8`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @jusKnows, @Kasempiternal
 - Branch of the public fork that holds the final code: `opt-nemotron`
@@ -38,6 +38,7 @@ Measured with `compare.py run nemotron-3.5-lightning-offline-grpo-ep8` on commit
 
 - **Modal (`8x H100 80GB HBM3`):** Used for earlier Nsight Systems profiling passes (Passes 1-6) and CPU unit tests inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **NVIDIA Brev / SFCompute (`8x H100 80GB HBM3`, `NV18` NVSwitch):** Used for removing selective GC, running the 7-way ablation, and recording the official 3-repeat `compare.py run` (`1534.1 s` wall time) inside the same container image.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
