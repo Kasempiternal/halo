@@ -6,7 +6,7 @@
 - Model: `Qwen/Qwen3-4B-Instruct-2507`
 - Category: `data-processing`
 - Reference row: `qwen3-4b-data-processing-cpu16`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-hf`
@@ -35,6 +35,7 @@ Measured on code commit `0113506106968cbe7839a719b2f44009b0b496b3` against base 
 
 - **Modal (`16-CPU` containers):** Used for stage-by-stage X-ray profiling, CPU test/convention verification, and Round-1 official 5-repeat `compare.py` runs (`37.72x` DP / `31.75x` TOK) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **NVIDIA Brev (`GCP n2d-standard-16`, 16 vCPU AMD EPYC 7B13, 64 GiB RAM):** Used for the final Round-2 official 5-repeat interleaved `compare.py` runs (`72.679x` DP / `79.303x` TOK) inside the same container image.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
