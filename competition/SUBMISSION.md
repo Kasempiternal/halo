@@ -6,7 +6,7 @@
 - Model: `thinkingmachines/Inkling-2-Mini`
 - Category (optimization tracks): `sft-step-time`
 - Reference row (optimization tracks): `inkling2-mini-sft-lora-1gpu`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-inkling`
@@ -39,6 +39,7 @@ Measured cleanly in a single container from committed code `HEAD` (`a4c4e8c49bfc
 
 - **Modal (`1× NVIDIA H100 80GB HBM3`, `1× H200`, CPU workers):** Used for CPU model/dataset caching, `1× H200` kernel parity gates (`1024x1: 7,004.4 tok/s`, `4096x1: 10,063.8 tok/s`), and the complete single-container 65-launch 3-repeat official `compare.py run` on `1× NVIDIA H100 80GB HBM3` (`a4c4e8c49bfc`) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **NVIDIA Brev (`1× H100 80GB HBM3`, `1× H200 141GB HBM3e`):** Used for earlier Hopper SM90a kernel microbenchmarks, profiling passes, and ablation validation inside the same container image.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
