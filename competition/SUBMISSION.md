@@ -6,7 +6,7 @@
 - Model: `meta-models/Muse-Glimmer-30B`
 - Category (optimization tracks): `sft-step-time`
 - Reference row (optimization tracks): `muse-glimmer-30b-sft-lora-1gpu`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
 - Team lead: @Kasempiternal
 - Team / Author: @Kasempiternal, @jusKnows
 - Branch of the public fork that holds the final code: `opt-meta`
@@ -41,6 +41,7 @@ Measured cleanly from committed code `HEAD` (`a0feb78ffc51d52f78eff09cf2cf2aa3d8
 
 - **Modal (`1× H100 80GB HBM3`):** Used for earlier NVIDIA Nsight Systems (`nsys`) profiling passes and kernel verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **NVIDIA Brev (`1× NVIDIA H200 141GB HBM3e`):** Used for final full-gradient-checkpointing kernel/CUDA-Graph verification and recording the official 12-point 3-repeat `compare.py run` (`a0feb78ffc51`) inside the same container image.
+- **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
 
