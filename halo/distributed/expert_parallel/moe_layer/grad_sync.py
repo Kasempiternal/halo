@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from typing import NamedTuple
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -14,10 +15,16 @@ from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
+from halo.env import env_flag
 
 # Keep up to two coalesced layer all-reduces in flight so NCCL overlaps with intervening Mamba/Attention backward
 # while bounding transient fp32 buffer memory (~80 MB per in-flight bucket on 30B-class models).
 _MAX_INFLIGHT_REDUCES = 2
+_MAX_INFLIGHT_REDUCES_FIXED = 4
+
+
+def _max_inflight_reduces() -> int:
+    return _MAX_INFLIGHT_REDUCES_FIXED if env_flag("HALO_FIX_EP_COALESCER", False) else _MAX_INFLIGHT_REDUCES
 
 
 class _PendingReduce(NamedTuple):
@@ -58,13 +65,20 @@ def _finish_pending_reduce(pending: _PendingReduce) -> None:
         if grad is not None and pending.flat.data_ptr() != grad.data_ptr():
             grad.copy_(pending.flat.view_as(grad))
         return
+    dst_grads: list[torch.Tensor] = []
+    src_views: list[torch.Tensor] = []
     offset = 0
     for param in pending.params:
         grad = param.grad
         n = param.numel()
         if grad is not None:
-            grad.copy_(pending.flat[offset : offset + n].view_as(grad))
+            dst_grads.append(grad)
+            src_views.append(pending.flat[offset : offset + n].view_as(grad))
         offset += n
+    if len(dst_grads) == 1:
+        dst_grads[0].copy_(src_views[0])
+    elif dst_grads:
+        torch._foreach_copy_(dst_grads, src_views)
 
 
 class _LayerGradCoalescer:
@@ -78,6 +92,7 @@ class _LayerGradCoalescer:
         self.fp32 = fp32
         self._ready: dict[int, torch.Tensor] = {}
         self._callback_armed = False
+        _all_coalescers.append(weakref.ref(self))
 
     def _launch(self, indices: list[int], inflight: list[_PendingReduce]) -> None:
         ordered_params = [self.params[i] for i in indices]
@@ -89,7 +104,8 @@ class _LayerGradCoalescer:
         buf = flat.float() if self.fp32 and flat.dtype != torch.float32 else flat
         work = dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=self.group, async_op=True)
         inflight.append(_PendingReduce(ordered_params, flat, buf, work, self.divisor))
-        while len(inflight) > _MAX_INFLIGHT_REDUCES:
+        max_inflight = _max_inflight_reduces()
+        while len(inflight) > max_inflight:
             _finish_pending_reduce(inflight.pop(0))
 
     def on_grad(self, idx: int, inflight: list[_PendingReduce]) -> None:
@@ -100,6 +116,16 @@ class _LayerGradCoalescer:
         if idx in self._ready:
             self.flush_remaining(inflight)
         self._ready[idx] = param.grad
+        if env_flag("HALO_FIX_EP_COALESCER", False):
+            # Under reentrant checkpointing, queue_callback attaches to each layer's nested GraphTask and drains
+            # per layer; instead launch full buckets asynchronously and flush/wait once via drain_all_ep_router_reduces().
+            if torch._C._current_graph_task_id() == -1:
+                self._ready.pop(idx, None)
+                reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=self.divisor, group=self.group, fp32=self.fp32)
+                return
+            if len(self._ready) == len(self.params):
+                self._launch(list(range(len(self.params))), inflight)
+            return
         if not self._callback_armed:
             try:
                 torch.autograd.Variable._execution_engine.queue_callback(lambda: _drain_layer_and_inflight(self, inflight))
@@ -124,8 +150,34 @@ def _drain_layer_and_inflight(coalescer: _LayerGradCoalescer, inflight: list[_Pe
         _finish_pending_reduce(inflight.pop(0))
 
 
-# Shared per-process FIFO of in-flight coalesced layer all-reduces; drained before every backward() returns.
+# Shared per-process FIFO of in-flight coalesced layer all-reduces and live coalescers in creation order.
 _inflight_router_reduces: list[_PendingReduce] = []
+_all_coalescers: list[weakref.ref[_LayerGradCoalescer]] = []
+
+
+def drain_all_ep_router_reduces() -> None:
+    """Flush every partially-filled coalescer and wait all in-flight EP router/replicated all-reduces once per step."""
+    live_refs: list[weakref.ref[_LayerGradCoalescer]] = []
+    for ref in _all_coalescers:
+        coalescer = ref()
+        if coalescer is not None:
+            live_refs.append(ref)
+            coalescer.flush_remaining(_inflight_router_reduces)
+    _all_coalescers[:] = live_refs
+    while _inflight_router_reduces:
+        _finish_pending_reduce(_inflight_router_reduces.pop(0))
+
+
+def detach_ep_layer_grad_hooks(model: torch.nn.Module) -> int:
+    """Detach all EP layer DP-average grad hooks and disable re-attaching (e.g. for EPReplicatedGradSync)."""
+    detached = 0
+    for module in model.modules():
+        if isinstance(module, EPGradSyncMixin):
+            detached += len(module._grad_sync_hooks)
+            module._clear_dp_average_grad_hooks()
+            module._grad_sync_bucket_peers = ()
+            module._dp_average_hooks_disabled = True
+    return detached
 
 
 class EPGradSyncMixin:
@@ -143,6 +195,8 @@ class EPGradSyncMixin:
     def reattach_dp_average_grad_hooks(self) -> int:
         """Remove existing hooks and re-hook trainable router/replicated params idempotently (e.g., for PEFT
         ``modules_to_save``, which trains a copy the construction hooks never saw); returns how many."""
+        if getattr(self, "_dp_average_hooks_disabled", False):
+            return 0
         peers = getattr(self, "_grad_sync_bucket_peers", ())
         if peers:
             # Detach the whole multi-layer bucket so no peer waits in a coalescer whose parameter was re-hooked.
@@ -171,6 +225,8 @@ class EPGradSyncMixin:
     def _hook_dp_averaged_params(self) -> int:
         # FSDP reduce-scatters fully replicated experts (ep_group_size==1, not pure ETP), and the deferred
         # sweep owns every cross-replica topology and PP rank block: a hook would double-sync or race it.
+        if getattr(self, "_dp_average_hooks_disabled", False):
+            return 0
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
             return 0
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]

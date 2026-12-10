@@ -21,8 +21,10 @@ from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
+from halo.env import env_flag
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.families.nemotron_h_tbo import can_prune_nemotron_tail, nemotron_packed_forward_pruned
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path
@@ -462,6 +464,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
         backbone = self._resolved_hidden_backbone(unwrapped_model)
+        if env_flag("HALO_NEMOTRON_PRUNE_L51", False):
+            last_mixer_idx = can_prune_nemotron_tail(unwrapped_model)
+            if last_mixer_idx is not None:
+                return nemotron_packed_forward_pruned(backbone, rows, last_mixer_idx)
         hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,

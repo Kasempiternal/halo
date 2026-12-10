@@ -44,15 +44,20 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
+from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
+from halo.kernels.fp8_sm90 import patch_nemotron_fp8_dense, patch_nemotron_fp8_moe
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.families.nemotron_h_tbo import is_nemotron_tbo_eligible, run_nemotron_tbo_step
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_rank, is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -299,6 +304,7 @@ class OfflineGRPOTrainer(
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._configure_packed_microbatches()
+        self._configure_nemotron_fp8_patches()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -330,6 +336,18 @@ class OfflineGRPOTrainer(
             logger.info(
                 f"Offline GRPO: packing {self.args.per_device_train_batch_size}-row micro-batches into document-"
                 f"isolated varlen sequences ({attn_impl}, align_to={self._packed_token_align})"
+            )
+
+    def _configure_nemotron_fp8_patches(self) -> None:
+        """Apply Hopper SM90 FP8 dense/MoE patches when gated env flags are enabled on Nemotron-H."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if not model_type_matches(getattr(unwrapped, "config", None), "nemotron_h"):
+            return
+        dense_count = patch_nemotron_fp8_dense(unwrapped) if env_flag("HALO_NEMOTRON_FP8_DENSE", False) else 0
+        moe_count = patch_nemotron_fp8_moe(unwrapped) if env_flag("HALO_NEMOTRON_FP8_MOE", False) else 0
+        if (dense_count or moe_count) and is_global_main_process():
+            logger.info(
+                f"Nemotron-H Hopper SM90 FP8 enabled: patched {dense_count} dense linear(s) and {moe_count} MoE layer(s)"
             )
 
     def _prepare_inputs(self, inputs: dict[str, torch.Tensor | Any]) -> dict[str, torch.Tensor | Any]:
@@ -408,6 +426,27 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if is_nemotron_tbo_eligible(self, model, inputs):
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
+            self._warn_once_on_thin_memory_margin()
+            model.train()
+            prepared = self._prepare_inputs(inputs)
+            try:
+                with (
+                    self.compute_loss_context_manager(),
+                    peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
+                ):
+                    loss = run_nemotron_tbo_step(self, model, prepared, num_items_in_batch)
+            except torch.OutOfMemoryError as e:
+                logger.error(
+                    f"RANK {get_global_rank()}: torch.OutOfMemoryError in TBO training_step — THIS RANK IS THE PRIMARY "
+                    f"FAILURE. {e}"
+                )
+                raise
+            if self.accelerator.sync_gradients:
+                free_retired_ep_buffers()
+            return loss
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

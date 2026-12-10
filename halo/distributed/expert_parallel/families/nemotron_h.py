@@ -9,7 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.nemotron_h import fused_relu2, fused_sigmoid_biased_topk
+from halo.env import env_flag
+from halo.kernels.nemotron_h import fast_bf16_to_fp32_linear, fused_relu2, fused_sigmoid_biased_topk
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -68,6 +69,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        if (
+            env_flag("HALO_FAST_ROUTER_TC", False)
+            and flat.is_cuda
+            and flat.dtype == torch.bfloat16
+            and self.gate.weight.dtype == torch.bfloat16
+        ):
+            return fast_bf16_to_fp32_linear(flat, self.gate.weight)
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 

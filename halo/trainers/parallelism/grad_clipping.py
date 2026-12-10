@@ -5,16 +5,26 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+import weakref
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.moe_layer.grad_sync import drain_all_ep_router_reduces
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+
+def _weakref_or_identity(obj):
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda: obj
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -109,6 +119,11 @@ class GradientClippingMixin:
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
+            replicated_sync = getattr(self, "_ep_replicated_sync", None)
+            if replicated_sync is not None:
+                replicated_sync.finish_step()
+            elif env_flag("HALO_FIX_EP_COALESCER", False):
+                drain_all_ep_router_reduces()
             self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
@@ -166,6 +181,28 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        if env_flag("HALO_FAST_GRAD_NORM_CACHE", False):
+            first_p = params[0] if params else None
+            last_p = params[-1] if params else None
+            total_opt_params = sum(len(group["params"]) for group in optimizer.param_groups)
+            cache_key = (id(optimizer), len(params), len(optimizer.param_groups), total_opt_params)
+            cached = getattr(self, "_grad_scale_opt_match_cache", None)
+            if cached is not None and cached[0] == cache_key and cached[1]() is optimizer and cached[2] is first_p and cached[3] is last_p:
+                if cached[4]:
+                    return optimizer
+            else:
+                all_clipped = {id(p) for p in params}
+                all_stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+                exact_structural = all_clipped == all_stepped
+                self._grad_scale_opt_match_cache = (
+                    cache_key,
+                    _weakref_or_identity(optimizer),
+                    first_p,
+                    last_p,
+                    exact_structural,
+                )
+                if exact_structural:
+                    return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -249,12 +286,52 @@ class GradientClippingMixin:
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
+        bucket_names = ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
+        if env_flag("HALO_FAST_GRAD_NORM_CACHE", False):
+            top_model = self._top_level_model()
+            fsdp_wrapped = bool(getattr(self, "_fsdp_wrapped", False))
+            cache_key = (id(top_model), len(params), fsdp_wrapped)
+            first_p = params[0] if params else None
+            last_p = params[-1] if params else None
+            cached = getattr(self, "_grad_norm_bucket_cache", None)
+            if (
+                cached is not None
+                and cached[0] == cache_key
+                and cached[1]() is top_model
+                and cached[2] is first_p
+                and cached[3] is last_p
+            ):
+                plan = cached[4]
+            else:
+                expert_ids = self._get_sharded_expert_param_ids()
+                tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
+                plan = {name: ([], []) for name in bucket_names}
+                for param in params:
+                    ref = param.grad if param.grad is not None else param
+                    is_dtensor = isinstance(ref, DTensor)
+                    tp_disjoint = id(param) in tp_sharded_plain_ids
+                    if id(param) in expert_ids:
+                        bucket = "expert"
+                    elif is_dtensor and self._device_mesh is None:
+                        bucket = "fsdp_full"
+                    elif is_dtensor or tp_disjoint:
+                        bucket = self._sharded_grad_bucket(ref, tp_disjoint)
+                    else:
+                        bucket = "other"
+                    plan[bucket][1 if is_dtensor else 0].append(param)
+                self._grad_norm_bucket_cache = (cache_key, _weakref_or_identity(top_model), first_p, last_p, plan)
+            shards: dict[str, list[torch.Tensor]] = {}
+            for name, (plain_params, dtensor_params) in plan.items():
+                bucket_shards = [p.grad for p in plain_params if p.grad is not None]
+                if dtensor_params:
+                    bucket_shards.extend(p.grad._local_tensor for p in dtensor_params if p.grad is not None)
+                shards[name] = bucket_shards
+            return shards
+
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
-        shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        }
+        shards = {name: [] for name in bucket_names}
         for param in params:
             grad = param.grad
             if grad is None:

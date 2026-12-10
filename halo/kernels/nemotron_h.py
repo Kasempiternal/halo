@@ -3,7 +3,10 @@ sigmoid-biased top-k routing (forward and backward) for MoE routers."""
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -521,3 +524,208 @@ def fused_sigmoid_biased_topk(
             weights = weights / (weights.sum(dim=-1, keepdim=True) + norm_eps)
         return idx, weights * scaling
     return _FusedSigmoidBiasedTopKFunction.apply(logits, bias, top_k, norm_topk_prob, scaling, norm_eps)
+
+
+# ============================================================================================================
+# Fast BF16->FP32 TensorCore linear projection (MoE router) and single-pass ReLU^2 + rowwise FP8 quantization
+# ============================================================================================================
+
+
+@triton.jit(do_not_specialize=["M_dim"])
+def _bf16_to_fp32_mm_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M_dim,
+    N_dim,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_cm,
+    stride_cn,
+    K_dim: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        a = tl.load(
+            a_ptr + rm[:, None] * stride_am + rk[None, :] * stride_ak,
+            mask=(rm[:, None] < M_dim) & (rk[None, :] < K_dim),
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + rn[None, :] * stride_bn + rk[:, None] * stride_bk,
+            mask=(rn[None, :] < N_dim) & (rk[:, None] < K_dim),
+            other=0.0,
+        )
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+    tl.store(
+        c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn,
+        acc,
+        mask=(rm[:, None] < M_dim) & (rn[None, :] < N_dim),
+    )
+
+
+class _FastBF16ToFP32Linear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        x_in = x if x.stride(-1) == 1 else x.contiguous()
+        w_in = weight if weight.stride(-1) == 1 else weight.contiguous()
+        m, k = x_in.shape
+        n = w_in.shape[0]
+        out = torch.empty((m, n), device=x_in.device, dtype=torch.float32)
+        if m > 0 and n > 0:
+            grid = (triton.cdiv(m, 128), triton.cdiv(n, 128))
+            _bf16_to_fp32_mm_kernel[grid](
+                x_in,
+                w_in,
+                out,
+                m,
+                n,
+                x_in.stride(0),
+                x_in.stride(1),
+                w_in.stride(0),
+                w_in.stride(1),
+                out.stride(0),
+                out.stride(1),
+                K_dim=k,
+                BLOCK_M=128,
+                BLOCK_N=128,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=3,
+            )
+        ctx.save_for_backward(x_in, w_in)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x_in, w_in = ctx.saved_tensors
+        dy_bf16 = grad_output.to(torch.bfloat16)
+        dx = torch.matmul(dy_bf16, w_in) if ctx.needs_input_grad[0] else None
+        dw = torch.matmul(dy_bf16.t(), x_in) if ctx.needs_input_grad[1] else None
+        return dx, dw
+
+
+def fast_bf16_to_fp32_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """BF16 TensorCore linear returning fp32 logits without upcasting inputs to fp32."""
+    if x.is_cuda and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and x.ndim == 2:
+        return _FastBF16ToFP32Linear.apply(x, weight)
+    ctx = torch.amp.autocast("cuda", enabled=False) if x.is_cuda else contextlib.nullcontext()
+    with ctx:
+        return F.linear(x.float(), weight.float())
+
+
+@triton.jit(do_not_specialize=["M_rows"])
+def _relu2_fp8_rowwise_kernel(
+    x_ptr,
+    y_ptr,
+    scale_ptr,
+    M_rows,
+    K_cols,
+    stride_xm,
+    stride_ym,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass ``relu(x)^2`` and dynamic per-row E4M3FN quantization in one HBM read/write."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M_rows:
+        return
+    offs = tl.arange(0, BLOCK_K)
+    mask = offs < K_cols
+    x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+    r = tl.maximum(x, 0.0)
+    y = r * r
+    amax = tl.max(tl.where(mask, y, 0.0), axis=0)
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_scale = 1.0 / scale
+    q = tl.clamp(y * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(scale_ptr + row, scale)
+    tl.store(y_ptr + row * stride_ym + offs, q, mask=mask)
+
+
+@triton.jit(do_not_specialize=["M_rows"])
+def _relu2_fp8_rowwise_chunked_kernel(
+    x_ptr,
+    y_ptr,
+    scale_ptr,
+    M_rows,
+    stride_xm,
+    stride_ym,
+    K_cols: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Chunked fallback for wide rows (``K_cols > 4096``) exceeding single-block SRAM budget."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M_rows:
+        return
+    amax = 0.0
+    for k0 in range(0, K_cols, BLOCK_K):
+        offs = k0 + tl.arange(0, BLOCK_K)
+        mask = offs < K_cols
+        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        y = r * r
+        amax = tl.maximum(amax, tl.max(tl.where(mask, y, 0.0), axis=0))
+    scale = tl.maximum(amax / 448.0, 1e-12)
+    inv_scale = 1.0 / scale
+    tl.store(scale_ptr + row, scale)
+    for k0 in range(0, K_cols, BLOCK_K):
+        offs = k0 + tl.arange(0, BLOCK_K)
+        mask = offs < K_cols
+        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        y = r * r
+        q = tl.clamp(y * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(y_ptr + row * stride_ym + offs, q, mask=mask)
+
+
+def fused_relu2_fp8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``relu(x)^2`` and dynamic per-row FP8 E4M3FN ``(y_fp8, row_scale_fp32)``."""
+    k_cols = x.shape[-1]
+    x_2d = x.reshape(-1, k_cols)
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    m_rows = x_2d.shape[0]
+    if not x.is_cuda:
+        y = torch.relu(x_2d.float()).square()
+        scale = (y.amax(dim=-1) / 448.0).clamp_min(1e-12)
+        y_fp8 = (y / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return y_fp8.view(x.shape), scale.view(x.shape[:-1])
+    y_fp8 = torch.empty((m_rows, k_cols), device=x.device, dtype=torch.float8_e4m3fn)
+    row_scale = torch.empty((m_rows,), device=x.device, dtype=torch.float32)
+    if m_rows > 0 and k_cols > 0:
+        if k_cols <= 4096:
+            block_k = max(16, triton.next_power_of_2(k_cols))
+            _relu2_fp8_rowwise_kernel[(m_rows,)](
+                x_2d,
+                y_fp8,
+                row_scale,
+                m_rows,
+                k_cols,
+                x_2d.stride(0),
+                y_fp8.stride(0),
+                BLOCK_K=block_k,
+                num_warps=4 if block_k <= 2048 else 8,
+            )
+        else:
+            _relu2_fp8_rowwise_chunked_kernel[(m_rows,)](
+                x_2d,
+                y_fp8,
+                row_scale,
+                m_rows,
+                x_2d.stride(0),
+                y_fp8.stride(0),
+                K_cols=k_cols,
+                BLOCK_K=1024,
+                num_warps=4,
+            )
+    return y_fp8.view(x.shape), row_scale.view(x.shape[:-1])

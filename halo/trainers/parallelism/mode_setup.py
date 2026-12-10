@@ -11,8 +11,11 @@ import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
+from halo.distributed.ep_replicated_sync import EPReplicatedGradSync
+from halo.distributed.expert_parallel.moe_layer.grad_sync import detach_ep_layer_grad_hooks
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
+from halo.env import env_flag, env_positive_float
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -206,6 +209,33 @@ class ModeSetupMixin:
         config = self.parallelism_config
         # Rank-block width, not the global world (identical without PP).
         if config.stage_world_size <= 1:
+            return
+        if (
+            env_flag("HALO_EP_REPLICATED_NON_EXPERT", False)
+            and self._ep_config is not None
+            and not config.is_tp_mode
+            and not config.is_cp_mode
+            and not config.is_pp_mode
+            and config.stage_world_size == self._ep_config.ep_group_size > 1
+            and not config.experts_fsdp_managed
+        ):
+            top_model = self._top_level_model()
+            detached = detach_ep_layer_grad_hooks(top_model)
+            sync_mgr = EPReplicatedGradSync(
+                top_model,
+                expert_param_ids=self._get_sharded_expert_param_ids(),
+                group=self._ep_config.dp_scope_group,
+                fp32_reduce=config.fsdp_reduces_in_fp32,
+                bucket_mb=env_positive_float("HALO_EP_REPLICATED_BUCKET_MB", 256.0),
+            )
+            self._fsdp_wrapped = False
+            self._ep_replicated_sync = sync_mgr
+            if is_global_main_process():
+                logger.info(
+                    f"✓ EPReplicatedGradSync installed for 1D EP={self._ep_config.ep_group_size} "
+                    f"({len(sync_mgr.params)} replicated non-expert params across {len(sync_mgr.buckets)} buckets, "
+                    f"detached {detached} per-layer EP hooks, FSDP2 skipped)"
+                )
             return
         self._apply_ep_aware_dp_fsdp2(
             self.model,

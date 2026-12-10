@@ -13,6 +13,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import (
     DeepEPBackend,
+    _ElasticBackend,
     build_ep_backend,
     deep_ep,
     deep_ep_available,
@@ -79,9 +80,15 @@ def _wire_ready(t: torch.Tensor, dispatcher) -> torch.Tensor:
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        _wire_ready(grad_recv_x, ctx.dispatcher), grad_recv_topk_weights, ctx.handle
-    )
+    slot = getattr(ctx, "arena_slot", 0)
+    if slot == 0:
+        grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
+            _wire_ready(grad_recv_x, ctx.dispatcher), grad_recv_topk_weights, ctx.handle
+        )
+    else:
+        grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
+            _wire_ready(grad_recv_x, ctx.dispatcher), grad_recv_topk_weights, ctx.handle, slot=slot
+        )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x, grad_topk_weights
@@ -89,7 +96,11 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    slot = getattr(ctx, "arena_slot", 0)
+    if slot == 0:
+        grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    else:
+        grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle, slot=slot)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -99,43 +110,79 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     """DeepEP dispatch; its backward is a combine. The handle and receive counts pass through as non-tensor outputs."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
+    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, arena_slot: int = 0):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(
             torch.long if isinstance(dispatcher.backend, EPAllGatherBackend) else deep_ep().topk_idx_t
         )
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights
-        )
+        if arena_slot == 0:
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
+                x, topk_idx, topk_weights
+            )
+        else:
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
+                x, topk_idx, topk_weights, slot=arena_slot
+            )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.arena_slot = arena_slot
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None
+        return grad_x, None, grad_topk_weights, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
     """DeepEP combine; its backward is a dispatch reusing the layout ``handle`` carries."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        dispatcher,
+        bias: torch.Tensor | None = None,
+        arena_slot: int = 0,
+    ):
         x = _wire_ready(x, dispatcher)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        use_bias = (
+            bias is not None
+            and isinstance(dispatcher.backend, _ElasticBackend)
+            and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
+        )
+        if use_bias:
+            combined_x = dispatcher.backend.combine_forward(
+                x, topk_weights, handle, bias=bias.contiguous(), slot=arena_slot
+            )
+        else:
+            if arena_slot == 0:
+                combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+            else:
+                combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle, slot=arena_slot)
+            if bias is not None:
+                combined_x = combined_x + bias
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.arena_slot = arena_slot
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         return combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None
+        grad_x = _combine_backward(ctx, grad_combined_x)
+        grad_bias = None
+        if ctx.has_bias and ctx.needs_input_grad[4]:
+            grad_bias = grad_combined_x if grad_combined_x.dtype == ctx.bias_dtype else grad_combined_x.to(ctx.bias_dtype)
+        return grad_x, None, None, None, grad_bias, None
 
 
 class ReplayDispatchFunction(torch.autograd.Function):
@@ -152,41 +199,60 @@ class ReplayDispatchFunction(torch.autograd.Function):
         cached_recv_topk_idx,
         cached_recv_topk_weights,
         cached_handle,
+        arena_slot: int = 0,
     ):
         ctx.dispatcher = dispatcher
         ctx.handle = cached_handle
         ctx.input_dtype = x.dtype
+        ctx.arena_slot = arena_slot
         return cached_recv_x, cached_recv_topk_idx, cached_recv_topk_weights, cached_handle
 
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None, None, None
 
 
 class ReplayCombineFunction(torch.autograd.Function):
     """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
+    def forward(
+        ctx,
+        x,
+        topk_weights,
+        handle,
+        dispatcher,
+        cached_combined_x,
+        bias: torch.Tensor | None = None,
+        arena_slot: int = 0,
+    ):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.arena_slot = arena_slot
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None
+        grad_x = _combine_backward(ctx, grad_combined_x)
+        grad_bias = None
+        if ctx.has_bias and ctx.needs_input_grad[5]:
+            grad_bias = grad_combined_x if grad_combined_x.dtype == ctx.bias_dtype else grad_combined_x.to(ctx.bias_dtype)
+        return grad_x, None, None, None, None, grad_bias, None
 
 
 class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
-    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
+    def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int, arena_slot: int = 0):
         self.ep_config = ep_config
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
+        self.arena_slot = arena_slot
         # Under expert TP each ETP group dispatches within its own sub-EP group; without it this is the EP group.
         self.dispatch_group = ep_config.dispatch_ep_group
         self.ep_size = ep_config.ep_size
@@ -233,13 +299,22 @@ class DeepEPDispatcher:
             return attached
         return None
 
-    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
+    def dispatch(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        owner: nn.Module,
+        arena_slot: int | None = None,
+    ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
+        slot_idx = self.arena_slot if arena_slot is None else arena_slot
         scope = active_recompute_scope()
         if scope is None and owner.training and in_backward_pass():
             raise RuntimeError(
@@ -259,11 +334,12 @@ class DeepEPDispatcher:
                 slot["recv_topk_idx"],
                 slot["recv_topk_weights"],
                 slot["handle"],
+                slot_idx,
             )
             return (*replayed, slot["recv_counts"])
-        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        self._ensure_buffer(x.shape[0], topk_idx.shape[1], slot=slot_idx)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self
+            x, topk_idx, topk_weights, self, slot_idx
         )
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
@@ -277,30 +353,165 @@ class DeepEPDispatcher:
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
-    def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
+    def _ensure_buffer(self, num_tokens: int, num_topk: int, *, slot: int = 0) -> None:
         """COLLECTIVE over the EP group."""
         _release_uninitialized_memory_fill()
-        self.backend.ensure(num_tokens, num_topk, deterministic=_deterministic_dispatch())
+        deterministic = _deterministic_dispatch()
+        if slot == 0:
+            self.backend.ensure(num_tokens, num_topk, deterministic=deterministic)
+        else:
+            self.backend.ensure_slot(slot, num_tokens, num_topk, deterministic)
         if not self._live:
             _live_dispatchers[id(self)] = self
             self._live = True
 
+    def ensure_slot(self, slot: int, num_tokens: int, num_topk: int) -> None:
+        """COLLECTIVE over the EP group. Build or grow the arena for ``slot``."""
+        if self._noop:
+            return
+        self._ensure_buffer(num_tokens, num_topk, slot=slot)
+
     def combine(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        owner: nn.Module,
+        bias: torch.Tensor | None = None,
+        arena_slot: int | None = None,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
         ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
         if self._noop:
-            return x
+            return x if bias is None else x + bias
+        slot_idx = self.arena_slot if arena_slot is None else arena_slot
         scope = active_recompute_scope()
         if scope is None:
-            return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            return DeepEPCombineFunction.apply(x, topk_weights, handle, self, bias, slot_idx)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
-        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], bias, slot_idx)
+        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self, bias, slot_idx)
         slot["combined"] = combined.detach()
         return combined
+
+    def dispatch_async(
+        self,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        slot: int = 0,
+        do_cpu_sync: bool = False,
+        do_expand: bool = False,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        """Non-blocking DeepEP dispatch returning ``(recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap)``."""
+        if self._noop:
+            return x, topk_idx, topk_weights, None, None
+        x_in = (x[0].contiguous(), x[1].contiguous()) if isinstance(x, tuple) else x.contiguous()
+        num_tokens = x_in[0].shape[0] if isinstance(x_in, tuple) else x_in.shape[0]
+        topk_idx_in = topk_idx.contiguous().to(
+            torch.long if isinstance(self.backend, EPAllGatherBackend) else deep_ep().topk_idx_t
+        )
+        topk_weights_in = topk_weights.to(dtype=torch.float32).contiguous()
+        self._ensure_buffer(num_tokens, topk_idx_in.shape[1], slot=slot)
+        return self.backend.dispatch_async(
+            x_in,
+            topk_idx_in,
+            topk_weights_in,
+            slot=slot,
+            do_cpu_sync=do_cpu_sync,
+            do_expand=do_expand,
+            previous_event=previous_event,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            async_with_compute_stream=async_with_compute_stream,
+        )
+
+    def combine_async(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        slot: int = 0,
+        bias=None,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        """Non-blocking DeepEP combine returning ``(combined_x, event_overlap)``."""
+        if self._noop:
+            if bias is None:
+                return x, None
+            if isinstance(bias, tuple):
+                out = x
+                for b in bias:
+                    if b is not None:
+                        out = out + b
+                return out, None
+            return x + bias, None
+        x_wire = _wire_ready(x, self)
+        topk_weights_in = topk_weights.to(dtype=torch.float32).contiguous()
+        return self.backend.combine_async(
+            x_wire,
+            topk_weights_in,
+            handle,
+            slot=slot,
+            bias=bias,
+            previous_event=previous_event,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            async_with_compute_stream=async_with_compute_stream,
+        )
+
+    def combine_backward_async(
+        self,
+        grad_combined_x: torch.Tensor,
+        handle: object,
+        *,
+        slot: int = 0,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        """Non-blocking combine backward (dispatch reuse) returning ``(grad_x, event_overlap)``."""
+        if self._noop:
+            return grad_combined_x, None
+        return self.backend.combine_backward_async(
+            grad_combined_x.contiguous(),
+            handle,
+            slot=slot,
+            previous_event=previous_event,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            async_with_compute_stream=async_with_compute_stream,
+        )
+
+    def dispatch_backward_async(
+        self,
+        grad_recv_x: torch.Tensor,
+        grad_recv_topk_weights,
+        handle: object,
+        *,
+        slot: int = 0,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        """Non-blocking dispatch backward (combine) returning ``(grad_x, grad_w, event_overlap)``."""
+        if self._noop:
+            return grad_recv_x, grad_recv_topk_weights, None
+        return self.backend.dispatch_backward_async(
+            _wire_ready(grad_recv_x, self),
+            grad_recv_topk_weights,
+            handle,
+            slot=slot,
+            previous_event=previous_event,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            async_with_compute_stream=async_with_compute_stream,
+        )
 
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no

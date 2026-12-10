@@ -16,6 +16,8 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_flag
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -143,6 +145,8 @@ def _split_enable_kwargs(
     kwargs = dict(gradient_checkpointing_kwargs or {})
     every_n_layers = kwargs.pop("every_n_layers", every_n_layers)
     offload = kwargs.pop("offload", offload)
+    if env_flag("HALO_GC_NO_RNG", False):
+        kwargs.setdefault("preserve_rng_state", False)
     return kwargs or None, every_n_layers, offload
 
 
@@ -196,8 +200,9 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
+    no_rng_note = " (HALO_GC_NO_RNG=1: preserve_rng_state=False)" if env_flag("HALO_GC_NO_RNG", False) else ""
     logger.info(
-        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
+        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers}){no_rng_note}"
     )
 
 

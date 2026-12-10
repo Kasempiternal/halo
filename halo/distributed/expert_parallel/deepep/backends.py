@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.moe_permute import pad_hidden_width
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -132,13 +133,27 @@ class _ElasticArena(_Arena):
     """A DeepEP V2 ``ElasticBuffer``: receive-side and grow-only, ``ep_size × tokens/rank × (2·hidden + 4·top_k)``;
     shared only under the capacity dedup, which fixes one capacity for the whole forward."""
 
-    def __init__(self, group, key: tuple, padded_hidden: int, num_topk: int, num_qps: int, deterministic: bool):
+    def __init__(
+        self,
+        group,
+        key: tuple,
+        padded_hidden: int,
+        num_topk: int,
+        num_qps: int,
+        deterministic: bool,
+        arena_slot: int = 0,
+        allow_hybrid_mode: bool = True,
+        prefer_overlap_with_compute: bool = True,
+    ):
         super().__init__(group, key)
         self.padded_hidden = padded_hidden
         self.num_topk = num_topk
         self.num_qps = num_qps
         # DeepEP's deterministic mode places each received token by prefix sums, not an atomic claim.
         self.deterministic = deterministic
+        self.arena_slot = arena_slot
+        self.allow_hybrid_mode = allow_hybrid_mode
+        self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.capacity = 0
         # A grow retires the old buffer rather than freeing it: an in-flight microbatch's backward may still name
         # it until the optimizer step's backwards are done, where the trainer frees it (free_retired_ep_buffers).
@@ -147,6 +162,47 @@ class _ElasticArena(_Arena):
     @classmethod
     def is_shared(cls) -> bool:
         return EP_CAPACITY_DEDUP
+
+    @classmethod
+    def acquire(
+        cls,
+        group,
+        padded_hidden: int,
+        num_topk: int,
+        num_qps: int,
+        deterministic: bool,
+        arena_slot: int = 0,
+        allow_hybrid_mode: bool = True,
+        prefer_overlap_with_compute: bool = True,
+    ) -> Self:
+        key = (
+            cls.__name__,
+            id(group),
+            padded_hidden,
+            num_topk,
+            num_qps,
+            deterministic,
+            arena_slot,
+            allow_hybrid_mode,
+            prefer_overlap_with_compute,
+        )
+        arena = _Arena._registry.get(key) if cls.is_shared() else None
+        if not isinstance(arena, cls):
+            actual_key = key if cls.is_shared() else (*key, next(_arena_serial))
+            arena = cls(
+                group,
+                actual_key,
+                padded_hidden,
+                num_topk,
+                num_qps,
+                deterministic,
+                arena_slot=arena_slot,
+                allow_hybrid_mode=allow_hybrid_mode,
+                prefer_overlap_with_compute=prefer_overlap_with_compute,
+            )
+            _Arena._registry[arena.key] = arena
+        arena._users += 1
+        return arena
 
     def ensure(self, needed: int) -> bool:
         """Build or grow the buffer to ``needed`` tokens per rank (collective). True if it (re)built."""
@@ -167,6 +223,8 @@ class _ElasticArena(_Arena):
             hidden=self.padded_hidden,
             num_topk=self.num_topk,
             deterministic=self.deterministic,
+            allow_hybrid_mode=self.allow_hybrid_mode,
+            prefer_overlap_with_compute=self.prefer_overlap_with_compute,
             explicitly_destroy=True,
             # Dispatch asserts `num_qps <= num_allocated_qps`; 0 keeps DeepEP's automatic sizing.
             num_allocated_qps=self.num_qps,
@@ -217,6 +275,8 @@ def _configure_deepep_env(spans_domains: bool) -> None:
     if _deepep_env_configured:
         return
     _deepep_env_configured = True
+    if env_flag("HALO_DEEPEP_AVOID_RECORD_STREAM", False):
+        os.environ.setdefault("EP_AVOID_RECORD_STREAM", "1")
     if not os.environ.get("EP_DISABLE_GIN", "").strip():
         os.environ["EP_DISABLE_GIN"] = "0" if spans_domains else "1"
     elif is_global_main_process():
@@ -236,6 +296,18 @@ class DeepEPBackend(ABC):
     @property
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
+
+    def ensure_slot(self, slot: int, num_tokens: int, num_topk: int, deterministic: bool = False) -> None:
+        """COLLECTIVE over the EP group. Build or grow the arena for ``slot``."""
+        if slot != 0:
+            raise NotImplementedError(f"{type(self).__name__} does not support multi-slot arenas (slot={slot}).")
+        self.ensure(num_tokens, num_topk, deterministic=deterministic)
+
+    def buffer_for_slot(self, slot: int = 0):
+        """Return the underlying communication buffer for ``slot``."""
+        if slot != 0:
+            raise NotImplementedError(f"{type(self).__name__} does not support multi-slot arenas (slot={slot}).")
+        return self.buffer
 
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
@@ -274,40 +346,81 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
+        self._slot_arenas: dict[int, _ElasticArena] = {}
+        self._slot_num_topk: dict[int, int] = {}
+        self._slot_num_sms: dict[int, int] = {}
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
+    def _arena_for_slot(self, slot: int = 0) -> _ElasticArena | None:
+        if slot == 0:
+            return self._arena
+        return self._slot_arenas.get(slot)
+
+    def buffer_for_slot(self, slot: int = 0):
+        arena = self._arena_for_slot(slot)
+        return arena.buffer if arena is not None else None
+
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+        self.ensure_slot(0, num_tokens, num_topk, deterministic)
+
+    def ensure_slot(self, slot: int, num_tokens: int, num_topk: int, deterministic: bool = False) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
 
+        allow_hybrid = not (not d.spans_domains and env_flag("HALO_DEEPEP_INTRNODE_NO_HYBRID", False))
+        prefer_overlap = env_flag("HALO_DEEPEP_PREFER_OVERLAP", True)
+
+        arena = self._arena_for_slot(slot)
+        prev_topk = self._num_topk if slot == 0 else self._slot_num_topk.get(slot, 0)
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
-        new_kind = num_topk != self._num_topk or mode_changed
-        if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
+        mode_changed = arena is not None and (
+            arena.deterministic != deterministic
+            or arena.allow_hybrid_mode != allow_hybrid
+            or arena.prefer_overlap_with_compute != prefer_overlap
+        )
+        new_kind = num_topk != prev_topk or mode_changed
+        if arena is not None and arena.buffer is not None and needed <= arena.capacity and not new_kind:
             return
 
         _configure_deepep_env(d.spans_domains)
-        if self._arena is not None and new_kind:
-            self._arena.release(free_buffer=True)
-            self._arena = None
-        if self._arena is None:
-            self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+        if arena is not None and new_kind:
+            arena.release(free_buffer=True)
+            arena = None
+            self._slot_arenas.pop(slot, None)
+            if slot == 0:
+                self._arena = None
+        if arena is None:
+            arena = _ElasticArena.acquire(
+                d.dispatch_group,
+                self._padded_hidden,
+                num_topk,
+                DEEPEP_NUM_QPS,
+                deterministic,
+                arena_slot=slot,
+                allow_hybrid_mode=allow_hybrid,
+                prefer_overlap_with_compute=prefer_overlap,
             )
+            self._slot_arenas[slot] = arena
+            if slot == 0:
+                self._arena = arena
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
-        if needed > self._arena.capacity:
+        if needed > arena.capacity:
             target = arena_capacity(needed, spans_domains=d.spans_domains)
-        built = self._arena.ensure(target)
-        self._num_topk = num_topk
-        self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        built = arena.ensure(target)
+        sms = self._resolve_num_sms(num_topk, buf=arena.buffer)
+        self._slot_num_topk[slot] = num_topk
+        self._slot_num_sms[slot] = sms
+        if slot == 0:
+            self._num_topk = num_topk
+            self._resolved_num_sms = sms
         if built:
             if self._needs_pad and torch.cuda.is_available():
                 pad_hidden_width(torch.zeros((1, d.hidden_dim), device="cuda", dtype=torch.bfloat16), self._padded_hidden)
-            self._log_built(self._arena.capacity, deterministic)
+            self._log_built(arena.capacity, deterministic, slot=slot, num_sms=sms)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
@@ -326,6 +439,12 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
+        static_cap = env_non_negative_int("HALO_DEEPEP_STATIC_CAP", 0)
+        if static_cap > 0 and num_tokens <= static_cap and not d.spans_domains:
+            needed = ep_dispatch_capacity(static_cap)
+            if EP_CAPACITY_DEDUP:
+                capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
+            return needed
         cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
         needed = ep_dispatch_capacity(int(cap.item()))
@@ -333,11 +452,12 @@ class _ElasticBackend(DeepEPBackend):
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
 
-    def _resolve_num_sms(self, num_topk: int) -> int:
+    def _resolve_num_sms(self, num_topk: int, *, buf=None) -> int:
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
+        target_buf = self.buffer if buf is None else buf
         try:
-            sms = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            sms = target_buf.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
@@ -351,54 +471,267 @@ class _ElasticBackend(DeepEPBackend):
             sms = max(sms, 24)
         return sms
 
-    def _log_built(self, capacity: int, deterministic: bool) -> None:
+    def _log_built(self, capacity: int, deterministic: bool, *, slot: int = 0, num_sms: int | None = None) -> None:
         d = self._d
         mode = "inter-node (Gin)" if d.spans_domains else "intra-node (NVLink)"
         ep_tp = d.ep_config.expert_tp_size
         tp_info = f", expert_tp={ep_tp}" if ep_tp > 1 else ""
         pad_info = f", hidden_padded={self._padded_hidden}" if self._needs_pad else ""
-        scope = "shared by every MoE layer" if self._arena.is_shared() else "private to this layer"
+        arena = self._arena_for_slot(slot)
+        scope = "shared by every MoE layer" if (arena is not None and arena.is_shared()) else "private to this layer"
         det_info = ", deterministic dispatch" if deterministic else ""
+        slot_info = f", slot={slot}" if slot != 0 else ""
+        sms_val = self._resolved_num_sms if num_sms is None else num_sms
         logger.info(
-            f"DeepEP ElasticBuffer ({mode}, {scope}): ep_size={d.ep_size}, hidden={d.hidden_dim}"
-            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms}{tp_info}"
+            f"DeepEP ElasticBuffer ({mode}, {scope}{slot_info}): ep_size={d.ep_size}, hidden={d.hidden_dim}"
+            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={sms_val}{tp_info}"
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
-        recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+    def _pad_wire_input(self, x):
+        if isinstance(x, tuple):
+            return (self._pad(x[0]), x[1])
+        return self._pad(x)
+
+    def _slice_wire_output(self, x):
+        if isinstance(x, tuple):
+            return (self._slice(x[0]), x[1])
+        return self._slice(x)
+
+    def _pad_bias(self, bias):
+        if bias is None:
+            return None
+        if isinstance(bias, tuple):
+            return tuple(self._pad(b) if b is not None else None for b in bias)
+        return self._pad(bias)
+
+    @staticmethod
+    def _add_eager_bias(out: torch.Tensor, bias) -> torch.Tensor:
+        if bias is None:
+            return out
+        if isinstance(bias, tuple):
+            for b in bias:
+                if b is not None:
+                    out = out + b
+            return out
+        return out + bias
+
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, slot: int = 0):
+        arena = self._arena_for_slot(slot)
+        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
+        recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer_for_slot(slot).dispatch(
+            self._pad_wire_input(x),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
-            num_max_tokens_per_rank=self._arena.capacity,
-            num_sms=self._resolved_num_sms,
+            num_max_tokens_per_rank=arena.capacity,
+            num_sms=num_sms,
             num_qps=DEEPEP_NUM_QPS,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+        return self._slice_wire_output(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, *, slot: int = 0):
+        grad_x, grad_w, _ = self.buffer_for_slot(slot).combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
 
-    def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
-        )
-        return self._slice(combined_x)
+    def combine_forward(self, x, topk_weights, handle, *, bias=None, slot: int = 0):
+        x_wire = self._pad(x)
+        use_bias = bias is not None and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
+        kwargs = {"handle": handle, "topk_weights": topk_weights, "num_qps": DEEPEP_NUM_QPS}
+        if use_bias:
+            kwargs["bias"] = self._pad_bias(bias)
+        combined_x, _, _ = self.buffer_for_slot(slot).combine(x_wire, **kwargs)
+        out = self._slice(combined_x)
+        if bias is not None and not use_bias:
+            out = self._add_eager_bias(out, bias)
+        return out
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, slot: int = 0):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        grad_x, _, _, _, _ = self.buffer.dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
+        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
+        grad_x, _, _, _, _ = self.buffer_for_slot(slot).dispatch(
+            self._pad(grad_combined_x), handle=handle, num_sms=num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def dispatch_async(
+        self,
+        x,
+        topk_idx,
+        topk_weights,
+        *,
+        slot: int = 0,
+        do_cpu_sync: bool = False,
+        do_expand: bool = False,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+        already_padded: bool = False,
+    ):
+        arena = self._arena_for_slot(slot)
+        buf = self.buffer_for_slot(slot)
+        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
+        x_wire = x if already_padded else self._pad_wire_input(x)
+        # Capture AFTER padding when caller didn't pre-pad before capturing previous_event.
+        if async_with_compute_stream:
+            if previous_event is None or not already_padded:
+                previous_event = buf.capture()
+            allocate_on_comm_stream = True
+            comm_stream = buf.get_comm_stream()
+            if isinstance(x_wire, tuple):
+                for t in x_wire:
+                    if t is not None and t.is_cuda:
+                        t.record_stream(comm_stream)
+            elif x_wire.is_cuda:
+                x_wire.record_stream(comm_stream)
+            if topk_idx is not None and topk_idx.is_cuda:
+                topk_idx.record_stream(comm_stream)
+            if topk_weights is not None and topk_weights.is_cuda:
+                topk_weights.record_stream(comm_stream)
+        elif previous_event is not None:
+            allocate_on_comm_stream = True
+        recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap = buf.dispatch(
+            x_wire,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_experts=self._d.num_experts,
+            num_max_tokens_per_rank=arena.capacity,
+            num_sms=num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=previous_event,
+            async_with_compute_stream=async_with_compute_stream,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            do_cpu_sync=do_cpu_sync,
+            do_expand=do_expand,
+        )
+        return self._slice_wire_output(recv_x), recv_topk_idx, recv_topk_weights, handle, event_overlap
+
+    def combine_async(
+        self,
+        x,
+        topk_weights,
+        handle,
+        *,
+        slot: int = 0,
+        bias=None,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        buf = self.buffer_for_slot(slot)
+        x_wire = self._pad(x)
+        bias_wire = self._pad_bias(bias) if bias is not None else None
+        if async_with_compute_stream:
+            previous_event = buf.capture()
+            allocate_on_comm_stream = True
+            comm_stream = buf.get_comm_stream()
+            if x_wire.is_cuda:
+                x_wire.record_stream(comm_stream)
+            if topk_weights is not None and topk_weights.is_cuda:
+                topk_weights.record_stream(comm_stream)
+            if bias_wire is not None:
+                for b in (bias_wire if isinstance(bias_wire, tuple) else (bias_wire,)):
+                    if b is not None and b.is_cuda:
+                        b.record_stream(comm_stream)
+        elif previous_event is not None:
+            allocate_on_comm_stream = True
+        kwargs = {
+            "handle": handle,
+            "topk_weights": topk_weights,
+            "num_qps": DEEPEP_NUM_QPS,
+            "previous_event": previous_event,
+            "async_with_compute_stream": async_with_compute_stream,
+            "allocate_on_comm_stream": allocate_on_comm_stream,
+        }
+        if bias_wire is not None:
+            kwargs["bias"] = bias_wire
+        combined_x, _, event_overlap = buf.combine(x_wire, **kwargs)
+        return self._slice(combined_x), event_overlap
+
+    def combine_backward_async(
+        self,
+        grad_combined_x,
+        handle,
+        *,
+        slot: int = 0,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        buf = self.buffer_for_slot(slot)
+        gx_wire = self._pad(grad_combined_x)
+        if async_with_compute_stream:
+            previous_event = buf.capture()
+            allocate_on_comm_stream = True
+            if gx_wire.is_cuda:
+                gx_wire.record_stream(buf.get_comm_stream())
+        elif previous_event is not None:
+            allocate_on_comm_stream = True
+        num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
+        grad_x, _, _, _, event_overlap = buf.dispatch(
+            gx_wire,
+            handle=handle,
+            num_sms=num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=previous_event,
+            async_with_compute_stream=async_with_compute_stream,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+        )
+        return self._slice(grad_x), event_overlap
+
+    def dispatch_backward_async(
+        self,
+        grad_recv_x,
+        grad_recv_topk_weights,
+        handle,
+        *,
+        slot: int = 0,
+        previous_event=None,
+        allocate_on_comm_stream: bool = True,
+        async_with_compute_stream: bool = True,
+    ):
+        buf = self.buffer_for_slot(slot)
+        gx_wire = self._pad(grad_recv_x)
+        if async_with_compute_stream:
+            previous_event = buf.capture()
+            allocate_on_comm_stream = True
+            comm_stream = buf.get_comm_stream()
+            if gx_wire.is_cuda:
+                gx_wire.record_stream(comm_stream)
+            if grad_recv_topk_weights is not None and grad_recv_topk_weights.is_cuda:
+                grad_recv_topk_weights.record_stream(comm_stream)
+        elif previous_event is not None:
+            allocate_on_comm_stream = True
+        grad_x, grad_w, event_overlap = buf.combine(
+            gx_wire,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=previous_event,
+            async_with_compute_stream=async_with_compute_stream,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+        )
+        return self._slice(grad_x), grad_w, event_overlap
+
+    def destroy(self, *, free_buffer: bool) -> None:
+        arenas = list(self._slot_arenas.values())
+        self._slot_arenas.clear()
+        self._slot_num_topk.clear()
+        self._slot_num_sms.clear()
+        primary = self._arena
+        self._arena = None
+        seen: set[int] = set()
+        for arena in arenas:
+            seen.add(id(arena))
+            arena.release(free_buffer=free_buffer)
+        if primary is not None and id(primary) not in seen:
+            primary.release(free_buffer=free_buffer)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one coalesced Triton pass on CUDA, reusing a pre-padded
