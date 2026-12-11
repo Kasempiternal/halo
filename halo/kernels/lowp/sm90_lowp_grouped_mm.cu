@@ -7,8 +7,7 @@
 //     * TM=256/TN=128 (C_REGS=112) runs a single-buffered 4-HGMMA burst with late B-descriptor setup
 //       so all 4 HGMMAs issue back-to-back without C7512 1-by-1 serialization.
 //   - Epilogue geometry and tile metadata are deferred past the K-loop to minimize live K-loop registers.
-//   - Optional TM-contiguous FWD weight+scale layout (IS_CONTIG_W=true: single 1D TMA bulk copy per k64)
-//     and L2 evict-first / mbarrier suspend tuning knobs.
+//   - Optional TM-contiguous FWD weight+scale layout (IS_CONTIG_W=true: single 1D TMA bulk copy per k64).
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -413,79 +412,15 @@ __global__ void repack_mxfp8_kernel(
   }
 }
 
-// Reorder [E, Nb, Kb, 2048B/512B] -> [E, (Nb/2)/(n_cwg/2), Kb, n_cwg] pairing gate & up for FUSE_MODE=1.
-__global__ __launch_bounds__(128)
-void pack_nvfp4_fwd_contig_glu_kernel(
-    const uint4* __restrict__ w_src, const uint4* __restrict__ s_src,
-    uint4* __restrict__ w_dst, uint4* __restrict__ s_dst,
-    int Nb, int Kb, int n_cwg) {
-  const int kb = blockIdx.x, nb = blockIdx.y, e = blockIdx.z;
-  const int nb_half = Nb >> 1;
-  const int half_wg = n_cwg >> 1;
-  const int n_mt = nb_half / half_wg;
-  const int is_up = (nb >= nb_half) ? 1 : 0;
-  const int loc = is_up ? (nb - nb_half) : nb;
-  const int mt = loc / half_wg;
-  const int c = is_up * half_wg + (loc - mt * half_wg);
-  const int64_t src_blk = (int64_t(e) * Nb + nb) * Kb + kb;
-  const int64_t dst_blk = ((int64_t(e) * n_mt + mt) * Kb + kb) * n_cwg + c;
-  const int tid = threadIdx.x;
-  w_dst[dst_blk * 128 + tid] = w_src[src_blk * 128 + tid];
-  if (tid < 32) {
-    s_dst[dst_blk * 32 + tid] = s_src[src_blk * 32 + tid];
-  }
-}
-
-__device__ __forceinline__ float fast_ex2_g(float x) {
-  float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y;
-}
-__device__ __forceinline__ float fast_rcp_g(float x) {
-  float y; asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y;
-}
-__device__ __forceinline__ float fast_tanh_g(float x) {
-  float ax = fabsf(x);
-  float e = fast_ex2_g(ax * -2.8853900817779268147f);
-  return copysignf((1.0f - e) * fast_rcp_g(1.0f + e), x);
-}
-__device__ __forceinline__ float fast_sigmoid_g(float x) {
-  if (x >= 0.0f) return fast_rcp_g(1.0f + fast_ex2_g(x * -1.4426950408889634074f));
-  float e = fast_ex2_g(x * 1.4426950408889634074f);
-  return e * fast_rcp_g(1.0f + e);
-}
-__device__ __forceinline__ void unpack_bf2_g(uint32_t p, float& a, float& b) {
-  a = __uint_as_float(p << 16);
-  b = __uint_as_float(p & 0xFFFF0000u);
-}
-__device__ __forceinline__ uint4 ld_g128_cs(const void* p) {
-  uint4 v;
-  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  return v;
-}
-__device__ __forceinline__ void st_g128_cs(void* p, uint4 v) {
-  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
-               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-
-__global__ __launch_bounds__(256)
-void reduce_dw_parts_kernel(const float* __restrict__ parts, float* __restrict__ out, int64_t n_rows, int n_blk) {
-  int64_t row = int64_t(blockIdx.x) * 256 + threadIdx.x;
-  if (row >= n_rows) return;
-  const float* p = parts + row * n_blk;
-  float s = 0.0f;
-  for (int b = 0; b < n_blk; ++b) s += p[b];
-  out[row] = s;
-}
-
 // --- Unified RS-WGMMA Persistent Grouped GEMM Kernel (v9) ---
 constexpr int MAX_LPT_PAIRS = 1024;
 
-// FUSE_MODE: 0 = plain GEMM; SCHED_MODE: 0 = 2-bucket LPT, 1 = L2_GROUP (all multi inline), 2 = L2_HYBRID (inline multi tails except final 2-wave reserve)
+// SCHED_MODE: 0 = 2-bucket LPT, 1 = L2_GROUP (all multi inline).
 template <
     int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
     bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
     bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W,
-    int FUSE_MODE = 0, int SCHED_MODE = 0>
+    int SCHED_MODE = 0>
 __global__ __launch_bounds__((1 + TM / 64) * 128, 1)
 void sm90_lowp_grouped_v9_kernel(
     const __grid_constant__ CUtensorMap tma_x,
@@ -496,12 +431,7 @@ void sm90_lowp_grouped_v9_kernel(
     __nv_bfloat16* __restrict__ Y,
     int E,
     int N_w,
-    int K_w,
-    __nv_bfloat16* __restrict__ aux_out = nullptr,
-    const __nv_bfloat16* __restrict__ aux_in = nullptr,
-    const __nv_bfloat16* __restrict__ wt_in = nullptr,
-    float* __restrict__ dw_part = nullptr,
-    float gc = 0.0f, float uc = 0.0f, float inv_gc = 0.0f, float inv_uc = 0.0f)
+    int K_w)
 {
   static_assert(TM == 128 || TM == 192 || TM == 256);
   static_assert(!HAS_SBF16 || IS_NVFP4);
@@ -556,7 +486,7 @@ void sm90_lowp_grouped_v9_kernel(
   const int n_k_tiles = K_red >> 6;
 
   if (tid == 0) {
-    int n_multi = 0, n_full = 0, n_mhalf = 0, n_shalf = 0, acc_p = 0;
+    int n_multi = 0, n_full = 0, acc_p = 0;
     st_s32(prefix_s_u32, 0u);
     for (int e = 0; e < E; ++e) {
       int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
@@ -570,73 +500,37 @@ void sm90_lowp_grouped_v9_kernel(
         if constexpr (SCHED_MODE == 1) {
           if (np >= 2) n_multi += np;
           else if (last_full) ++n_full;
-        } else if constexpr (SCHED_MODE == 2) {
-          if (np >= 2) {
-            if (!last_full) ++n_mhalf;
-          } else if (!last_full) {
-            ++n_shalf;
-          }
         } else {
           n_full += (np - 1) + (last_full ? 1 : 0);
         }
       }
     }
     if (acc_p <= MAX_LPT_PAIRS) {
-      if constexpr (SCHED_MODE == 2) {
-        int wave_pairs = (int(gridDim.x) + n_m_tiles - 1) / n_m_tiles;
-        int target_tail = wave_pairs * 2;
-        int defer_mhalf = (target_tail > n_shalf) ? (target_tail - n_shalf) : 0;
-        if (defer_mhalf > n_mhalf) defer_mhalf = n_mhalf;
-        int inline_left = n_mhalf - defer_mhalf;
-        int pf = 0, ph = acc_p - n_shalf - defer_mhalf;
-        for (int e = 0; e < E; ++e) {
-          int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
-          int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
-          int cnt = m1 - m0;
-          if (cnt <= 0) continue;
-          int np = (cnt + TN_HI - 1) / TN_HI;
+      int pm = 0, pf = (SCHED_MODE == 1) ? n_multi : 0, ph = (SCHED_MODE == 1) ? (n_multi + n_full) : n_full;
+      for (int e = 0; e < E; ++e) {
+        int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
+        int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
+        int cnt = m1 - m0;
+        if (cnt <= 0) continue;
+        int np = (cnt + TN_HI - 1) / TN_HI;
+        if constexpr (SCHED_MODE == 1) {
+          if (np >= 2) {
+            for (int nt = 0; nt < np; ++nt) {
+              uint32_t is_full = ((cnt - nt * TN_HI) > TN_LO) ? 1u : 0u;
+              st_s32(pairs_s_u32 + uint32_t(pm++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (is_full << 26));
+            }
+          } else {
+            uint32_t is_full = (cnt > TN_LO) ? 1u : 0u;
+            int dst_p = is_full ? pf++ : ph++;
+            st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (is_full << 26));
+          }
+        } else {
           for (int nt = 0; nt < np - 1; ++nt) {
             st_s32(pairs_s_u32 + uint32_t(pf++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (1u << 26));
           }
           uint32_t is_full = ((cnt - (np - 1) * TN_HI) > TN_LO) ? 1u : 0u;
-          int dst_p;
-          if (is_full) {
-            dst_p = pf++;
-          } else if (np >= 2 && inline_left > 0) {
-            --inline_left;
-            dst_p = pf++;
-          } else {
-            dst_p = ph++;
-          }
+          int dst_p = is_full ? pf++ : ph++;
           st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (uint32_t(np - 1) << 10) | (is_full << 26));
-        }
-      } else {
-        int pm = 0, pf = (SCHED_MODE == 1) ? n_multi : 0, ph = (SCHED_MODE == 1) ? (n_multi + n_full) : n_full;
-        for (int e = 0; e < E; ++e) {
-          int m0 = (e == 0) ? 0 : int(ld_s32(offs_s_u32 + uint32_t(e - 1) * 4u));
-          int m1 = int(ld_s32(offs_s_u32 + uint32_t(e) * 4u));
-          int cnt = m1 - m0;
-          if (cnt <= 0) continue;
-          int np = (cnt + TN_HI - 1) / TN_HI;
-          if constexpr (SCHED_MODE == 1) {
-            if (np >= 2) {
-              for (int nt = 0; nt < np; ++nt) {
-                uint32_t is_full = ((cnt - nt * TN_HI) > TN_LO) ? 1u : 0u;
-                st_s32(pairs_s_u32 + uint32_t(pm++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (is_full << 26));
-              }
-            } else {
-              uint32_t is_full = (cnt > TN_LO) ? 1u : 0u;
-              int dst_p = is_full ? pf++ : ph++;
-              st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (is_full << 26));
-            }
-          } else {
-            for (int nt = 0; nt < np - 1; ++nt) {
-              st_s32(pairs_s_u32 + uint32_t(pf++) * 4u, uint32_t(e) | (uint32_t(nt) << 10) | (1u << 26));
-            }
-            uint32_t is_full = ((cnt - (np - 1) * TN_HI) > TN_LO) ? 1u : 0u;
-            int dst_p = is_full ? pf++ : ph++;
-            st_s32(pairs_s_u32 + uint32_t(dst_p) * 4u, uint32_t(e) | (uint32_t(np - 1) << 10) | (is_full << 26));
-          }
         }
       }
     }
@@ -707,13 +601,6 @@ void sm90_lowp_grouped_v9_kernel(
         sp = S_pack + b0 * S_BLK_B;
         w_step = w_row_bytes;
         s_step = s_row_bytes;
-      } else if constexpr (FUSE_MODE == 1) {
-        constexpr int HALF_WG = (N_CWG > 1) ? (N_CWG / 2) : 1;
-        int64_t b0 = (int64_t(e) * Nb + int64_t(m_tile * HALF_WG)) * Kb;
-        wp = W_pack + b0 * W_BLK_B;
-        sp = S_pack + b0 * S_BLK_B;
-        w_step = W_BLK_B;
-        s_step = S_BLK_B;
       } else {
         int64_t b0 = (int64_t(e) * Nb + int64_t(m_tile * N_CWG)) * Kb;
         wp = W_pack + b0 * W_BLK_B;
@@ -736,16 +623,6 @@ void sm90_lowp_grouped_v9_kernel(
         if constexpr (IS_CONTIG_W || IS_DGRAD) {
           cp_async_bulk_1d<EVICT_W>(sw_dst, wp, fbar, W_STAGE_BYTES, l2_pol);
           cp_async_bulk_1d<EVICT_W>(ss_dst, sp, fbar, S_STAGE_BYTES, l2_pol);
-        } else if constexpr (FUSE_MODE == 1) {
-          constexpr int HALF_WG = (N_CWG > 1) ? (N_CWG / 2) : 1;
-          const int nb_half = Nb >> 1;
-          #pragma unroll
-          for (int c = 0; c < HALF_WG; ++c) {
-            cp_async_bulk_1d<EVICT_W>(sw_dst + uint32_t(c) * W_BLK_B, wp + int64_t(c) * w_row_bytes, fbar, W_BLK_B, l2_pol);
-            cp_async_bulk_1d<EVICT_W>(ss_dst + uint32_t(c) * S_BLK_B, sp + int64_t(c) * s_row_bytes, fbar, S_BLK_B, l2_pol);
-            cp_async_bulk_1d<EVICT_W>(sw_dst + uint32_t(HALF_WG + c) * W_BLK_B, wp + int64_t(nb_half + c) * w_row_bytes, fbar, W_BLK_B, l2_pol);
-            cp_async_bulk_1d<EVICT_W>(ss_dst + uint32_t(HALF_WG + c) * S_BLK_B, sp + int64_t(nb_half + c) * s_row_bytes, fbar, S_BLK_B, l2_pol);
-          }
         } else {
           #pragma unroll
           for (int c = 0; c < N_CWG; ++c) {
@@ -1030,138 +907,21 @@ void sm90_lowp_grouped_v9_kernel(
             st_s32(cur_sC + (uint32_t(r_dst) * 32u + (uint32_t(c_pair0) ^ swz)) * 4u, pair0);
             st_s32(cur_sC + (uint32_t(r_dst) * 32u + (uint32_t(c_pair8) ^ swz)) * 4u, pair8);
           }
-          if constexpr (FUSE_MODE == 1) {
-            constexpr int HALF_WG = (N_CWG > 1) ? (N_CWG / 2) : 1;
-            const int half_m = M_out >> 1;
-            const bool is_gate = (c_wg < HALF_WG);
-            const int pair_slot = is_gate ? c_wg : (c_wg - HALF_WG);
-            const int act_col0 = (m0_out >> 1) + pair_slot * 64;
-            const int gu_col0 = is_gate ? act_col0 : (half_m + act_col0);
-            if constexpr (HALF_WG == 1) {
-              named_bar_sync<2, 256>();
-            } else {
-              if (pair_slot == 0) named_bar_sync<2, 256>();
-              else                named_bar_sync<3, 256>();
+          wg_bar();
+          #pragma unroll
+          for (int it = 0; it < 2; ++it) {
+            int lin = ltid + it * 128;
+            int r_loc = lin >> 3;
+            int c_vec = lin & 7;
+            int r_exp = n0_tok + n_sub0 + r_loc;
+            if (r_exp < tok_len) {
+              uint32_t swz_vec = uint32_t(c_vec ^ (r_loc & 7));
+              uint4 val = ld_s128(cur_sC + (uint32_t(r_loc) * 8u + swz_vec) * 16u);
+              *reinterpret_cast<uint4*>(Y + int64_t(tok_start + r_exp) * M_out + wg_col0 + c_vec * 8) = val;
             }
-            const uint32_t up_sC = sC_base_u32 + uint32_t(pair_slot + HALF_WG) * SC_WG_BYTES +
-                                   (DBL_SC ? uint32_t(sc_buf) * SC_BUF_BYTES : 0u);
-            #pragma unroll 1
-            for (int it = 0; it < 2; ++it) {
-              int lin = ltid + it * 128;
-              int r_loc = lin >> 3;
-              int c_vec = lin & 7;
-              int r_exp = n0_tok + n_sub0 + r_loc;
-              if (r_exp < tok_len) {
-                int64_t g_row = int64_t(tok_start + r_exp);
-                uint32_t off_s = (uint32_t(r_loc) * 8u + uint32_t(c_vec ^ (r_loc & 7))) * 16u;
-                uint4 val = ld_s128(cur_sC + off_s);
-                *reinterpret_cast<uint4*>(Y + g_row * M_out + gu_col0 + c_vec * 8) = val;
-                if (is_gate) {
-                  uint4 uval = ld_s128(up_sC + off_s);
-                  uint32_t gp[4] = {val.x, val.y, val.z, val.w};
-                  uint32_t up[4] = {uval.x, uval.y, uval.z, uval.w};
-                  uint32_t op[4];
-                  #pragma unroll
-                  for (int p = 0; p < 4; ++p) {
-                    float g0, g1, u0, u1;
-                    unpack_bf2_g(gp[p], g0, g1);
-                    unpack_bf2_g(up[p], u0, u1);
-                    float o0 = (fast_tanh_g(g0 * inv_gc) * gc) * fast_sigmoid_g(g0) * (fast_tanh_g(u0 * inv_uc) * uc);
-                    float o1 = (fast_tanh_g(g1 * inv_gc) * gc) * fast_sigmoid_g(g1) * (fast_tanh_g(u1 * inv_uc) * uc);
-                    op[p] = pack_bf2(o0, o1);
-                  }
-                  *reinterpret_cast<uint4*>(aux_out + g_row * half_m + act_col0 + c_vec * 8) =
-                      make_uint4(op[0], op[1], op[2], op[3]);
-                }
-              }
-            }
-            if constexpr (DBL_SC) {
-              sc_buf ^= 1;
-            } else {
-              if constexpr (HALF_WG == 1) named_bar_sync<2, 256>();
-              else { if (pair_slot == 0) named_bar_sync<2, 256>(); else named_bar_sync<3, 256>(); }
-            }
-          } else if constexpr (FUSE_MODE == 2) {
-            wg_bar();
-            const int gu_str = M_out << 1;
-            const int n_blk = M_out >> 6;
-            const int blk_idx = wg_col0 >> 6;
-            #pragma unroll 1
-            for (int it = 0; it < 2; ++it) {
-              int lin = ltid + it * 128;
-              int r_loc = lin >> 3;
-              int c_vec = lin & 7;
-              int r_exp = n0_tok + n_sub0 + r_loc;
-              float dw_sum = 0.0f;
-              if (r_exp < tok_len) {
-                int64_t g_row = int64_t(tok_start + r_exp);
-                int col = wg_col0 + c_vec * 8;
-                uint32_t swz_vec = uint32_t(c_vec ^ (r_loc & 7));
-                uint4 uval = ld_s128(cur_sC + (uint32_t(r_loc) * 8u + swz_vec) * 16u);
-                uint4 gval = ld_g128_cs(aux_in + g_row * gu_str + col);
-                uint4 vval = ld_g128_cs(aux_in + g_row * gu_str + M_out + col);
-                float w_row = (aux_out != nullptr) ? __bfloat162float(wt_in[g_row]) : 0.0f;
-                uint32_t dp[4] = {uval.x, uval.y, uval.z, uval.w};
-                uint32_t gp[4] = {gval.x, gval.y, gval.z, gval.w};
-                uint32_t up[4] = {vval.x, vval.y, vval.z, vval.w};
-                uint32_t dgp[4], dup[4];
-                #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                  float gv[2], uv[2], dv[2], dg[2], du[2];
-                  unpack_bf2_g(gp[p], gv[0], gv[1]);
-                  unpack_bf2_g(up[p], uv[0], uv[1]);
-                  unpack_bf2_g(dp[p], dv[0], dv[1]);
-                  #pragma unroll
-                  for (int j = 0; j < 2; ++j) {
-                    float g = gv[j], u = uv[j], ug = dv[j];
-                    float tg = fast_tanh_g(g * inv_gc);
-                    float tu = fast_tanh_g(u * inv_uc);
-                    float uc_u = tu * uc;
-                    float s = fast_sigmoid_g(g);
-                    float act_g = (tg * gc) * s;
-                    float act_out = act_g * uc_u;
-                    float ao = __bfloat162float(__float2bfloat16(act_out));
-                    dw_sum = fmaf(ug, ao, dw_sum);
-                    float dout = w_row * ug;
-                    dg[j] = dout * uc_u * fmaf(1.0f - tg * tg, s, act_g * (1.0f - s));
-                    du[j] = dout * act_g * (1.0f - tu * tu);
-                  }
-                  dgp[p] = pack_bf2(dg[0], dg[1]);
-                  dup[p] = pack_bf2(du[0], du[1]);
-                }
-                if (aux_out != nullptr) {
-                  st_g128_cs(aux_out + g_row * gu_str + col, make_uint4(dgp[0], dgp[1], dgp[2], dgp[3]));
-                  st_g128_cs(aux_out + g_row * gu_str + M_out + col, make_uint4(dup[0], dup[1], dup[2], dup[3]));
-                }
-              }
-              if (dw_part != nullptr) {
-                dw_sum += __shfl_xor_sync(0xFFFFFFFFu, dw_sum, 4);
-                dw_sum += __shfl_xor_sync(0xFFFFFFFFu, dw_sum, 2);
-                dw_sum += __shfl_xor_sync(0xFFFFFFFFu, dw_sum, 1);
-                if (c_vec == 0 && r_exp < tok_len) {
-                  dw_part[int64_t(tok_start + r_exp) * n_blk + blk_idx] = dw_sum;
-                }
-              }
-            }
-            if constexpr (DBL_SC) sc_buf ^= 1;
-            else                  wg_bar();
-          } else {
-            wg_bar();
-            #pragma unroll
-            for (int it = 0; it < 2; ++it) {
-              int lin = ltid + it * 128;
-              int r_loc = lin >> 3;
-              int c_vec = lin & 7;
-              int r_exp = n0_tok + n_sub0 + r_loc;
-              if (r_exp < tok_len) {
-                uint32_t swz_vec = uint32_t(c_vec ^ (r_loc & 7));
-                uint4 val = ld_s128(cur_sC + (uint32_t(r_loc) * 8u + swz_vec) * 16u);
-                *reinterpret_cast<uint4*>(Y + int64_t(tok_start + r_exp) * M_out + wg_col0 + c_vec * 8) = val;
-              }
-            }
-            if constexpr (DBL_SC) sc_buf ^= 1;
-            else                  wg_bar();
           }
+          if constexpr (DBL_SC) sc_buf ^= 1;
+          else                  wg_bar();
         }
       }
     };
@@ -1194,13 +954,10 @@ template <
     int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
     bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
     bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W,
-    int FUSE_MODE = 0, int SCHED_MODE = 0>
+    int SCHED_MODE = 0>
 void launch_v9(
     torch::Tensor X, torch::Tensor W, torch::Tensor S, c10::optional<torch::Tensor> GS,
-    torch::Tensor offs, __nv_bfloat16* y_ptr,
-    __nv_bfloat16* aux_out = nullptr, const __nv_bfloat16* aux_in = nullptr,
-    const __nv_bfloat16* wt_in = nullptr, float* dw_part = nullptr,
-    float gc = 0.0f, float uc = 0.0f) {
+    torch::Tensor offs, torch::Tensor Y) {
   constexpr int N_CWG = TM / 64;
   constexpr int THREADS = (1 + N_CWG) * 128;
   constexpr int W_BLK_B = IS_NVFP4 ? 2048 : 4096;
@@ -1227,7 +984,7 @@ void launch_v9(
   encode_tma_x_2d(&tma_x, X.data_ptr(), X.size(0), K_red, BOX_ROWS);
 
   auto kernel = sm90_lowp_grouped_v9_kernel<
-      TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, FUSE_MODE, SCHED_MODE>;
+      TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, SCHED_MODE>;
   static uint64_t configured_mask = 0;
   static std::mutex cfg_mu;
   uint64_t bit = (dev < 64) ? (uint64_t(1) << dev) : 0ull;
@@ -1241,29 +998,16 @@ void launch_v9(
     }
   }
   auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
-  float inv_gc = (FUSE_MODE > 0) ? float(1.0 / double(gc)) : 0.0f;
-  float inv_uc = (FUSE_MODE > 0) ? float(1.0 / double(uc)) : 0.0f;
   kernel<<<sms, THREADS, smem_bytes, stream>>>(
       tma_x,
       reinterpret_cast<const uint8_t*>(W.data_ptr()),
       reinterpret_cast<const uint8_t*>(S.data_ptr()),
       GS.has_value() ? GS->data_ptr<float>() : nullptr,
       offs.data_ptr<int32_t>(),
-      y_ptr,
-      E, N_w, K_w, aux_out, aux_in, wt_in, dw_part, gc, uc, inv_gc, inv_uc);
+      reinterpret_cast<__nv_bfloat16*>(Y.data_ptr()),
+      E, N_w, K_w);
   cudaError_t err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "sm90_lowp_grouped_v9_kernel launch failed: ", cudaGetErrorString(err));
-}
-
-template <
-    int TM, int TN_HI, int TN_LO, int STAGES, bool DBL_SC,
-    bool IS_NVFP4, bool HAS_SBF16, bool IS_DGRAD,
-    bool IS_CONTIG_W, bool USE_SUSPEND, bool EVICT_W, int SCHED_MODE = 0>
-void launch_v9(
-    torch::Tensor X, torch::Tensor W, torch::Tensor S, c10::optional<torch::Tensor> GS,
-    torch::Tensor offs, torch::Tensor Y) {
-  launch_v9<TM, TN_HI, TN_LO, STAGES, DBL_SC, IS_NVFP4, HAS_SBF16, IS_DGRAD, IS_CONTIG_W, USE_SUSPEND, EVICT_W, 0, SCHED_MODE>(
-      X, W, S, GS, offs, reinterpret_cast<__nv_bfloat16*>(Y.data_ptr()));
 }
 
 std::tuple<torch::Tensor, torch::Tensor> repack_bank(
@@ -1367,16 +1111,9 @@ torch::Tensor nvfp4_grouped_mm_v9(
   else if (cfg >= 3 && cfg <= 5 && (M_out % 192) != 0) cfg = 0;
   const bool cw = !is_dgrad && ((flags & 1) != 0);
   const bool l2g = (flags & 8) != 0;
-  const bool l2h = (flags & 16) != 0;
   if (has_sbf16) {
     if (!is_dgrad) {
-      if (l2h && cw) {
-        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, true, false, false, 2>(X, W, S, GS, offs, Y);
-        else          launch_v9<192, 192,  96, 6, true, true, true, false, true, false, false, 2>(X, W, S, GS, offs, Y);
-      } else if (l2h) {
-        if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, 2>(X, W, S, GS, offs, Y);
-        else          launch_v9<192, 192,  96, 6, true, true, true, false, false, false, false, 2>(X, W, S, GS, offs, Y);
-      } else if (l2g && !cw) {
+      if (l2g && !cw) {
         if (cfg == 2) launch_v9<128, 256, 128, 5, true, true, true, false, false, false, false, 1>(X, W, S, GS, offs, Y);
         else          launch_v9<192, 192,  96, 6, true, true, true, false, false, false, false, 1>(X, W, S, GS, offs, Y);
       } else if (cw) {
@@ -1399,10 +1136,7 @@ torch::Tensor nvfp4_grouped_mm_v9(
         }
       }
     } else {
-      if (l2h) {
-        if (cfg == 5) launch_v9<192, 192,  96, 6, true, true, true, true, false, false, false, 2>(X, W, S, GS, offs, Y);
-        else          launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, 2>(X, W, S, GS, offs, Y);
-      } else if (l2g) {
+      if (l2g) {
         if (cfg == 5) launch_v9<192, 192,  96, 6, true, true, true, true, false, false, false, 1>(X, W, S, GS, offs, Y);
         else          launch_v9<128, 256, 128, 5, true, true, true, true, false, false, false, 1>(X, W, S, GS, offs, Y);
       } else switch (cfg) {
@@ -1450,16 +1184,12 @@ torch::Tensor mxfp8_grouped_mm_v9_ex(
   if (cfg == 7 && (M_out % 256) != 0) cfg = ((M_out % 192) == 0) ? 4 : 0;
   else if ((cfg == 4 || cfg == 5) && (M_out % 192) != 0) cfg = 0;
   const bool cw = !is_dgrad && ((flags & 1) != 0);
-  const bool l2h = (flags & 16) != 0;
   if (!is_dgrad) {
     if (cw) {
       if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 4) launch_v9<192, 128,  64, 6, true,  false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else               launch_v9<128, 256, 128, 5, false, false, false, false, true, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
-    } else if (l2h) {
-      if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
-      else          launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
     } else {
       if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
@@ -1468,24 +1198,13 @@ torch::Tensor mxfp8_grouped_mm_v9_ex(
       else               launch_v9<128, 256, 128, 5, false, false, false, false, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
     }
   } else {
-    if (l2h) {
-      if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, true, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
-      else          launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false, 2>(X, W, S, c10::nullopt, offs, Y);
-    } else {
-      if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
+    if (cfg == 7)      launch_v9<256, 128,  64, 5, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 5) launch_v9<192, 192,  96, 5, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 4) launch_v9<192, 128,  64, 6, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else if (cfg == 0) launch_v9<128, 128,  64, 7, true,  false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
       else               launch_v9<128, 256, 128, 5, false, false, false, true, false, false, false, 0>(X, W, S, c10::nullopt, offs, Y);
-    }
   }
   return Y;
-}
-
-torch::Tensor mxfp8_grouped_mm_v9(
-    torch::Tensor X, torch::Tensor W, torch::Tensor S,
-    torch::Tensor offs, bool is_dgrad, int cfg) {
-  return mxfp8_grouped_mm_v9_ex(X, W, S, offs, is_dgrad, cfg, 0);
 }
 
 } // namespace halo_sm90_lowp
@@ -1496,6 +1215,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_nvfp4_fwd_contig", &halo_sm90_lowp::pack_nvfp4_fwd_contig, "TM-contiguous FWD NVFP4 weight+scale cache");
   m.def("pack_mxfp8_fwd_contig", &halo_sm90_lowp::pack_mxfp8_fwd_contig, "TM-contiguous FWD MXFP8 weight+scale cache");
   m.def("nvfp4_grouped_mm_v9", &halo_sm90_lowp::nvfp4_grouped_mm_v9, "SM90 v9 NVFP4 grouped GEMM");
-  m.def("mxfp8_grouped_mm_v9", &halo_sm90_lowp::mxfp8_grouped_mm_v9, "SM90 v9 MXFP8 grouped GEMM");
   m.def("mxfp8_grouped_mm_v9_ex", &halo_sm90_lowp::mxfp8_grouped_mm_v9_ex, "SM90 v9 MXFP8 grouped GEMM with flags");
 }

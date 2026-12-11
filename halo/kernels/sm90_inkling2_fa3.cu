@@ -347,11 +347,7 @@ __device__ __forceinline__ void load_64x128_sw128(
   }
 }
 
-// ============================================================================
-// 1. SM90a Warp-Specialized FA3 FORWARD (BM=128 = 2 consumer WGs x 64, BN=64)
-//    Shares K/V/RP across both consumer WGs -> 2x lower K/V HBM traffic!
-//    On-the-fly Toeplitz shear via wgmma.m64n64k16 -> ZERO rb_view HBM traffic!
-// ============================================================================
+// 1. SM90a Warp-Specialized FA3 FORWARD (BM=128 = 2 consumer WGs x 64, BN=64): shares K/V/RP across both consumer WGs + on-the-fly Toeplitz shear (zero rb_view HBM traffic).
 template <int STAGES, bool IS_SLIDING, bool HAS_FIRST_KEY, bool HAS_PADDING>
 __global__ __launch_bounds__(384, 1)
 void sm90_fa3_fwd_kernel(
@@ -714,10 +710,7 @@ void sm90_fa3_fwd_kernel(
   }
 }
 
-// ============================================================================
-// 2. SM90a Warp-Specialized FA3 BWD_DKV (BN=64 per WG = 128 K/V rows per CTA, BM=64)
-//    Computes S^T = K @ Q^T and dP^T = V @ dO^T -> P^T, dS^T directly in RS-WGMMA A regs!
-// ============================================================================
+// 2. SM90a Warp-Specialized FA3 BWD_DKV (BN=64 per WG = 128 K/V rows per CTA, BM=64): computes S^T=K@Q^T and dP^T=V@dO^T directly in RS-WGMMA A regs.
 template <int STAGES, bool IS_SLIDING, bool HAS_FIRST_KEY, bool HAS_DOC_END, bool HAS_PADDING>
 __global__ __launch_bounds__(384, 1)
 void sm90_fa3_bwd_dkv_kernel(
@@ -1102,11 +1095,7 @@ void sm90_fa3_bwd_dkv_kernel(
   }
 }
 
-// ============================================================================
-// 3. SM90a Warp-Specialized FA3 BWD_DQ_DRS (BM=64 per CTA or 128=2 WGs, BN=64)
-//    Fuses drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] directly in 8 FP32 regs!
-//    Deletes db_view + _drs_from_dbskew completely!
-// ============================================================================
+// 3. SM90a Warp-Specialized FA3 BWD_DQ_DRS (BM=64 per CTA or 128=2 WGs, BN=64): fuses drs[64, 16] += U_ds[64, 128] @ rp_slice[128, 16] directly in 8 FP32 regs (no db_view HBM).
 
 template <int STAGES, bool IS_SLIDING, bool HAS_FIRST_KEY, bool HAS_PADDING, bool WRITE_DRS>
 __global__ __launch_bounds__(384, 1)
@@ -1583,6 +1572,7 @@ void fa3_fwd(
     torch::Tensor Out, torch::Tensor LSE,
     double scaling, int extent, int window, bool is_sliding) {
   const int B = Q.size(0), H = Q.size(1), S = Q.size(2), H_kv = K.size(1);
+  if (B <= 0 || S <= 0) return;
   const int gs = H / H_kv;
   const int dev = Q.device().index();
   CUtensorMap tk, tv;
@@ -1639,6 +1629,7 @@ void fa3_bwd_dkv(
     torch::Tensor dK, torch::Tensor dV,
     double scaling, int extent, int window, bool is_sliding) {
   const int B = Q.size(0), H = Q.size(1), S = Q.size(2), H_kv = K.size(1);
+  if (B <= 0 || S <= 0) return;
   const int gs = H / H_kv;
   const int dev = Q.device().index();
   constexpr int ST = 4;
@@ -1704,6 +1695,7 @@ void fa3_bwd_dq_drs(
     torch::Tensor dQ, c10::optional<torch::Tensor> dRS,
     double scaling, int extent, int window, bool is_sliding) {
   const int B = Q.size(0), H = Q.size(1), S = Q.size(2), H_kv = K.size(1);
+  if (B <= 0 || S <= 0) return;
   const int gs = H / H_kv;
   const int dev = Q.device().index();
   CUtensorMap tk, tv;

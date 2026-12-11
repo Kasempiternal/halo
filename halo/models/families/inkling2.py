@@ -1301,6 +1301,21 @@ def _layer_uses_fused_msg_ln(layer: nn.Module) -> bool:
     return all(ln.weight.is_cuda and not ln.weight.requires_grad and _is_plain_tensor(ln.weight) for ln in lns)
 
 
+def _allocator_aware_free_vram(device: torch.device) -> tuple[int, int, int]:
+    """Return ``(total_bytes, alloc_bytes, avail_bytes)`` respecting PyTorch's cache and external GPU pressure."""
+    total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    alloc_bytes = int(torch.cuda.memory_allocated(device))
+    avail_bytes = max(0, total_bytes - alloc_bytes)
+    if getattr(device, "type", None) == "cuda":
+        try:
+            free_cuda = int(torch.cuda.mem_get_info(device)[0])
+            reserved_bytes = int(torch.cuda.memory_reserved(device))
+            avail_bytes = min(avail_bytes, free_cuda + max(0, reserved_bytes - alloc_bytes))
+        except RuntimeError:
+            pass
+    return total_bytes, alloc_bytes, avail_bytes
+
+
 def _plan_inkling2_gc(
     text_model: nn.Module,
     call_gc_flags: list[bool],
@@ -1335,8 +1350,7 @@ def _plan_inkling2_gc(
     )
     opt_reserve = max(64 << 20, 2 * trainable_bytes + (64 << 20)) + missing_grad_bytes
 
-    total_bytes = torch.cuda.get_device_properties(device).total_memory
-    alloc_bytes = torch.cuda.memory_allocated(device)
+    total_bytes, alloc_bytes, avail_bytes = _allocator_aware_free_vram(device)
 
     emb_mod = getattr(text_model, "embed_tokens", None)
     run_dtype = dtype if dtype is not None else (emb_mod.weight.dtype if emb_mod is not None else torch.bfloat16)
@@ -1366,7 +1380,7 @@ def _plan_inkling2_gc(
     num_hoist_passes = max(0, int(getattr(cfg, "loop_num_passes", 1)) - 1)
     hoisted_msg_b = ((num_hoist_passes + 1) * 7 * boundary_b) if (num_hoist_passes > 0 and fused_msg_ln) else 0
     shared_blocks_b = 10 * boundary_b + hoisted_msg_b
-    budget = total_bytes - alloc_bytes - opt_reserve - n_ckpt * boundary_b - shared_blocks_b - transient_b - safety_floor
+    budget = avail_bytes - opt_reserve - n_ckpt * boundary_b - shared_blocks_b - transient_b - safety_floor
 
     if budget < 0:
         need_offload = min(n_ckpt, (-budget + boundary_b - 1) // boundary_b)
@@ -1921,9 +1935,8 @@ def _text_model_forward(upstream):
 
         # Paired fwd/bwd CUDA graph capture on static-shape single-GPU LoRA runs (handles both input_ids and frozen
         # VLM inputs_embeds, incl. PEFT's enable_input_require_grads hook on frozen embed_tokens).
-        total_mem = torch.cuda.get_device_properties(device).total_memory
-        alloc_mem = torch.cuda.memory_allocated(device)
-        cg_max_tokens = 16384 if alloc_mem <= int(total_mem * 0.55) else 8192
+        total_mem, _alloc_mem, avail_mem = _allocator_aware_free_vram(device)
+        cg_max_tokens = 16384 if (total_mem - avail_mem) <= int(total_mem * 0.55) else 8192
         cg_ckpt_ok = all(m != "offload" for m in plan)
         cg_eligible = (
             cg_allowed

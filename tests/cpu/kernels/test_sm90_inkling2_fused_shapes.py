@@ -261,8 +261,6 @@ def test_sm90_inkling2_fused_cuda_source_and_hygiene_contracts(monkeypatch):
     for export in (
         "sigmoid_gate_bf16_fwd",
         "sigmoid_gate_bf16_bwd",
-        "sigmoid_gate_2304_bf16_fwd",
-        "sigmoid_gate_2304_bf16_bwd",
         "dual_rms_norm_cat_fwd_2304",
         "dual_rms_norm_bwd_add_2304",
         "head_norm_bf16_fwd",

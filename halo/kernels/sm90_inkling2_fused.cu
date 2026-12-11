@@ -1,6 +1,5 @@
 // Exact-width & vectorized CUDA kernels for Inkling-2-Mini LoRA SFT:
 //   - softcapped_silu_{fwd,bwd_adjoint} (128-bit/64-bit vectorized, exact ex2+rcp_rn tanh < 1.2e-7 abs err)
-//   - gather_reduce_2304_bf16 (288 threads = 9 warps, 1x inv_map/weight load per row)
 //   - block_attn_res_{fwd,bwd}_2304 (1-pass full-row in registers, zero 4096 padding, K in 1..5, Q in 1..4)
 //   - dual_rms_norm_cat_fwd_2304 & dual_rms_norm_bwd_add_2304 (288T exact, 1-barrier dual reduction, zero 4096 padding)
 //   - sigmoid_gate_bf16_{fwd,bwd} (exact 3072 ILP=2 192T, exact 2304 288T, general cols%8==0 256T)
@@ -154,9 +153,7 @@ __device__ __forceinline__ float block_sum_288(float v, float* smem) {
   return res;
 }
 
-// ============================================================================
 // 1. Softcapped SiLU GLU Forward & Adjoint Backward (W % 8 == 0 / W == 1152)
-// ============================================================================
 __global__ __launch_bounds__(288)
 void softcapped_silu_fwd_1152_288_kernel(
     const __nv_bfloat16* __restrict__ gate,
@@ -269,54 +266,7 @@ void softcapped_silu_bwd_adjoint_1152_kernel(
   }
 }
 
-// ============================================================================
-// 2. Exact-2304 Gather-Reduce (top_k=8, 1x inv_map/weight read per CTA!)
-// ============================================================================
-template <bool HAS_WEIGHT, int TOP_K>
-__global__ __launch_bounds__(288)
-void gather_reduce_2304_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    const __nv_bfloat16* __restrict__ weight,
-    const int64_t* __restrict__ inv_map,
-    __nv_bfloat16* __restrict__ out,
-    int64_t n_out, int64_t n_src)
-{
-  const int64_t row = blockIdx.x;
-  if (row >= n_out) return;
-  __shared__ int64_t s_idx[TOP_K];
-  __shared__ float s_w[TOP_K];
-  if (threadIdx.x < TOP_K) {
-    int64_t j = inv_map[row * TOP_K + threadIdx.x];
-    s_idx[threadIdx.x] = j;
-    if constexpr (HAS_WEIGHT) {
-      s_w[threadIdx.x] = (j < n_src) ? __bfloat162float(weight[j]) : 0.0f;
-    }
-  }
-  __syncthreads();
-  const int col = threadIdx.x << 3;
-  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  #pragma unroll
-  for (int k = 0; k < TOP_K; ++k) {
-    int64_t j = s_idx[k];
-    if (j < n_src) {
-      float v[8];
-      load8_bf16(src + j * kH + col, v);
-      if constexpr (HAS_WEIGHT) {
-        float w = s_w[k];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = fmaf(w, v[i], acc[i]);
-      } else {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] += v[i];
-      }
-    }
-  }
-  store8_bf16_cs(out + row * kH + col, acc);
-}
-
-// ============================================================================
-// 3. Exact-2304 1-Pass Full-Row BlockAttnRes Forward & Backward (K in 1..5, Q in 1..4)
-// ============================================================================
+// 2. Exact-2304 1-Pass Full-Row BlockAttnRes Forward & Backward (K in 1..5, Q in 1..4)
 struct PtrList5 {
   const void* p[5];
   int64_t s[5];
@@ -545,9 +495,7 @@ void block_attn_res_bwd_2304_kernel(
   }
 }
 
-// ============================================================================
-// 4. Pass-Hoisted Zero-m Algebraic MessageInput + MessageGate Suite (H=2304, R=64)
-// ============================================================================
+// 3. Pass-Hoisted Zero-m Algebraic MessageInput + MessageGate Suite (H=2304, R=64)
 template <int K>
 __global__ __launch_bounds__(288)
 void hoist_msg_norm_gram_2304_kernel(
@@ -1133,11 +1081,7 @@ void tanh_mix_rmsnorm_bwd_2304_kernel(
   store8_bf16_cs(dfm + row * (2 * kH) + kH + col, dgv);
 }
 
-// ============================================================================
-// 5. Fused 3-head (Q, K, V) zero-m tanh_mix_rmsnorm_{fwd,bwd}_2304
-//    Reads U_f32 ONCE and reads/writes du_acc ONCE across all 3 heads (and for
-//    SHARE_H=true sliding layers, reads h ONCE and writes dh ONCE as well!).
-// ============================================================================
+// 4. Fused 3-head (Q, K, V) zero-m tanh_mix_rmsnorm_{fwd,bwd}_2304 (reads U_f32 and du_acc once).
 template <int K, bool SHARE_H>
 __global__ __launch_bounds__(288)
 void tanh_mix_rmsnorm_fwd_zerom_qkv_2304_kernel(
@@ -1414,9 +1358,7 @@ void tanh_mix_rmsnorm_bwd_zerom_qkv_2304_kernel(
   }
 }
 
-// ============================================================================
-// 6. Streaming non-allocating BF16 row gather (H=2304, pins [T, 2304] in L2!)
-// ============================================================================
+// 5. Streaming non-allocating BF16 row gather (H=2304, pins [T, 2304] in L2)
 template <typename IdxT>
 __global__ __launch_bounds__(288)
 void gather_2304_bf16_ilp2_kernel(
@@ -1451,7 +1393,7 @@ void gather_2304_bf16_ilp2_kernel(
   }
 }
 
-template <typename IdxT, bool L2_256B>
+template <typename IdxT>
 __global__ __launch_bounds__(288)
 void gather_2304_bf16_cs_kernel(
     const __nv_bfloat16* __restrict__ src,
@@ -1464,23 +1406,15 @@ void gather_2304_bf16_cs_kernel(
   const int64_t sr = int64_t(idx[row]);
   const int col = threadIdx.x << 3;
   uint4 v;
-  if constexpr (L2_256B) {
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(src + sr * kH + col));
-  } else {
-    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(src + sr * kH + col));
-  }
+  asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(src + sr * kH + col));
   asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
                :: "l"(out + row * kH + col), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
 }
 
-// ============================================================================
-// 7. Vectorized 128-bit 4-tap causal depthwise short conv (fwd & bwd_dx, H%8==0)
-// ============================================================================
+// 6. Vectorized 128-bit 4-tap causal depthwise short conv (fwd & bwd_dx, H%8==0)
 __device__ __forceinline__ int read_pos_i32(const void* p, int64_t idx, bool pos_i64) {
   return pos_i64 ? int(reinterpret_cast<const int64_t*>(p)[idx]) : reinterpret_cast<const int32_t*>(p)[idx];
 }
@@ -1681,10 +1615,7 @@ void short_conv_k4_bwd_dx_kernel(
   }
 }
 
-// ============================================================================
-// 8. Zero-sort deterministic CUDA MoE counting sort (E=128, top_k=8)
-//    Bitwise identical ordering to Triton _counting_sort, ~10x faster at 1024x1!
-// ============================================================================
+// 7. Zero-sort deterministic CUDA MoE counting sort (E=128, top_k=8)
 constexpr int kSortBlkRows = 32;
 constexpr int kSortBlkSlots = kSortBlkRows * 8; // 256 (fits uint8_t rank 0..255!)
 
@@ -2507,25 +2438,6 @@ void softcapped_silu_bwd_adjoint_1152(
   #undef RUN_GLU
 }
 
-torch::Tensor gather_reduce_2304_k8(
-    torch::Tensor src, torch::Tensor inv_map, c10::optional<torch::Tensor> weight) {
-  int64_t n_out = inv_map.size(0);
-  auto out = torch::empty({n_out, kH}, src.options());
-  if (n_out == 0) return out;
-  auto st = c10::cuda::getCurrentCUDAStream(src.device().index()).stream();
-  auto* sp = reinterpret_cast<const __nv_bfloat16*>(src.data_ptr());
-  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-  auto* ip = inv_map.data_ptr<int64_t>();
-  if (weight.has_value()) {
-    gather_reduce_2304_bf16_kernel<true, 8><<<int(n_out), kThreads, 0, st>>>(
-        sp, reinterpret_cast<const __nv_bfloat16*>(weight->data_ptr()), ip, op, n_out, src.size(0));
-  } else {
-    gather_reduce_2304_bf16_kernel<false, 8><<<int(n_out), kThreads, 0, st>>>(
-        sp, nullptr, ip, op, n_out, src.size(0));
-  }
-  return out;
-}
-
 std::tuple<std::vector<torch::Tensor>, torch::Tensor, torch::Tensor> block_attn_res_fwd_2304(
     std::vector<torch::Tensor> xs, torch::Tensor query, double eps, double inv_sqrt_h) {
   int K = int(xs.size());
@@ -2916,32 +2828,23 @@ void tanh_mix_rmsnorm_bwd_zerom_qkv_2304(
   #undef RUN_QKVB
 }
 
-template <bool L2_256B>
-static torch::Tensor gather_2304_bf16_impl(torch::Tensor src, torch::Tensor idx) {
+torch::Tensor gather_2304_bf16_cs(torch::Tensor src, torch::Tensor idx) {
   int64_t n_out = idx.size(0);
   auto out = torch::empty({n_out, kH}, src.options());
   if (n_out == 0) return out;
   auto st = c10::cuda::getCurrentCUDAStream(src.device().index()).stream();
   const auto* sp = reinterpret_cast<const __nv_bfloat16*>(src.data_ptr());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-  if (!L2_256B && n_out >= 32768) {
+  if (n_out >= 32768) {
     int grid = int((n_out + 1) >> 1);
     if (idx.scalar_type() == torch::kInt64) gather_2304_bf16_ilp2_kernel<int64_t><<<grid, kThreads, 0, st>>>(sp, idx.data_ptr<int64_t>(), op, n_out);
     else gather_2304_bf16_ilp2_kernel<int32_t><<<grid, kThreads, 0, st>>>(sp, idx.data_ptr<int32_t>(), op, n_out);
   } else if (idx.scalar_type() == torch::kInt64) {
-    gather_2304_bf16_cs_kernel<int64_t, L2_256B><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int64_t>(), op, n_out);
+    gather_2304_bf16_cs_kernel<int64_t><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int64_t>(), op, n_out);
   } else {
-    gather_2304_bf16_cs_kernel<int32_t, L2_256B><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int32_t>(), op, n_out);
+    gather_2304_bf16_cs_kernel<int32_t><<<int(n_out), kThreads, 0, st>>>(sp, idx.data_ptr<int32_t>(), op, n_out);
   }
   return out;
-}
-
-torch::Tensor gather_2304_bf16_cs(torch::Tensor src, torch::Tensor idx) {
-  return gather_2304_bf16_impl<false>(src, idx);
-}
-
-torch::Tensor gather_2304_bf16_l2(torch::Tensor src, torch::Tensor idx) {
-  return gather_2304_bf16_impl<true>(src, idx);
 }
 
 template <int STRIP_T>
@@ -3249,15 +3152,6 @@ void sigmoid_gate_bf16_bwd(
   }
 }
 
-void sigmoid_gate_2304_bf16_fwd(torch::Tensor a, torch::Tensor g, torch::Tensor y) {
-  sigmoid_gate_bf16_fwd(a, g, y);
-}
-
-void sigmoid_gate_2304_bf16_bwd(
-    torch::Tensor a, torch::Tensor g, torch::Tensor dy, torch::Tensor da, torch::Tensor dg) {
-  sigmoid_gate_bf16_bwd(a, g, dy, da, dg);
-}
-
 template <int TG>
 static void dispatch_head_norm_fwd(
     const __nv_bfloat16* x, const void* sc, bool sc_bf, const void* pos, bool pos_i64,
@@ -3381,7 +3275,6 @@ void rms_norm_bwd_dx_2304(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("softcapped_silu_fwd", &halo_ink2_fused::softcapped_silu_fwd);
   m.def("softcapped_silu_bwd_adjoint_1152", &halo_ink2_fused::softcapped_silu_bwd_adjoint_1152);
-  m.def("gather_reduce_2304_k8", &halo_ink2_fused::gather_reduce_2304_k8);
   m.def("block_attn_res_fwd_2304", &halo_ink2_fused::block_attn_res_fwd_2304);
   m.def("block_attn_res_bwd_2304", &halo_ink2_fused::block_attn_res_bwd_2304);
   m.def("hoist_msg_norm_gram_2304", &halo_ink2_fused::hoist_msg_norm_gram_2304);
@@ -3398,7 +3291,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tanh_mix_rmsnorm_fwd_2304", &halo_ink2_fused::tanh_mix_rmsnorm_fwd_2304);
   m.def("tanh_mix_rmsnorm_bwd_2304", &halo_ink2_fused::tanh_mix_rmsnorm_bwd_2304);
   m.def("gather_2304_bf16_cs", &halo_ink2_fused::gather_2304_bf16_cs);
-  m.def("gather_2304_bf16_l2", &halo_ink2_fused::gather_2304_bf16_l2);
   m.def("short_conv_k4_fwd", &halo_ink2_fused::short_conv_k4_fwd);
   m.def("short_conv_k4_bwd_dx", &halo_ink2_fused::short_conv_k4_bwd_dx);
   m.def("moe_counting_sort_128_k8", &halo_ink2_fused::moe_counting_sort_128_k8);
@@ -3408,8 +3300,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dual_rms_norm_bwd_add_2304", &halo_ink2_fused::dual_rms_norm_bwd_add_2304);
   m.def("sigmoid_gate_bf16_fwd", &halo_ink2_fused::sigmoid_gate_bf16_fwd);
   m.def("sigmoid_gate_bf16_bwd", &halo_ink2_fused::sigmoid_gate_bf16_bwd);
-  m.def("sigmoid_gate_2304_bf16_fwd", &halo_ink2_fused::sigmoid_gate_2304_bf16_fwd);
-  m.def("sigmoid_gate_2304_bf16_bwd", &halo_ink2_fused::sigmoid_gate_2304_bf16_bwd);
   m.def("head_norm_bf16_fwd", &halo_ink2_fused::head_norm_bf16_fwd);
   m.def("head_norm_bf16_bwd", &halo_ink2_fused::head_norm_bf16_bwd);
 }

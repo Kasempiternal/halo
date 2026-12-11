@@ -214,15 +214,22 @@ writeup: "https://halo-silicon-wall.lovable.app"
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Team: @Kasempiternal (team lead), @jusKnows (co-author, SM90a RS-WGMMA and FA3 kernel architecture). Measured cleanly in a single container from committed code HEAD a4c4e8c49bfc51c4d208f8a43fede63bcd8f6e5c on 1x NVIDIA H100 80GB HBM3 inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 with full gradient_checkpointing: true strictly honored across all 48 looped layers."
+agents: []
+notes: "Team: @Kasempiternal (team lead), @jusKnows (co-author, SM90a RS-WGMMA and FA3 kernel architecture). Measured cleanly in a single container from committed code HEAD a4c4e8c49bfc51c4d208f8a43fede63bcd8f6e5c on 1x NVIDIA H100 80GB HBM3 inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 with full gradient_checkpointing: true strictly honored across all 48 looped layers. trajectories: [] — no unredacted agent session transcripts are attached; all optimization experiments, ablations, and verification runs were driven interactively by @Kasempiternal and @jusKnows and are fully documented in competition/SUBMISSION.md and the public writeup (https://halo-silicon-wall.lovable.app)."
 limitations: >-
   Custom SM90a RS-WGMMA NVFP4/MXFP8 grouped GEMMs and SM90a FA3 relative-attention kernels target Hopper
   (SM90a) CUDA BF16 LoRA training over frozen quantized experts and fall back cleanly to Triton/PyTorch paths
-  on non-Hopper GPUs, CPU, eval, or deterministic mode. Full gradient checkpointing stays governed strictly
-  by the run config across all 48 layers with zero selective bypass. Masked-token compaction in
-  fused_masked_softcap_ce saves the most FLOPs when prompt tokens are masked (train_on_completions_only: true),
-  while chunked softcapped CE eliminates [B,S,V] logit materialization even on unmasked batches.
+  on non-Hopper GPUs, CPU, eval, or deterministic mode. Frozen NVFP4 (W4A16) and MXFP8 (W8A16) expert weights
+  stay in their lossless native checkpoint formats and are dequantized in-register to BF16 with zero extra
+  quantization; all tensor-core accumulations and softmax/norm reductions execute in FP32 with BF16 outputs
+  and tile/warp reduction-order differences vs eager PyTorch (producing expected BF16 ULP-level variation within
+  official step1_loss / loss_band / loss_mean gates). Fused CUDA/Triton softcapped SwiGLU, softmax, and CE
+  kernels use --use_fast_math / PTX fast approximations (ex2.approx.ftz.f32, rcp.approx.ftz.f32, libdevice.tanh),
+  and AdamWBF16 maintains FP32 moments while rounding parameter updates to BF16. Full gradient checkpointing
+  stays governed strictly by the run config across all 48 layers with zero selective bypass. Masked-token
+  compaction in fused_masked_softcap_ce saves the most FLOPs when prompt tokens are masked
+  (train_on_completions_only: true), while chunked softcapped CE eliminates [B,S,V] logit materialization even
+  on unmasked batches.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

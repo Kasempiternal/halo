@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import gc
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -20,15 +21,16 @@ from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBank
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_glu import GluCombine, softcapped_silu_mul_eager
 from halo.kernels.inkling2 import fused_rms_norm, sigmoid_gate
+from halo.kernels.inkling2_attention import _cached_doc_end
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.sm90_lowp_grouped_mm import (
     _SM90_LAYOUT_TAG,
-    _pack_sm90_tensors_torch,
     is_sm90_prepacked,
     supports_sm90_lowp_grouped_mm,
     unpack_sm90_bank_slice,
 )
-from halo.kernels.sm90_inkling2_fa3 import get_fa3_ext
+from halo.kernels.moe_route_sort import _CountingSort
+from halo.kernels.sm90_inkling2_fa3 import get_fa3_ext, supports_sm90_fa3_rel_attn
 from halo.kernels.sm90_inkling2_fused import get_fused_ext
 from halo.kernels.softcap_cross_entropy import fused_masked_softcap_ce
 from halo.models.families import inkling2 as ink2_mod
@@ -41,7 +43,7 @@ from halo.models.families.inkling2 import (
     inkling2_cuda_graph_enabled,
 )
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages, pack_sm90_tensors_torch
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -188,7 +190,7 @@ def test_sm90_bank_torch_unpack_bijection_and_module_move_safety(monkeypatch):
         s_raw = torch.randint(0, 256, scale_shape, dtype=torch.uint8).view(scale_dtype)
         gs = torch.ones((2,), dtype=torch.float32) if fmt == "nvfp4" else None
 
-        w_pack, s_pack = _pack_sm90_tensors_torch(w_raw, s_raw, fmt)
+        w_pack, s_pack = pack_sm90_tensors_torch(w_raw, s_raw, fmt)
         assert not torch.equal(w_pack.view(torch.uint8), w_raw.view(torch.uint8))
 
         bank = FrozenExpertBank(fmt, w_pack.clone(), s_pack.clone(), gs)
@@ -771,6 +773,65 @@ def test_honest_gc_planner_h100_80gb_with_hoisted_pass_budget():
         plan_extreme = _plan_inkling2_gc(model, call_gc_flags, 131072, dev)
         assert all(m in ("full", "offload") for m in plan_extreme)
         assert any(m == "offload" for m in plan_extreme)
+
+
+def test_gap1_empty_shape_and_allocator_aware_vram_guards():
+    """Verify B=0 FA3 guard, T=0 _cached_doc_end guard, n_rows=0 _CountingSort guard, and allocator-aware VRAM check."""
+    # 1. SM90 FA3 rejects B=0 cleanly and .cu guards all B/S<=0 entrypoints.
+    fake_cuda = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, requires_grad=False, device=torch.device("cuda:0"))
+
+    def mk(shape):
+        return SimpleNamespace(shape=shape, ndim=len(shape), data_ptr=lambda: 0x10000, **fake_cuda.__dict__)
+
+    assert not supports_sm90_fa3_rel_attn(
+        mk((0, 24, 16, 128)), mk((0, 8, 16, 128)), mk((0, 8, 16, 128)),
+        mk((0, 16, 24, 16)), mk((16, 64)), mk((0, 24, 16)),
+    )
+    fa3_cu = (Path(__file__).resolve().parents[3] / "halo" / "kernels" / "sm90_inkling2_fa3.cu").read_text(encoding="utf-8")
+    assert fa3_cu.count("if (B <= 0 || S <= 0) return;") >= 3
+
+    # 2. _cached_doc_end handles seq_len=0 without IndexError.
+    pos = torch.empty((1, 0), dtype=torch.long)
+    de = _cached_doc_end(pos, 2, 0, torch.device("cpu"))
+    assert de is not None and de.shape == (2, 0) and de.dtype == torch.int32
+
+    # 3. _CountingSort handles n_rows=0 without launching 0-grid Triton kernels.
+    w = torch.empty((0, 2), dtype=torch.float32, requires_grad=True)
+    e = torch.empty((0, 2), dtype=torch.int64)
+    st_idx, sw, se, offs, inv_map = _CountingSort.apply(w, e, 4, None)
+    assert st_idx.shape == (0,) and sw.shape == (0,) and se.shape == (0,)
+    assert offs.tolist() == [0, 0, 0, 0] and inv_map.shape == (0, 2)
+    sw.sum().backward()
+    assert w.grad is not None and w.grad.shape == (0, 2)
+
+    # 4. Allocator-aware free VRAM check respects external GPU pressure without double-counting reserved cache.
+    cfg = SimpleNamespace(
+        hidden_size=2304, num_attention_heads=24, num_key_value_heads=8, head_dim=128,
+        d_rel=16, rel_extent=1024, num_experts_per_tok=8, moe_intermediate_size=1152,
+        vocab_size=201024, unpadded_vocab_size=200058, loop_num_passes=3,
+    )
+    model = nn.Module()
+    model.config = cfg
+    model.layers = nn.ModuleList([nn.Module() for _ in range(24)])
+    model._inkling2_trainable_bytes = 15_400_000
+    model.train()
+    props = SimpleNamespace(total_memory=int(80 * (1024**3)))
+    cuda_dev = torch.device("cuda:0")
+    with (
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
+        mock.patch.object(torch.cuda, "memory_allocated", return_value=int(24 * (1024**3))),
+        mock.patch.object(torch.cuda, "memory_reserved", return_value=int(34 * (1024**3))),
+        mock.patch.object(torch.cuda, "mem_get_info", return_value=(int(50 * (1024**3)), int(80 * (1024**3)))),
+    ):
+        assert _plan_inkling2_gc(model, [True] * 48, 4096, cuda_dev) == ["full"] * 48
+    with (
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
+        mock.patch.object(torch.cuda, "memory_allocated", return_value=int(24 * (1024**3))),
+        mock.patch.object(torch.cuda, "memory_reserved", return_value=int(25 * (1024**3))),
+        mock.patch.object(torch.cuda, "mem_get_info", return_value=(int(1 * (1024**3)), int(80 * (1024**3)))),
+    ):
+        plan_tight = _plan_inkling2_gc(model, [True] * 48, 4096, cuda_dev)
+        assert any(m == "offload" for m in plan_tight)
 
 
 if __name__ == "__main__":

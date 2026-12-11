@@ -974,6 +974,8 @@ def _cached_doc_end(
     """Exclusive document-end index ``doc_end[b, k]`` (first ``j > k`` with ``position_ids[b, j] == 0``, else ``S``)."""
     if position_ids is None or getattr(position_ids, "_inkling2_is_plain_causal", False):
         return None
+    if batch <= 0 or seq_len <= 0:
+        return torch.empty((batch, seq_len), device=device, dtype=torch.int32)
     cache = getattr(position_ids, "_inkling2_triton_doc_end", None)
     if cache is None:
         cache = {}

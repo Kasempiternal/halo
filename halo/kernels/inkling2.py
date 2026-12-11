@@ -29,9 +29,7 @@ _MAX_TUPLE_BLOCKS = 4
 _packed_base_w_cache: dict[tuple[int, ...], tuple[tuple[weakref.ref[torch.Tensor], ...], tuple[int, ...], tuple[int, ...], torch.Tensor]] = {}
 
 
-# ---------------------------------------------------------------------------
 # 1. Block & Message Attention Residual (zero-cat, mixed-dtype, exact fp32)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit
@@ -1070,9 +1068,7 @@ def can_fuse_block_attn_res(n_blocks: int, n_queries: int, partial: torch.Tensor
     return True
 
 
-# ---------------------------------------------------------------------------
 # 2. Fused RMSNorm (fp32/bf16 input -> direct out_dtype write)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -1257,9 +1253,7 @@ def fused_rms_norm(
     return _FusedRMSNorm.apply(x, weight, eps, target)
 
 
-# ---------------------------------------------------------------------------
 # 3. Fused Static & Dynamic Short Causal Convolution (direct [B, S, H])
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["seq_len"])
@@ -2211,9 +2205,7 @@ def fused_dynamic_short_conv(
     return _FusedDynamicShortConv.apply(x, dynamic_weights, static_weight, conv_mask, position_ids)
 
 
-# ---------------------------------------------------------------------------
 # 4. Fused Exact FP32 MessageGate (replaces slow sm80_xmma_gemm_f32 + tanh)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -3263,10 +3255,7 @@ def fused_message_gate_rms_norm(
     return _FusedMessageGateRMSNorm.apply(h, m, w_down, w_forget, w_msg, ln_weight, eps, ln_eps, out_dtype)
 
 
-# ---------------------------------------------------------------------------
-# 5. Fused Head Norm + Optional BSHD -> BHSD Transpose
-#    mode: 0=L2Clip, 1=ScaledL2Clip, 2=LogScaledL2Clip, 3=UnweightedRMSNorm
-# ---------------------------------------------------------------------------
+# 5. Fused Head Norm + Optional BSHD -> BHSD Transpose (mode: 0=L2Clip, 1=ScaledL2Clip, 2=LogScaledL2Clip, 3=UnweightedRMSNorm)
 
 
 @triton.jit(do_not_specialize=["batch_size", "seq_len"])
@@ -3646,9 +3635,7 @@ def fused_head_norm_transpose(
     )
 
 
-# ---------------------------------------------------------------------------
 # 6. 128-bit Vectorized Sigmoid Gate & Dropout-Free Fused LoRA Linear
-# ---------------------------------------------------------------------------
 
 
 @triton.jit
@@ -3964,150 +3951,6 @@ def fused_lora_linear(
     return _FusedLoraLinearNoDrop.apply(x, weight, lora_a, lora_b, scaling)
 
 
-class _FusedSharedLoraN(torch.autograd.Function):
-    """Batches ``lora_A`` for ``N`` frozen-base dropout-free LoRA linears sharing one input ``x``."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, scalings: tuple[float, ...], *weights_ab: torch.Tensor):
-        n = len(scalings)
-        ws = weights_ab[:n]
-        a_list = weights_ab[n : 2 * n]
-        b_list = weights_ab[2 * n : 3 * n]
-        shape = x.shape
-        x2d = _as_2d_rows(x, shape[-1])
-        ranks = tuple(a.shape[0] for a in a_list)
-        side = _get_lora_side_stream(x2d) if n > 0 else None
-        if side is not None:
-            main = torch.cuda.current_stream(x2d.device)
-            side.wait_stream(main)
-            with torch.cuda.stream(side):
-                a_cat = torch.cat(a_list, dim=0)
-                h_cat = torch.mm(x2d, a_cat.t())
-            x2d.record_stream(side)
-            for a in a_list:
-                a.record_stream(side)
-            raw_outs = [torch.mm(x2d, w.t()) for w in ws]
-            main.wait_stream(side)
-            h_cat.record_stream(main)
-            hs = h_cat.split(ranks, dim=1)
-            outs = []
-            for o, w, hi, b, s in zip(raw_outs, ws, hs, b_list, scalings, strict=True):
-                o.addmm_(hi, b.t(), beta=1.0, alpha=s)
-                outs.append(o.view(*shape[:-1], w.shape[0]))
-        else:
-            a_cat = torch.cat(a_list, dim=0)
-            h_cat = torch.mm(x2d, a_cat.t())
-            hs = h_cat.split(ranks, dim=1)
-            outs = []
-            for w, hi, b, s in zip(ws, hs, b_list, scalings, strict=True):
-                o = torch.mm(x2d, w.t())
-                o.addmm_(hi, b.t(), beta=1.0, alpha=s)
-                outs.append(o.view(*shape[:-1], w.shape[0]))
-        ctx.save_for_backward(x2d, h_cat, *ws, *a_list, *b_list)
-        ctx.shape = shape
-        ctx.scalings = scalings
-        ctx.ranks = ranks
-        return tuple(outs)
-
-    @staticmethod
-    def backward(ctx, *dys: torch.Tensor):
-        n = len(ctx.scalings)
-        saved = ctx.saved_tensors
-        x2d, h_cat = saved[0], saved[1]
-        ws = saved[2 : 2 + n]
-        a_list = saved[2 + n : 2 + 2 * n]
-        b_list = saved[2 + 2 * n : 2 + 3 * n]
-        hs = h_cat.split(ctx.ranks, dim=1)
-        need_x = ctx.needs_input_grad[0]
-        dx: torch.Tensor | None = None
-        da_list: list[torch.Tensor | None] = [None] * n
-        db_list: list[torch.Tensor | None] = [None] * n
-        active = [(i, _as_2d_rows(dys[i], ws[i].shape[0])) for i in range(n) if dys[i] is not None]
-        side = _get_lora_side_stream(x2d) if (need_x and active) else None
-        dh_x_list: list[torch.Tensor] = []
-        a_x_list: list[torch.Tensor] = []
-        dh_a_list: list[torch.Tensor] = []
-        a_idx_list: list[int] = []
-        a_rank_list: list[int] = []
-        def _run_lora_bwd() -> tuple[torch.Tensor | None, torch.Tensor | None]:
-            for i, dy2d in active:
-                s = ctx.scalings[i]
-                need_ai = ctx.needs_input_grad[2 + n + i]
-                need_bi = ctx.needs_input_grad[2 + 2 * n + i]
-                if need_x or need_ai:
-                    dh = _scaled_mm(dy2d, b_list[i], s)
-                    if need_x:
-                        dh_x_list.append(dh)
-                        a_x_list.append(a_list[i])
-                    if need_ai:
-                        dh_a_list.append(dh)
-                        a_idx_list.append(i)
-                        a_rank_list.append(ctx.ranks[i])
-                if need_bi:
-                    db_list[i] = _scaled_mm(dy2d.t(), hs[i], s)
-            same_dh = len(dh_a_list) == len(dh_x_list) and all(a is b for a, b in zip(dh_a_list, dh_x_list, strict=True))
-            dh_a_cat = torch.cat(dh_a_list, dim=1) if len(dh_a_list) > 1 else (dh_a_list[0] if dh_a_list else None)
-            if dh_a_cat is not None:
-                da_cat = torch.mm(dh_a_cat.t(), x2d)
-                if len(dh_a_list) > 1:
-                    for idx_i, chunk in zip(a_idx_list, da_cat.split(a_rank_list, dim=0), strict=True):
-                        da_list[idx_i] = chunk
-                else:
-                    da_list[a_idx_list[0]] = da_cat
-            if len(dh_x_list) > 1:
-                return (dh_a_cat if same_dh else torch.cat(dh_x_list, dim=1)), torch.cat(a_x_list, dim=0)
-            if len(dh_x_list) == 1:
-                return dh_x_list[0], a_x_list[0]
-            return None, None
-
-        if side is not None:
-            main = torch.cuda.current_stream(x2d.device)
-            side.wait_stream(main)
-            with torch.cuda.stream(side):
-                dh_cat, a_cat = _run_lora_bwd()
-            x2d.record_stream(side)
-            h_cat.record_stream(side)
-            for i, dy2d in active:
-                dy2d.record_stream(side)
-                a_list[i].record_stream(side)
-                b_list[i].record_stream(side)
-            for i, dy2d in active:
-                if dx is None:
-                    dx = torch.mm(dy2d, ws[i])
-                else:
-                    dx.addmm_(dy2d, ws[i])
-            main.wait_stream(side)
-            if dh_cat is not None and a_cat is not None and dx is not None:
-                dh_cat.record_stream(main)
-                a_cat.record_stream(main)
-                dx.addmm_(dh_cat, a_cat)
-            for t in da_list:
-                if t is not None:
-                    t.record_stream(main)
-            for t in db_list:
-                if t is not None:
-                    t.record_stream(main)
-        else:
-            for i, dy2d in active:
-                if need_x:
-                    if dx is None:
-                        dx = torch.mm(dy2d, ws[i])
-                    else:
-                        dx.addmm_(dy2d, ws[i])
-            dh_cat, a_cat = _run_lora_bwd()
-            if dh_cat is not None and a_cat is not None and dx is not None:
-                dx.addmm_(dh_cat, a_cat)
-        if need_x and dx is None:
-            dx = torch.zeros_like(x2d)
-        return (
-            dx.view(ctx.shape) if dx is not None else None,
-            None,
-            *([None] * n),
-            *da_list,
-            *db_list,
-        )
-
-
 def _get_packed_base_weights(ws: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """Lazily cache concatenated frozen base weights ``[sum(N_i), K]`` guarded by weakrefs, ptrs, and versions."""
     key = tuple(id(w) for w in ws)
@@ -4292,21 +4135,7 @@ def fused_shared_lora_packed(
     return _FusedSharedLoraPacked.apply(x, w_cat, out_dims, scalings, *a_list, *b_list)
 
 
-def fused_shared_lora(
-    x: torch.Tensor,
-    specs: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, float], ...],
-) -> tuple[torch.Tensor, ...]:
-    """``N`` frozen-base dropout-free LoRA projections sharing ``x``, batching ``lora_A`` into one GEMM."""
-    ws = tuple(sp[0] for sp in specs)
-    a_list = tuple(sp[1] for sp in specs)
-    b_list = tuple(sp[2] for sp in specs)
-    scalings = tuple(sp[3] for sp in specs)
-    return _FusedSharedLoraN.apply(x, scalings, *ws, *a_list, *b_list)
-
-
-# ---------------------------------------------------------------------------
 # 7. Fused Sigmoid Biased Top-K Router (E <= 256, K <= 16)
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["n_rows"])

@@ -135,11 +135,23 @@ class _CountingSort(torch.autograd.Function):
     ):
         n_rows, top_k = experts.shape
         device = experts.device
+        n_valid = n_rows * top_k if counts is None else sum(counts)
+        if n_rows == 0:
+            sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
+            sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+            sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+            offs = torch.zeros(num_local_experts, dtype=torch.int32, device=device)
+            inv_map = torch.empty((0, top_k), dtype=torch.long, device=device)
+            dest = torch.empty(0, dtype=torch.int32, device=device)
+            ctx.save_for_backward(dest)
+            ctx.weights_shape = weights.shape
+            ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+            ctx.set_materialize_grads(False)
+            return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
         k_pad = triton.next_power_of_2(top_k)
         rows = _BLOCK_SLOTS // k_pad
         e_pad = triton.next_power_of_2(num_local_experts)
         n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
         experts, weights = experts.contiguous(), weights.contiguous()
         if (
             num_local_experts == 128
@@ -204,6 +216,8 @@ class _CountingSort(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
+        if dest.numel() == 0:
+            return torch.empty(ctx.weights_shape, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device), None, None, None
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)

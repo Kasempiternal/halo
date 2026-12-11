@@ -177,3 +177,65 @@ def write_tiny_inkling2_release(release_dir: str, reference_dir: str, seed: int 
         json.dump(release_config, handle, indent=2)
     with open(os.path.join(release_dir, "hf_quant_config.json"), "w") as handle:
         json.dump(_quant_config(num_layers, mxfp8_layers), handle, indent=2)
+
+
+def pack_sm90_tensors_torch(
+    w_raw: torch.Tensor, s_raw: torch.Tensor, quant_format: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch bit-exact reference matching ``repack_{nvfp4,mxfp8}_kernel<IS_UNPACK=false>``."""
+    e_dim, n_dim = int(w_raw.shape[0]), int(w_raw.shape[1])
+    nb = n_dim // 64
+    if quant_format == "nvfp4":
+        k_dim = int(w_raw.shape[2]) * 2
+        kb = k_dim // 64
+        w_v = w_raw.contiguous().view(e_dim, nb, 4, 2, 8, kb, 4, 2, 4).permute(0, 1, 5, 2, 6, 4, 8, 3, 7).to(torch.int32)
+        b0 = w_v[..., 0, 0]
+        b2 = w_v[..., 0, 1]
+        b1 = w_v[..., 1, 0]
+        b3 = w_v[..., 1, 1]
+
+        def _pack4(n0: torch.Tensor, n2: torch.Tensor, n1: torch.Tensor, n3: torch.Tensor) -> torch.Tensor:
+            return (
+                (n0 & 7)
+                | ((n2 & 7) << 3)
+                | ((n1 & 7) << 6)
+                | ((n3 & 7) << 9)
+                | ((n2 >> 3) << 12)
+                | ((n0 >> 3) << 13)
+                | ((n3 >> 3) << 14)
+                | ((n1 >> 3) << 15)
+            )
+
+        lo = _pack4(b0 & 0xF, b2 & 0xF, b1 & 0xF, b3 & 0xF)
+        hi = _pack4((b0 >> 4) & 0xF, (b2 >> 4) & 0xF, (b1 >> 4) & 0xF, (b3 >> 4) & 0xF)
+        packed_u32 = (lo | (hi << 16)).contiguous()
+        w_pack = packed_u32.view(torch.uint8).reshape(w_raw.shape)
+        s_u8 = s_raw.view(torch.uint8).contiguous()
+        s_pack = (
+            s_u8.view(e_dim, nb, 4, 2, 8, kb, 4)
+            .permute(0, 1, 5, 2, 4, 6, 3)
+            .contiguous()
+            .view(s_raw.dtype)
+            .reshape(s_raw.shape)
+        )
+        return w_pack, s_pack
+
+    k_dim = int(w_raw.shape[2])
+    kb = k_dim // 64
+    w_u8 = w_raw.view(torch.uint8).contiguous()
+    w_pack = (
+        w_u8.view(e_dim, nb, 4, 2, 8, kb, 4, 2, 4, 2)
+        .permute(0, 1, 5, 2, 6, 4, 8, 7, 3, 9)
+        .contiguous()
+        .view(w_raw.dtype)
+        .reshape(w_raw.shape)
+    )
+    s_u8 = s_raw.view(torch.uint8).contiguous()
+    s_pack = (
+        s_u8.view(e_dim, nb, 4, 2, 8, kb, 2)
+        .permute(0, 1, 5, 2, 4, 6, 3)
+        .contiguous()
+        .view(s_raw.dtype)
+        .reshape(s_raw.shape)
+    )
+    return w_pack, s_pack

@@ -141,7 +141,7 @@ def supports_sm90_fa3_rel_attn(
         return False
     if rs.dtype != torch.bfloat16 or sinks.dtype != torch.bfloat16 or rp.requires_grad:
         return False
-    if q.shape[2] <= 0 or q.shape[-1] != 128 or rs.shape[-1] != 16 or rp.shape[0] != 16:
+    if q.shape[0] <= 0 or q.shape[2] <= 0 or q.shape[-1] != 128 or rs.shape[-1] != 16 or rp.shape[0] != 16:
         return False
     if q.shape[1] % k.shape[1] != 0:
         return False

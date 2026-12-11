@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from halo.kernels.lowp import sm90_lowp_grouped_mm as sm90
+from tests.common.inkling2 import pack_sm90_tensors_torch
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _CU_PATH = _REPO_ROOT / "halo" / "kernels" / "lowp" / "sm90_lowp_grouped_mm.cu"
@@ -144,7 +145,7 @@ def test_sm90_pack_unpack_bijection_cpu(quant_format: str, n_dim: int, k_dim: in
         w_raw = (torch.randn((experts, n_dim, k_dim), generator=gen) * 20.0).to(torch.float8_e4m3fn)
         s_raw = torch.randint(118, 132, (experts, n_dim, k_dim // 32), dtype=torch.uint8, generator=gen)
 
-    w_pack, s_pack = sm90._pack_sm90_tensors_torch(w_raw, s_raw, quant_format)
+    w_pack, s_pack = pack_sm90_tensors_torch(w_raw, s_raw, quant_format)
     assert w_pack.shape == w_raw.shape and w_pack.dtype == w_raw.dtype
     assert s_pack.shape == s_raw.shape and s_pack.dtype == s_raw.dtype
 
