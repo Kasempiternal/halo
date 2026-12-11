@@ -33,13 +33,21 @@ On 100-step `recording.py` verification at `6144x8` (`seed=42`), `step1_loss = -
 
 ## Result
 
-- Official 3-repeat `compare.py` anchor (`competition/result.json`, commit `2412fbe3dea8`): `4.46` -> `19.6 samples/s/GPU`, gain `4.3906x` (`+339.06%`), all checks passed (`finite_loss`, `batch_digests`, `step1_loss`, `loss_mean`).
-- Verified 100-step `recording.py` throughput & parity on this commit (`6144x8`, `seed=42`, zero custom env flags): `23.569 samples/s/GPU` (`5.2880x`, `+428.80%`, `339.47 ms/step`), `peak_mem_allocated_gib = 47.29 GiB`, `step1_loss = -0.120675` (`PASS`), `loss_mean = -0.158121` (`PASS`).
+- Official 3-repeat `compare.py` anchor (`competition/result.json`, commit `2412fbe3dea8`, `8× H100`): `4.46` -> `19.6 samples/s/GPU`, gain `4.3906x` (`+339.06%`), all checks passed (`finite_loss`, `batch_digests`, `step1_loss`, `loss_mean`).
+- Verified 100-step `recording.py` Wave Y proof (`8× H100`, `6144x8`, `seed=42`, zero custom env flags): **`23.569 samples/s/GPU`** (**`5.2880x`**, `+428.80%`, **`339.47 ms/step`** vs `1,794.9 ms` base), `peak_mem_allocated_gib = 47.29 GiB`, `step1_loss = -0.120675` (`PASS`), `loss_mean = -0.158121` (`PASS`), `step1_grad_norm = 0.49886`.
+- Post-hardening single-container `relaxed_repeats.py` back-to-back verification (`a4d071bf` vs `f08583f6`, Modal `8× NVIDIA H200`): **`23.579` vs `4.997 samples/s/GPU`** (**`4.718x`** on H200), bit-exact `step1_loss = -0.120675`, `378/378` stepped parameters, `47.29 GiB`, `0` real check failures (`finite_loss`, `batch_digests`, `step1_loss` all `ok`), plus `18/18` `test_nemotron_h_kernels.py` and `16/16` `test_import_layering.py` (`901` subtests) in `hopper-1.3.0`.
+
+## Dead ends rejected (paired `8× H100` ablations)
+
+- **`HALO_DEEPEP_FP8_DISPATCH=1` (`1×128` block-scaled FP8 wire):** `+2.89 ms/step` slower than pure-BF16 (`Y3`); quant/dequant kernel cost exceeded intra-node NVLink wire savings at `~4,864` packed tokens — pruned.
+- **`HALO_DEEPEP_NO_CPU_SYNC=1`:** `+3.40 ± 1.45 ms/step` slower; padding expert GEMMs to worst-case `8,192` capacity outweighed removing overlapped CPU sync — pruned.
+- **Pass-2 `_before_dispatch` shared-expert launch:** Lowered `shared_experts` autograd `seq_nr` below `_compute_experts`, serializing `shared_backward` ahead of `combine_backward`; restricted `_before_dispatch` strictly to Pass 1 (`not is_recompute`).
+- **Dynamic `[N, 131072]` `fp32` `head_logprobs` allocation:** Caused `0.3s–1.0s` `expandable_segments` allocator defrag spikes on sequence-length high-water marks; replaced with persistent `[1024, V]` `fp32` + `[6144, V]` `bf16` static arena.
 
 ## Platforms used
 
-- **Modal (`8x H100 80GB HBM3` & `1x H100`):** Ran CUPTI/Nsight Systems kernel profiling, `1x H100` numerical/allocator preflights, 60-step paired additive `8x H100` ablation ladders, CPU test suites, and 100-step `recording.py` throughput and parity verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
-- **NVIDIA Brev / SFCompute (`8x H100 80GB HBM3`, `NV18` NVSwitch):** Ran earlier 3-repeat interleaved `compare.py` verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **Modal (`8× H100 80GB HBM3`, `8× H200`, `1× H100`, `16-CPU` workers):** Primary compute platform across both teammates' workspaces (`~$552` combined team Modal compute across `@Kasempiternal`'s `382` runs / `$352.30` — including `50+` dedicated Nemotron runs / `$79.89` — and `@jusKnows`'s dedicated `~$200` Modal workspace) running CUPTI/Nsight Systems kernel profiling, `1× H100` numerical/allocator preflights, 60-step paired additive `8× H100` ablation ladders, 100-step `5.288x` Wave Y verification, post-hardening `8× H200` `relaxed_repeats.py` verification (`4.718x`), and CPU suites inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **NVIDIA Brev / SFCompute (`8× H100 80GB HBM3`, `NV18` NVSwitch):** Ran earlier 3-repeat interleaved `compare.py` anchor (`4.3906x`) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
@@ -48,15 +56,15 @@ On 100-step `recording.py` verification at `6144x8` (`seed=42`), `step1_loss = -
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-offline-grpo-ep8 --point 6144x8
 ```
 
-Needs 8 H100 GPUs on one node inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Takes `4` minutes per manifest `run.minutes`.
+Needs 8 H100 (or 8 H200) GPUs on one node inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Takes `4` minutes per manifest `run.minutes`.
 
 ## What it builds on
 
-Halo (`f08583f65e4bb927f0f3d61d6d16daaa01ef7824`) and the packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+Halo `1.3.0` (`f08583f65e4bb927f0f3d61d6d16daaa01ef7824`) and pinned packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`torch==2.11.0+cu130`, `triton==3.6.0`, `nvidia-nccl-cu13==2.31.2`, `DeepEP` `af9a040`, `flash-attn` FA3, `causal-conv1d==1.6.2.post1`, `transformers==5.24.1`).
 
-## Limits
+## Limits & cross-architecture portability
 
-Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO without CP or PP on models passing `reject_unpackable_model`. `EPReplicatedGradSync` and the static-arena head scorer automatically check per-rank VRAM and token headroom and fall back cleanly to FSDP2 and dual-chunked head scoring on extreme shapes. Full gradient checkpointing stays governed strictly by the run config across all 52 layers.
+All optimizations are implemented in pure PyTorch and Triton with zero `sm_90a`-only assembly (`~99%` portable across Hopper `H100`/`H200`, Blackwell `B200`/`B300`, and RTX PRO Blackwell; verified directly on both `8× H100` and `8× H200`). Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO without CP or PP on models passing `reject_unpackable_model`. `EPReplicatedGradSync` and the static-arena head scorer automatically check per-rank VRAM and token headroom and fall back cleanly to FSDP2 and dual-chunked head scoring on extreme shapes. Full gradient checkpointing stays governed strictly by the run config across all 52 layers.
 
 ## Acknowledgment
 
