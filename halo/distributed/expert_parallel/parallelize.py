@@ -8,6 +8,12 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.grad_sync import coalesce_ep_layer_grad_hooks
+from halo.distributed.expert_parallel.moe_layer.grad_sync import (
+    detach_ep_layer_grad_hooks as detach_ep_layer_grad_hooks,
+)
+from halo.distributed.expert_parallel.moe_layer.grad_sync import (
+    drain_all_ep_router_reduces as drain_all_ep_router_reduces,
+)
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules

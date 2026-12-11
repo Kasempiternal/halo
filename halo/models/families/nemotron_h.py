@@ -301,7 +301,12 @@ class _SkipRecomputeLinearFwd(torch.autograd.Function):
 
 
 def _can_skip_terminal_recompute_linear(owner: nn.Module, proj: nn.Module, x: torch.Tensor) -> bool:
-    if not (x.is_cuda and type(proj) is nn.Linear and env_flag("HALO_GC_SKIP_DEAD_TERMINAL", True)):
+    if not (
+        x.is_cuda
+        and type(proj) is nn.Linear
+        and _is_plain_cuda(proj.weight)
+        and env_flag("HALO_GC_SKIP_DEAD_TERMINAL", True)
+    ):
         return False
     scope = active_recompute_scope()
     if scope is None or not (scope.is_recompute and scope.grad_enabled):
@@ -636,6 +641,9 @@ def apply_nemotron_h_patches() -> None:
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHAttention.forward, ("self", "hidden_states", "attention_mask", "cache", "kwargs"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)

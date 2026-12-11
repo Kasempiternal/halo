@@ -86,6 +86,8 @@ class EPMoELayerBase(
     _PREFER_SHARED_OVERLAP: ClassVar[bool] = False
     # True when ``_dispatch_compute_combine`` accepts the internal ``_before_combine`` launch callback.
     _ACCEPTS_BEFORE_COMBINE: ClassVar[bool] = False
+    # True only when the block's sole consumer of the MoE output adds it straight into the residual (AddBackward0).
+    _RECOMPUTE_OUTPUT_UNUSED: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -366,6 +368,7 @@ class EPMoELayerBase(
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
             if (
                 is_recompute
+                and self._RECOMPUTE_OUTPUT_UNUSED
                 and scope.grad_enabled
                 and not self._forward_hooks
                 and env_flag("HALO_GC_SKIP_DEAD_TERMINAL", True)

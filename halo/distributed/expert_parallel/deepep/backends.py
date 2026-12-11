@@ -518,24 +518,6 @@ class _ElasticBackend(DeepEPBackend):
             return (self._slice(x[0]), x[1])
         return self._slice(x)
 
-    def _pad_bias(self, bias):
-        if bias is None:
-            return None
-        if isinstance(bias, tuple):
-            return tuple(self._pad(b) if b is not None else None for b in bias)
-        return self._pad(bias)
-
-    @staticmethod
-    def _add_eager_bias(out: torch.Tensor, bias) -> torch.Tensor:
-        if bias is None:
-            return out
-        if isinstance(bias, tuple):
-            for b in bias:
-                if b is not None:
-                    out = out + b
-            return out
-        return out + bias
-
     def dispatch_forward(self, x, topk_idx, topk_weights, *, slot: int = 0):
         arena = self._arena_for_slot(slot)
         num_sms = self._slot_num_sms.get(slot, self._resolved_num_sms)
@@ -565,18 +547,13 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
-    def combine_forward(self, x, topk_weights, handle, *, bias=None, slot: int = 0):
+    def combine_forward(self, x, topk_weights, handle, *, slot: int = 0):
         eff_slot = getattr(handle, "_halo_arena_slot", slot)
         x_wire = self._pad(x)
-        use_bias = bias is not None and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
-        kwargs = {"handle": handle, "topk_weights": topk_weights, "num_qps": DEEPEP_NUM_QPS}
-        if use_bias:
-            kwargs["bias"] = self._pad_bias(bias)
-        combined_x, _, _ = self.buffer_for_slot(eff_slot).combine(x_wire, **kwargs)
-        out = self._slice(combined_x)
-        if bias is not None and not use_bias:
-            out = self._add_eager_bias(out, bias)
-        return out
+        combined_x, _, _ = self.buffer_for_slot(eff_slot).combine(
+            x_wire, handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+        )
+        return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle, *, slot: int = 0):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.

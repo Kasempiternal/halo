@@ -167,27 +167,28 @@ class _FusedRMSNormGatedFunction(torch.autograd.Function):
         rstd = torch.empty((total_rows, num_groups), device=x.device, dtype=torch.float32)
 
         w = weight.contiguous()
-        BLOCK_G = triton.next_power_of_2(group_size)
-        _rms_norm_gated_fwd_kernel[(total_rows, num_groups)](
-            x3,
-            g3 if g3 is not None else x3,
-            w,
-            y3,
-            rstd,
-            float(eps),
-            seq_len,
-            group_size,
-            num_groups,
-            x3.stride(0),
-            x3.stride(1),
-            g3.stride(0) if g3 is not None else 0,
-            g3.stride(1) if g3 is not None else 0,
-            y3.stride(0),
-            y3.stride(1),
-            HAS_GATE=g3 is not None,
-            BLOCK_G=BLOCK_G,
-            num_warps=4 if BLOCK_G <= 512 else 8,
-        )
+        if total_rows > 0:
+            BLOCK_G = triton.next_power_of_2(group_size)
+            _rms_norm_gated_fwd_kernel[(total_rows, num_groups)](
+                x3,
+                g3 if g3 is not None else x3,
+                w,
+                y3,
+                rstd,
+                float(eps),
+                seq_len,
+                group_size,
+                num_groups,
+                x3.stride(0),
+                x3.stride(1),
+                g3.stride(0) if g3 is not None else 0,
+                g3.stride(1) if g3 is not None else 0,
+                y3.stride(0),
+                y3.stride(1),
+                HAS_GATE=g3 is not None,
+                BLOCK_G=BLOCK_G,
+                num_warps=4 if BLOCK_G <= 512 else 8,
+            )
         ctx.group_size = group_size
         ctx.has_gate = g3 is not None
         ctx.orig_shape = orig_shape
@@ -209,6 +210,9 @@ class _FusedRMSNormGatedFunction(torch.autograd.Function):
 
         dx3 = torch.empty((batch, seq_len, hidden), device=x3.device, dtype=x3.dtype)
         dg3 = torch.empty((batch, seq_len, hidden), device=x3.device, dtype=g3.dtype) if g3 is not None else dx3
+        if total_rows == 0:
+            dw = torch.zeros_like(w)
+            return dx3.view(ctx.orig_shape), dw, (dg3.view(ctx.orig_shape) if g3 is not None else None), None, None, None
 
         ROWS_PER_BLK = 32
         num_blks = triton.cdiv(total_rows, ROWS_PER_BLK)
@@ -793,7 +797,7 @@ def fused_sigmoid_biased_topk(
 
 
 # ============================================================================================================
-# Fast BF16->FP32 TensorCore linear projection (MoE router) and single-pass ReLU^2 + rowwise FP8 quantization
+# Fast BF16->FP32 TensorCore linear projection (MoE router) and fused ReLU^2 backward + gate gradient
 # ============================================================================================================
 
 

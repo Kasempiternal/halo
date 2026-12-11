@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from halo.distributed.expert_parallel.moe_layer.grad_sync import drain_all_ep_router_reduces
+from halo.distributed.expert_parallel.parallelize import drain_all_ep_router_reduces
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.env import env_flag
 from halo.hardware import current_device

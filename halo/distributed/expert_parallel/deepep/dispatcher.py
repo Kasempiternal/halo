@@ -13,14 +13,12 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.backends import (
     DeepEPBackend,
-    _ElasticBackend,
     build_ep_backend,
     deep_ep,
     deep_ep_available,
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -144,42 +142,24 @@ class DeepEPCombineFunction(torch.autograd.Function):
         topk_weights: torch.Tensor,
         handle: object,
         dispatcher,
-        bias: torch.Tensor | None = None,
         arena_slot: int = 0,
     ):
         x = _wire_ready(x, dispatcher)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        use_bias = (
-            bias is not None
-            and isinstance(dispatcher.backend, _ElasticBackend)
-            and env_flag("HALO_DEEPEP_COMBINE_BIAS", False)
-        )
-        if use_bias:
-            combined_x = dispatcher.backend.combine_forward(
-                x, topk_weights, handle, bias=bias.contiguous(), slot=arena_slot
-            )
+        if arena_slot == 0:
+            combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         else:
-            if arena_slot == 0:
-                combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
-            else:
-                combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle, slot=arena_slot)
-            if bias is not None:
-                combined_x = combined_x + bias
+            combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle, slot=arena_slot)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         ctx.arena_slot = arena_slot
-        ctx.has_bias = bias is not None
-        ctx.bias_dtype = bias.dtype if bias is not None else None
         return combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
         grad_x = _combine_backward(ctx, grad_combined_x)
-        grad_bias = None
-        if ctx.has_bias and ctx.needs_input_grad[4]:
-            grad_bias = grad_combined_x if grad_combined_x.dtype == ctx.bias_dtype else grad_combined_x.to(ctx.bias_dtype)
-        return grad_x, None, None, None, grad_bias, None
+        return grad_x, None, None, None, None
 
 
 class ReplayDispatchFunction(torch.autograd.Function):
@@ -221,24 +201,18 @@ class ReplayCombineFunction(torch.autograd.Function):
         handle,
         dispatcher,
         cached_combined_x,
-        bias: torch.Tensor | None = None,
         arena_slot: int = 0,
     ):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         ctx.arena_slot = arena_slot
-        ctx.has_bias = bias is not None
-        ctx.bias_dtype = bias.dtype if bias is not None else None
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
         grad_x = _combine_backward(ctx, grad_combined_x)
-        grad_bias = None
-        if ctx.has_bias and ctx.needs_input_grad[5]:
-            grad_bias = grad_combined_x if grad_combined_x.dtype == ctx.bias_dtype else grad_combined_x.to(ctx.bias_dtype)
-        return grad_x, None, None, None, None, grad_bias, None
+        return grad_x, None, None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -365,21 +339,20 @@ class DeepEPDispatcher:
         handle: object,
         *,
         owner: nn.Module,
-        bias: torch.Tensor | None = None,
         arena_slot: int | None = None,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
         ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
         if self._noop:
-            return x if bias is None else x + bias
+            return x
         slot_idx = self.arena_slot if arena_slot is None else arena_slot
         scope = active_recompute_scope()
         if scope is None:
-            return DeepEPCombineFunction.apply(x, topk_weights, handle, self, bias, slot_idx)
+            return DeepEPCombineFunction.apply(x, topk_weights, handle, self, slot_idx)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], bias, slot_idx)
-        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self, bias, slot_idx)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], slot_idx)
+        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self, slot_idx)
         slot["combined"] = combined.detach()
         return combined
 

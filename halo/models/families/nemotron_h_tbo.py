@@ -8,7 +8,7 @@ bit-exact outputs and gradients.
 from __future__ import annotations
 
 import functools
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -16,7 +16,9 @@ import torch.nn as nn
 from halo.models.introspection.config_access import model_type_matches, text_config
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
-from halo.trainers.grpo.packed_forward import PackedRows
+
+if TYPE_CHECKING:
+    from halo.trainers.grpo.packed_forward import PackedRows
 
 _MIXER_BLOCK_TYPES = frozenset({"mamba", "attention", "linear_attention", "full_attention"})
 _POINTWISE_BLOCK_TYPES = frozenset({"moe", "mlp"})

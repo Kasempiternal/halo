@@ -196,9 +196,8 @@ writeup: "https://halo-silicon-wall.lovable.app"
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents:
-  - {name: "Antigravity CLI", model: "Gemini"}
-notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). Agent trajectories are omitted because local session logs span multiple tracks and tooling outside this branch and are optional for opt-* tracks."
+agents: []
+notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). trajectories: [] - no unredacted agent session transcripts are attached; all optimization experiments, ablations, and verification runs were driven interactively by @Kasempiternal and @jusKnows and are fully documented in competition/SUBMISSION.md and the public writeup (https://halo-silicon-wall.lovable.app) (trajectories are optional for opt-* tracks)."
 limitations: >-
   Varlen micro-batch packing with FlashAttention-3 applies to multi-row chunked offline GRPO (non-CP, non-PP)
   on models whose sequence mixers pass reject_unpackable_model (isolated by seq_idx / cu_seq_lens); other

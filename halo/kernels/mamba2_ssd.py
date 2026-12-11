@@ -1571,12 +1571,28 @@ def _mamba2_ssd_fwd(
     device = x.device
 
     use_fp32_dacs = env_flag("HALO_MAMBA_FP32_DACS", True)
+    state_dtype = torch.bfloat16 if use_bf16_tc else torch.float32
+    cb_dtype = torch.bfloat16 if use_bf16_tc else torch.float32
+    dacs_dtype = torch.float32 if use_fp32_dacs else torch.float64
+    if batch == 0 or seq_len == 0:
+        out = torch.empty((batch, seq_len, nheads, headdim), device=device, dtype=torch.float32)
+        final_states = (
+            (
+                initial_states.float().clone()
+                if initial_states is not None
+                else torch.zeros((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
+            )
+            if return_final_states
+            else None
+        )
+        dt_out = torch.empty((batch, nheads, 0, chunk_size), device=device, dtype=torch.float32)
+        dA_cs = torch.empty((batch, nheads, 0, chunk_size), device=device, dtype=dacs_dtype)
+        states = torch.empty((batch, nheads, 0, headdim, dstate), device=device, dtype=state_dtype)
+        CB = torch.empty((batch, 0, ngroups, chunk_size, chunk_size), device=device, dtype=cb_dtype)
+        return out, final_states, dt_out, dA_cs, states, CB
+
     dt_out = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float32)
-    dA_cs = torch.empty(
-        (batch, nheads, nchunks, chunk_size),
-        device=device,
-        dtype=torch.float32 if use_fp32_dacs else torch.float64,
-    )
+    dA_cs = torch.empty((batch, nheads, nchunks, chunk_size), device=device, dtype=dacs_dtype)
 
     has_seq_idx = seq_idx is not None
     si = seq_idx if has_seq_idx else dt  # dummy non-None pointer when HAS_SEQ_IDX=False
@@ -1839,6 +1855,24 @@ def _mamba2_ssd_bwd(
     nheads_per_group = nheads // ngroups
     nchunks = math.ceil(seq_len / chunk_size)
     device = x.device
+    if batch == 0 or seq_len == 0:
+        dx = torch.empty_like(x)
+        ddt = torch.empty_like(dt)
+        dA = torch.zeros_like(A)
+        dB = torch.empty_like(B)
+        dC = torch.empty_like(C)
+        dD = torch.zeros_like(D) if D is not None else None
+        ddt_bias = torch.zeros_like(dt_bias) if dt_bias is not None else None
+        dinit = (
+            (
+                dfinal_states.to(torch.float32).clone()
+                if dfinal_states is not None
+                else torch.zeros((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
+            )
+            if has_initial_states
+            else None
+        )
+        return dx, ddt, dA, dB, dC, dD, ddt_bias, dinit
 
     has_seq_idx = seq_idx is not None
     si = seq_idx if has_seq_idx else dt

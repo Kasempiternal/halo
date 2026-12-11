@@ -16,10 +16,12 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 
 from halo.distributed.ep_replicated_sync import EPReplicatedGradSync
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher, _wire_ready
-from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer, _SkipRecomputeRoutedMoEFFN
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin, coalesce_ep_layer_grad_hooks
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, _RecomputeAdd2Function
 from halo.entrypoints.model_setup import default_offline_grpo_attn_implementation
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
+from halo.kernels.head_logprobs import _FastFullHeadLogprobFunction
 from halo.kernels.mamba2_ssd import mamba2_ssd_scan
 from halo.kernels.moe_permute import (
     MoEGatherPermute,
@@ -369,6 +371,7 @@ assert buf.shape == (3, 32) and buf.data_ptr() == out.data_ptr()
 assert torch.equal(buf[:, 20:], torch.zeros(3, 12))
 
 # 4. Atomic-free Mamba-2 SSD fwd + bwd parity (2 chunks + causal upper-tile zeroing)
+from halo.kernels.head_logprobs import _FastFullHeadLogprobFunction
 from halo.kernels.mamba2_ssd import mamba2_ssd_scan
 from halo.models.families.nemotron_h import _grouped_chunk_scan
 
@@ -604,6 +607,75 @@ def test_reattach_and_coalesce_ep_layer_grad_hooks_idempotent():
     layers[1].reattach_dp_average_grad_hooks()
     assert layers[0]._grad_sync_bucket_peers == ()
     assert all(len(layer._grad_sync_hooks) == 1 for layer in layers)
+
+
+def test_empty_sequence_and_recompute_safety_guards():
+    assert EPMoELayerBase._RECOMPUTE_OUTPUT_UNUSED is False
+    assert EPNemotronHMoELayer._RECOMPUTE_OUTPUT_UNUSED is True
+
+    # T=0 Mamba-2 SSD fwd + bwd returns matching empty/zero tensors without zero-grid launch.
+    x0 = torch.zeros((1, 0, 2, 16), dtype=torch.bfloat16, requires_grad=True)
+    dt0 = torch.zeros((1, 0, 2), dtype=torch.bfloat16, requires_grad=True)
+    A0 = -torch.ones((2,), dtype=torch.float32, requires_grad=True)
+    B0 = torch.zeros((1, 0, 1, 16), dtype=torch.bfloat16, requires_grad=True)
+    C0 = torch.zeros((1, 0, 1, 16), dtype=torch.bfloat16, requires_grad=True)
+    D0 = torch.ones((2,), dtype=torch.bfloat16, requires_grad=True)
+    bias0 = torch.zeros((2,), dtype=torch.bfloat16, requires_grad=True)
+    out0, fin0 = mamba2_ssd_scan(
+        x0, dt0, A0, B0, C0, chunk_size=128, D=D0, dt_bias=bias0, return_final_states=True
+    )
+    assert out0.shape == (1, 0, 2, 16) and fin0.shape == (1, 2, 16, 16)
+    grads0 = torch.autograd.grad(out0.sum() + fin0.sum(), [x0, dt0, A0, B0, C0, D0, bias0])
+    assert all(torch.all(g == 0) for g in grads0)
+
+    # T=0 grouped gated RMSNorm (CPU + Triton interpret) produces 0-row outputs and zero weight grads.
+    xn0 = torch.zeros((1, 0, 32), dtype=torch.float32, requires_grad=True)
+    gn0 = torch.zeros((1, 0, 32), dtype=torch.float32, requires_grad=True)
+    wn0 = nn.Parameter(torch.ones((32,), dtype=torch.float32))
+    yn0 = fused_rms_norm_gated(xn0, wn0, gn0, 8, 1e-5)
+    assert yn0.shape == (1, 0, 32)
+    yn0.sum().backward()
+    assert torch.all(wn0.grad == 0)
+
+    # Empty routed tokens in _SkipRecomputeRoutedMoEFFN returns clean zeros in fwd/bwd.
+    st0 = torch.zeros((0, 16), dtype=torch.float32, requires_grad=True)
+    up0 = torch.randn((2, 16, 32), dtype=torch.float32, requires_grad=True)
+    dn0 = torch.randn((2, 32, 16), dtype=torch.float32, requires_grad=True)
+    sw0 = torch.zeros((0,), dtype=torch.float32, requires_grad=True)
+    idx0 = torch.zeros((0,), dtype=torch.long)
+    offs0 = torch.zeros((2,), dtype=torch.int32)
+    out_moe = _SkipRecomputeRoutedMoEFFN.apply(st0, up0, dn0, sw0, idx0, offs0, 3)
+    assert out_moe.shape == (3, 16)
+    g_moe = torch.autograd.grad(out_moe, [st0, up0, dn0, sw0], torch.ones_like(out_moe))
+    assert all(torch.all(g == 0) for g in g_moe)
+
+    # Non-contiguous 1D targets in _FastFullHeadLogprobFunction are normalized before Triton indexing.
+    t_strided = torch.arange(10, dtype=torch.long)[::2]
+    assert not t_strided.is_contiguous()
+    captured_targets = {}
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                captured_targets["contig"] = args[2].is_contiguous()
+                captured_targets["vals"] = args[2].clone()
+
+            return _launch
+
+    h_mock = torch.zeros((5, 8), dtype=torch.bfloat16, requires_grad=True)
+    w_mock = torch.zeros((16, 8), dtype=torch.bfloat16, requires_grad=True)
+    ws = (torch.empty((1024, 16), dtype=torch.float32), torch.empty((6144, 16), dtype=torch.bfloat16))
+    with (
+        patch("halo.kernels.head_logprobs.torch.cuda.current_device", return_value=0),
+        patch("halo.kernels.head_logprobs._HeadArenaLease"),
+        patch("halo.kernels.head_logprobs._get_head_static_workspace", return_value=ws),
+        patch("halo.kernels.head_logprobs.torch.mm"),
+        patch("halo.kernels.head_logprobs._lse_target_fwd_to_bf16_kernel", _FakeKernel()),
+    ):
+        _FastFullHeadLogprobFunction.apply(h_mock, w_mock, t_strided, 1.0)
+    assert captured_targets["contig"] is True
+    assert torch.equal(captured_targets["vals"], t_strided.contiguous())
+    assert _RecomputeAdd2Function is not None
 
 
 if __name__ == "__main__":

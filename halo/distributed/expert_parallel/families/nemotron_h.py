@@ -39,12 +39,28 @@ class _SkipRecomputeRoutedMoEFFN(torch.autograd.Function):
         n_recv: int,
     ) -> torch.Tensor:
         offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
+        if sorted_tokens.shape[0] == 0:
+            ctx.empty = True
+            ctx.save_for_backward(sorted_tokens, up_proj, down_proj, sorted_weights_bf16)
+            return sorted_tokens.new_empty((n_recv, down_proj.shape[2]))
+        ctx.empty = False
         z_up = F.grouped_mm(sorted_tokens, up_proj, offs=offs_i32)
         ctx.save_for_backward(sorted_tokens, up_proj, down_proj, z_up, sorted_weights_bf16, sorted_token_idx, offs_i32)
         return sorted_tokens.new_empty((n_recv, down_proj.shape[2]))
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        if ctx.empty:
+            sorted_tokens, up_proj, down_proj, sorted_weights_bf16 = ctx.saved_tensors
+            return (
+                torch.zeros_like(sorted_tokens) if ctx.needs_input_grad[0] else None,
+                torch.zeros_like(up_proj) if ctx.needs_input_grad[1] else None,
+                torch.zeros_like(down_proj) if ctx.needs_input_grad[2] else None,
+                torch.zeros_like(sorted_weights_bf16) if ctx.needs_input_grad[3] else None,
+                None,
+                None,
+                None,
+            )
         sorted_tokens, up_proj, down_proj, z_up, sorted_weights_bf16, sorted_token_idx, offs_i32 = ctx.saved_tensors
         grad_expert = scale_unpermute_bwd_only(grad_out, sorted_weights_bf16, sorted_token_idx)
         d_act, _ = grouped_mm_grads(
@@ -97,6 +113,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # Nemotron-H carries a wide shared expert (3712 on Lightning) that overlaps cleanly with DeepEP compute/combine.
     _PREFER_SHARED_OVERLAP = True
     _ACCEPTS_BEFORE_COMBINE = True
+    _RECOMPUTE_OUTPUT_UNUSED = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:

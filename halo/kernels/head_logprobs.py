@@ -533,6 +533,7 @@ class _FastFullHeadLogprobFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         h_in = hidden_2d if hidden_2d.is_contiguous() else hidden_2d.contiguous()
         w_in = weight if weight.is_contiguous() else weight.contiguous()
+        t_in = targets_1d if targets_1d.is_contiguous() else targets_1d.contiguous()
         n_rows = h_in.shape[0]
         v_cols = w_in.shape[0]
         need_bwd = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
@@ -553,7 +554,7 @@ class _FastFullHeadLogprobFunction(torch.autograd.Function):
                 _lse_target_fwd_to_bf16_kernel[(m,)](
                     t_view,
                     saved_bf16[s0:s1] if need_bwd else t_view,
-                    targets_1d[s0:s1],
+                    t_in[s0:s1],
                     lp[s0:s1],
                     lse[s0:s1],
                     v_cols,
@@ -568,7 +569,7 @@ class _FastFullHeadLogprobFunction(torch.autograd.Function):
         if need_bwd:
             dev_idx = h_in.device.index if h_in.device.index is not None else torch.cuda.current_device()
             ctx._arena_lease = _HeadArenaLease(dev_idx)
-            ctx.save_for_backward(h_in, w_in, targets_1d, lse)
+            ctx.save_for_backward(h_in, w_in, t_in, lse)
             ctx.n_rows = n_rows
             ctx.v_cols = v_cols
             ctx.scale = float(scale)

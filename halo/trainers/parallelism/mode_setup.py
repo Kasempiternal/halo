@@ -12,7 +12,7 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.ep_replicated_sync import EPReplicatedGradSync
-from halo.distributed.expert_parallel.moe_layer.grad_sync import detach_ep_layer_grad_hooks
+from halo.distributed.expert_parallel.parallelize import detach_ep_layer_grad_hooks
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
 from halo.env import env_flag, env_positive_float
@@ -270,7 +270,6 @@ class ModeSetupMixin:
                         f"detached {detached} per-layer EP hooks, FSDP2 skipped)"
                     )
                 return
-            os.environ.setdefault("HALO_FIX_EP_COALESCER", "1")
             if is_global_main_process():
                 logger.info(
                     "EPReplicatedGradSync VRAM/token headroom guard triggered: falling back cleanly to FSDP2 + HALO_FIX_EP_COALESCER=1"
