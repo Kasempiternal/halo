@@ -620,7 +620,7 @@ class NativeBpeModel:
         if not self._ptr:
             raise RuntimeError("NativeBpeModel is closed.")
         s = unicodedata.normalize("NFC", text) if self.norm_kind == _NORM_NFC else text
-        raw = s.encode("utf-8")
+        raw = s.encode("utf-8", errors="surrogateescape")
         out_ptr = ctypes.c_void_p(0)
         out_len = ctypes.c_int32(0)
         rc = self._lib.bpe_encode_single(self._ptr, raw, len(raw), ctypes.byref(out_ptr), ctypes.byref(out_len))
@@ -1174,7 +1174,6 @@ def native_tokenize_arrow_column(
                 lib.native_free(ch.vals_ptr)
             continue
         if w in patches_by_chunk:
-            # Rare NFC patch: rebuild this single chunk cleanly.
             offs_np = np.ctypeslib.as_array((ctypes.c_int32 * (ch.n_rows + 1)).from_address(ch.offs_ptr))
             vals_np = np.ctypeslib.as_array((ctypes.c_int32 * max(1, ch.n_toks)).from_address(ch.vals_ptr))
             patch_map = patches_by_chunk[w]
@@ -1182,6 +1181,7 @@ def native_tokenize_arrow_column(
             new_offs = np.empty(ch.n_rows + 1, dtype=np.int32)
             new_offs[0] = 0
             pos = 0
+            overflow = False
             for r in range(ch.n_rows):
                 if r in patch_map:
                     arr_r = np.asarray(patch_map[r], dtype=np.int32)
@@ -1189,7 +1189,20 @@ def native_tokenize_arrow_column(
                     arr_r = vals_np[offs_np[r] : offs_np[r + 1]]
                 new_parts.append(arr_r)
                 pos += len(arr_r)
+                if pos >= 0x7FFFFFFF:
+                    overflow = True
+                    break
                 new_offs[r + 1] = pos
+            if overflow:
+                lib.native_free(ch.offs_ptr)
+                lib.native_free(ch.vals_ptr)
+                for w2 in range(w + 1, n_out.value):
+                    rem = outs[w2]
+                    if rem.offs_ptr:
+                        lib.native_free(rem.offs_ptr)
+                    if rem.vals_ptr:
+                        lib.native_free(rem.vals_ptr)
+                return None
             flat_new = np.concatenate(new_parts) if new_parts else np.empty(0, dtype=np.int32)
             lib.native_free(ch.offs_ptr)
             lib.native_free(ch.vals_ptr)
@@ -1542,7 +1555,6 @@ def _build_packed_arrow_ipc_template() -> tuple[_ArrowIpcTemplate, bytes, bytes]
         patched_c = _patch(23, 71, 59)
         if patched_c != hdr_c:
             return None
-        # Round-trip decode verification through PyArrow IPC stream reader.
         rt = pa.ipc.open_stream(pa.py_buffer(schema_msg + patched_c + body_c_raw + _ARROW_IPC_EOS)).read_all()
         if not rt.equals(pa.Table.from_batches([batch_c]), check_metadata=True):
             return None

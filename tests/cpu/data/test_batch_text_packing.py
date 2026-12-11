@@ -38,6 +38,7 @@ from halo.data.preprocessed.native_prep import (
     load_native_bpe_model,
     native_bfd_pack_flat,
     native_fused_parquet_tokenize_pack_and_write_arrow,
+    native_tokenize_arrow_column,
     peek_native_bpe_dialect,
     try_load_fast_native_tokenizer,
     write_packed_arrow_dataset_fast,
@@ -891,6 +892,67 @@ def test_native_direct_c99_arrow_ipc_writer_multi_file_and_fingerprint(tmp_path)
     fp_diff = json.loads((out_4f_diff / "train" / "state.json").read_text(encoding="utf-8"))["_fingerprint"]
     assert fp_a == fp_eq
     assert fp_a != fp_diff
+
+
+def test_native_edge_cases_empty_single_odd_lengths_and_surrogates(tmp_path, monkeypatch):
+    model_dir = tmp_path / "qwen3_edge"
+    hf_tok = _build_synthetic_qwen3_bytelevel_dir(model_dir)
+    fast_tok = try_load_fast_native_tokenizer(
+        PreprocessingConfig(model_name_or_path=str(model_dir), mode="text", tokenizer_backend="hf"),
+        num_threads=4,
+    )
+    if get_native_lib() is None:
+        assert fast_tok is None
+        pytest.skip("native C99 data-prep library unavailable on this platform")
+    assert fast_tok is not None
+    model = fast_tok._native_model
+
+    # 1. surrogateescape lone surrogate in encode_single must not raise UnicodeEncodeError.
+    sur_ids = model.encode_single("abc\udc80def")
+    assert len(sur_ids) >= 2
+
+    # 2. Empty column (0 rows) and all-empty strings -> empty table / ValueError parity.
+    empty_tbl = native_tokenize_arrow_column(
+        model, pa.array([], type=pa.string()), eos_id=hf_tok.eos_token_id, add_eos=True, truncate=False, max_length=32, num_threads=4
+    )
+    assert empty_tbl is not None and empty_tbl.num_rows == 0
+    assert native_bfd_pack_flat(np.array([0], dtype=np.int64), np.array([], dtype=np.int32), eos_id=0, seq_length=16, strategy="bfd", pack_batch_rows=10, num_threads=4) == []
+
+    # 3. 1-row & odd-length documents with num_rows < num_threads and max_length=0 truncation.
+    odd_docs = ["a", "ab ab", "ab ab ab", "abab abab abab abab", "ab " * 63 + "ab"]
+    for doc in odd_docs[:2]:
+        ds_one = Dataset.from_dict({"text": [doc]})
+        cfg_p = PreprocessingConfig(
+            model_name_or_path=str(model_dir), mode="text", pack_sequences=True, packing_strategy="bfd", max_length=64, tokenizer_backend="hf"
+        )
+        monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+        nat = fast_tokenize_and_pack_text_dataset(ds_one, fast_tok, cfg_p, "train", num_proc=8)
+        monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "0")
+        ref = fast_tokenize_and_pack_text_dataset(ds_one, hf_tok, cfg_p, "train", num_proc=1)
+        assert nat is not None and ref is not None
+        assert nat["input_ids"] == ref["input_ids"]
+        assert nat["seq_lengths"] == ref["seq_lengths"]
+
+    monkeypatch.setenv("HALO_NATIVE_DATA_PREP", "1")
+    trunc_zero = native_tokenize_arrow_column(
+        model, pa.array(odd_docs, type=pa.string()), eos_id=hf_tok.eos_token_id, add_eos=True, truncate=True, max_length=0, num_threads=8
+    )
+    assert trunc_zero is not None and trunc_zero.num_rows == len(odd_docs)
+    assert all(row == [hf_tok.eos_token_id] for row in trunc_zero["input_ids"].to_pylist())
+
+    # 4. 0-row Parquet and all-empty-string Parquet raise the same ValueError as stock Halo.
+    pq_empty = tmp_path / "empty.parquet"
+    pq.write_table(pa.table({"text": pa.array([], type=pa.string())}), pq_empty)
+    cfg_zero = PreprocessingConfig(
+        model_name_or_path=str(model_dir), mode="text", pack_sequences=True, packing_strategy="bfd", max_length=32, tokenizer_backend="hf"
+    )
+    with pytest.raises(ValueError, match="no rows"):
+        run_dataset_preparation(PrepareDatasetArguments(input=str(pq_empty), output=str(tmp_path / "out_empty")), cfg_zero)
+
+    pq_blank = tmp_path / "blank.parquet"
+    pq.write_table(pa.table({"text": ["", ""]}), pq_blank)
+    with pytest.raises(ValueError, match="dropped during tokenization"):
+        run_dataset_preparation(PrepareDatasetArguments(input=str(pq_blank), output=str(tmp_path / "out_blank")), cfg_zero)
 
 
 if __name__ == "__main__":
