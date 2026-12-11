@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 _CG_STATE_ATTR = "_halo_muse_glimmer_cg_state"
 _UNPACKED_ARANGE_ATTR = "_halo_unpacked_arange"
 _MAX_CG_TOKENS = 16384
+_MIN_CG_HEADROOM_BYTES = 4 * 1024 * 1024 * 1024
 _HARMLESS_CG_KWARGS: dict[str, tuple[object, ...]] = {
     "return_dict": (True, None),
     "output_attentions": (False, None),
@@ -301,6 +302,21 @@ def release_muse_glimmer_cuda_graph(model: nn.Module) -> None:
         state.release()
 
 
+def _allocator_aware_free_bytes(device: torch.device) -> int:
+    """Driver-free CUDA memory plus PyTorch's cached unallocated blocks (without undercounting reserved pool)."""
+    free_cuda, _total_cuda = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return free_cuda + cached_free
+
+
+def _is_harmless_cg_kwargs(kwargs: dict) -> bool:
+    for k, v in kwargs.items():
+        allowed = _HARMLESS_CG_KWARGS.get(k)
+        if allowed is None or isinstance(v, torch.Tensor) or v not in allowed:
+            return False
+    return True
+
+
 def maybe_run_graphed_muse_glimmer_backbone(
     model: nn.Module,
     backbone_call,
@@ -328,6 +344,7 @@ def maybe_run_graphed_muse_glimmer_backbone(
         or input_ids is None
         or not input_ids.is_cuda
         or input_ids.ndim != 2
+        or input_ids.numel() <= 0
         or input_ids.numel() > _MAX_CG_TOKENS
         or (attention_mask is not None and attention_mask.ndim != 2)
         or inputs_embeds is not None
@@ -338,7 +355,7 @@ def maybe_run_graphed_muse_glimmer_backbone(
         or bool(mm_encoder_outputs)
         or cache is not None
         or bool(use_cache)
-        or any(k not in _HARMLESS_CG_KWARGS or v not in _HARMLESS_CG_KWARGS[k] for k, v in kwargs.items())
+        or not _is_harmless_cg_kwargs(kwargs)
         or torch.cuda.is_current_stream_capturing()
     ):
         if not model.training:
@@ -400,24 +417,39 @@ def maybe_run_graphed_muse_glimmer_backbone(
     assert lm is not None
     device = input_ids.device
 
+    if _allocator_aware_free_bytes(device) < _MIN_CG_HEADROOM_BYTES:
+        logger.warning(
+            "Muse Glimmer CUDA Graph capture skipped for %s (tight VRAM headroom); falling back to eager.",
+            key,
+        )
+        state.failed_keys.add(key)
+        return None
+
     if state.capture_stream is None:
         state.capture_stream = torch.cuda.Stream(device=device)
 
     torch.cuda.synchronize(device)
-
-    s_input_ids = input_ids.detach().clone()
-    s_position_ids = position_ids.detach().clone() if position_ids is not None else None
-    if s_position_ids is not None:
-        setattr(s_position_ids, _UNPACKED_ARANGE_ATTR, True)
-
-    s_grads = [torch.zeros_like(p) for p in trainable]
-    out_grads = [torch.zeros_like(p) for p in trainable]
     prev_grads = [p.grad for p in trainable]
-    pool = torch.cuda.graph_pool_handle()
-    fwd_graph = torch.cuda.CUDAGraph()
-    bwd_graph = torch.cuda.CUDAGraph()
+    s_input_ids: torch.Tensor | None = None
+    s_position_ids: torch.Tensor | None = None
+    s_grads: list[torch.Tensor] = []
+    out_grads: list[torch.Tensor] = []
+    pool = None
+    fwd_graph = None
+    bwd_graph = None
 
     try:
+        s_input_ids = input_ids.detach().clone()
+        s_position_ids = position_ids.detach().clone() if position_ids is not None else None
+        if s_position_ids is not None:
+            setattr(s_position_ids, _UNPACKED_ARANGE_ATTR, True)
+
+        s_grads = [torch.zeros_like(p) for p in trainable]
+        out_grads = [torch.zeros_like(p) for p in trainable]
+        pool = torch.cuda.graph_pool_handle()
+        fwd_graph = torch.cuda.CUDAGraph()
+        bwd_graph = torch.cuda.CUDAGraph()
+
         # Clear any dead cyclic autograd graphs from Step 0 before warming AccumulateGrad on capture_stream.
         gc.collect()
         # Warm up AccumulateGrad nodes & cuBLAS handles on capture_stream before entering capture.
@@ -462,6 +494,13 @@ def maybe_run_graphed_muse_glimmer_backbone(
     except (torch.OutOfMemoryError, RuntimeError) as exc:
         logger.warning("Muse Glimmer CUDA Graph capture skipped for %s (%s); falling back to eager.", key, exc)
         state.failed_keys.add(key)
+        s_input_ids = None
+        s_position_ids = None
+        s_grads.clear()
+        out_grads.clear()
+        pool = None
+        fwd_graph = None
+        bwd_graph = None
         torch.cuda.empty_cache()
         return None
     finally:

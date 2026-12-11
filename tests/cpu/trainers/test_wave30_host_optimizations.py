@@ -8,9 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from halo.distributed import fsdp as fsdp_mod
 from halo.models.attention import backend_setup as attn_setup
-from halo.trainers import distributed_trainer as dt_mod
 from halo.trainers.distributed_trainer import _ensure_fast_model_train
 from halo.trainers.parallelism import grad_clipping as gc_mod
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
@@ -110,126 +108,10 @@ def test_triton_grad_norm_kill_switch(monkeypatch):
     assert called == []
 
 
-def test_log_cancels_prior_prefetch_when_on_log_requests_eval(monkeypatch):
-    cancelled: list[object] = []
-    monkeypatch.setattr(dt_mod, "cancel_fsdp2_root_prefetch", lambda m: cancelled.append(m))
-
-    class _Base:
-        def log(self, logs, start_time=None):
-            self.control.should_evaluate = True
-
-    class _Dummy(dt_mod.DistributedTrainerMixin, _Base):
-        def __init__(self):
-            self._fsdp_wrapped = True
-            self._pp_runner = None
-            self.model = object()
-            self.state = SimpleNamespace(global_step=1, max_steps=10)
-            self.control = SimpleNamespace(
-                should_evaluate=False,
-                should_save=False,
-                should_training_stop=False,
-                should_epoch_stop=False,
-            )
-            self.parallelism_config = SimpleNamespace(
-                data_parallel_size=2,
-                has_ep_group=False,
-                is_tp_mode=False,
-                is_cp_mode=False,
-                is_expert_tp_mode=False,
-                use_grouped_gemm=False,
-                tp_size=1,
-                cp_size=1,
-                ep_size=1,
-            )
-            self._ep_config = None
-
-        def _ep_layers(self):
-            return []
-
-        def _drain_token_counts(self):
-            pass
-
-        def _maybe_prefetch_fsdp2_root(self):
-            return False
-
-        def _top_level_model(self):
-            return self.model
-
-    dummy = _Dummy()
-    dummy.log({"loss": 1.0})
-    assert cancelled == [dummy.model]
-
+def test_pending_attention_mask_check_clear():
     attn_setup._pending_mask_check[0] = (lambda: None, 123, 4, 0, None, None)
     attn_setup.clear_pending_attention_mask_check()
     assert not attn_setup._pending_mask_check
-
-
-def test_fast_post_backward_early_rs_respects_extra_unsharded_grad(monkeypatch):
-    """Multi-forward/step trainers (DPO/SMPO) may place a 2nd grad on ``_unsharded_param.grad`` after early RS."""
-    waited_events: list[object] = []
-    recorded_events: list[object] = []
-
-    class _FakeEvent:
-        def record(self, stream=None):
-            recorded_events.append(self)
-
-    class _FakeStream:
-        def wait_event(self, ev):
-            waited_events.append(ev)
-
-        def record_event(self):
-            ev = _FakeEvent()
-            recorded_events.append(ev)
-            return ev
-
-    stream = _FakeStream()
-    monkeypatch.setattr(fsdp_mod, "_group_event", lambda group, attr: _FakeEvent())
-
-    def _make_group(unsharded_grad: torch.Tensor | None):
-        orig_calls: list[str] = []
-        reshard_calls: list[str] = []
-        fp = SimpleNamespace(
-            _unsharded_param=SimpleNamespace(grad=unsharded_grad),
-            unsharded_accumulated_grad=None,
-        )
-        group = SimpleNamespace(
-            device=SimpleNamespace(type="cuda"),
-            device_handle=SimpleNamespace(current_stream=lambda: stream),
-            comm_ctx=SimpleNamespace(_halo_post_reduce_event=None),
-            mesh_info=object(),
-            fsdp_params=[fp],
-            reshard_after_backward=True,
-            _training_state=None,
-            _post_reduce_event=None,
-            unshard=lambda *a, **kw: None,
-            wait_for_unshard=lambda *a, **kw: None,
-            post_backward=lambda *a, **kw: orig_calls.append("orig"),
-            reshard=lambda: reshard_calls.append("reshard"),
-        )
-        fsdp_mod._install_fast_collectives_on_group(group)
-        return group, orig_calls, reshard_calls
-
-    early_ev_1 = _FakeEvent()
-    group_single, orig_single, reshard_single = _make_group(unsharded_grad=None)
-    group_single._halo_early_rs_done = True
-    group_single._halo_early_rs_ev = early_ev_1
-    group_single.post_backward()
-    assert waited_events == [early_ev_1]
-    assert group_single._halo_early_rs_done is False
-    assert group_single._halo_early_rs_ev is None
-    assert reshard_single == ["reshard"]
-    assert orig_single == []
-
-    early_ev_2 = _FakeEvent()
-    group_multi, orig_multi, reshard_multi = _make_group(unsharded_grad=torch.ones(4))
-    group_multi._halo_early_rs_done = True
-    group_multi._halo_early_rs_ev = early_ev_2
-    group_multi.post_backward()
-    assert waited_events == [early_ev_1, early_ev_2]
-    assert group_multi._halo_early_rs_done is False
-    assert group_multi._halo_early_rs_ev is None
-    assert orig_multi == ["orig"]
-    assert reshard_multi == []
 
 
 if __name__ == "__main__":

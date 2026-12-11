@@ -39,7 +39,7 @@ description: >-
   gradient_checkpointing: true strictly active across all 52 layers with zero selective checkpointing override
   (halo/kernels/{muse_glimmer.py,muse_glimmer_cuda.py,softcap_cross_entropy.py,softcap_ce_cuda.py,grad_norm.py},
   halo/models/families/{muse_glimmer.py,muse_glimmer_cudagraph.py}, halo/models/attention/backend_setup.py,
-  halo/optimizers/adamw_bf16.py, halo/distributed/fsdp.py, halo/trainers/parallelism/grad_clipping.py):
+  halo/optimizers/adamw_bf16.py, halo/trainers/parallelism/grad_clipping.py):
   (1) masked-token compaction + chunked in-place softcapped cross-entropy (fused_masked_softcap_ce + CUDA
   MUFU fast path) avoiding [B,S,202048] logit materialization (cutting peak VRAM by up to 47.5 GiB and
   unlocking 32k/b1 where base OOMs);
@@ -222,15 +222,20 @@ writeup: "https://halo-silicon-wall.lovable.app"
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). Measured on committed code HEAD a0feb78ffc51d52f78eff09cf2cf2aa3d89ae123 with full gradient_checkpointing: true strictly honored across all 52 layers."
+agents: []
+notes: "Team: @Kasempiternal (team lead), @jusKnows (track implementation and verification). Official 3-repeat compare.py result measured on committed code HEAD a0feb78ffc51d52f78eff09cf2cf2aa3d89ae123 with post-hardening and dead-code pruning verified on 1x NVIDIA H200 inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 (bit-exact step1_loss=0.977950, 3,310.8 tok/s/GPU vs 3,248.3 ref, 60.18 GiB VRAM) and full gradient_checkpointing: true strictly honored across all 52 layers. trajectories: [] - no unredacted agent session transcripts are attached; all optimization experiments, ablations, and verification runs were driven interactively by @Kasempiternal and @jusKnows and are fully documented in competition/SUBMISSION.md and the public writeup (https://halo-silicon-wall.lovable.app)."
 limitations: >-
   Fused CUDA/Triton kernels and paired CUDA Graph capture target single-GPU plain-tensor CUDA BF16 training
   of Muse Glimmer. Under FSDP2, TP, CP, CPU, eval, or deterministic mode, patched forwards fall back safely
   to upstream PyTorch ops. Full gradient checkpointing stays governed strictly by the run config with zero
   selective override. Masked-token compaction in fused_masked_softcap_ce saves the most FLOPs when prompt
   tokens are masked (train_on_completions_only: true), though chunked softcapped CE still eliminates [B,S,V]
-  logit materialization when all tokens are unmasked. Opt-in HALO_ADAMW_FP8_SQRTV defaults to off.
+  logit materialization when all tokens are unmasked. Numerics and reduction-order disclosures: (1) softcapped
+  CE uses MUFU tanh.approx.f32 and base-2 exp2f/tl.math.exp2 (gated off when deterministic algorithms are
+  enabled) with BF16 in-place logit gradients and FP32 online reductions; (2) fused RMSNorm, QK-norm/RoPE,
+  persistent multi-CTA multi_tensor_l2_norm_sq, compacted 8/128-row-padded lm_head matmuls, addmm_ dw, and
+  shared-LoRA in-place dx accumulations use FP32 intermediate accumulation with different reduction order than
+  eager PyTorch; (3) AdamWBF16 applies Philox stochastic rounding on BF16 parameters and exp_avg_sq.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

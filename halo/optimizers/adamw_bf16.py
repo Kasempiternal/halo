@@ -15,20 +15,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.optimizers.adamw_fp8_sqrtv import (
-    FP8_MAX_TENSORS_PER_LAUNCH,
-    _FP8FusedUpdate,
-    box_fp8_state_dict,
-    dequantize_fp8_moment_to_bf16,
-    fp8_sqrtv_enabled,
-    fused_adam_fp8_sqrtv_step,
-    init_fp8_sqrtv_state,
-    is_fp8_sqrtv_eligible,
-    is_fp8_sqrtv_state,
-    make_fp8_fused_update,
-    quantize_moment_to_fp8_blockwise,
-    unbox_fp8_state_entry,
-)
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -510,9 +496,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_90/100/103/120 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW. On SM90+,
-    bf16 params with ``numel >= 128`` and ``numel % 128 == 0`` store ``m`` and ``sqrt(v)`` in FP8 E4M3 with B=128 BF16
-    scales (controlled by ``HALO_ADAMW_FP8_SQRTV``)."""
+    sm_90/100/103/120 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -522,7 +506,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         use_triton: bool = True,
-        fp8_sqrtv: bool | None = None,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -536,81 +519,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
-        self._fp8_sqrtv = fp8_sqrtv
         self._grad_scale: Tensor | None = None
         self._deferred_param_scale: tuple[frozenset[int], float] | None = None
         self._sr_indices: dict[str, int] = {}
         self._fused_meta_cache: dict[int, tuple] = {}
-        self._fp8_meta_cache: dict[int, tuple] = {}
-        self._loading_param_names: list[list[str]] | None = None
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        # PyTorch's Optimizer.load_state_dict hardcodes casting every non-"step" tensor to param.dtype, which would
-        # silently upcast FP8 E4M3 moments to BF16, and overwrites group metadata including "param_names" from the
-        # saved dict. Preserve live param_names so role-based FP8 eligibility inspects the live model's names, and
-        # box FP8/scale tensors across super().load_state_dict for restore/cross-conversion in __setstate__.
-        self._loading_param_names = [list(g["param_names"]) for g in self.param_groups]
-        try:
-            super().load_state_dict(box_fp8_state_dict(state_dict))
-        finally:
-            self._loading_param_names = None
-
-    def _restore_state_entry(
-        self,
-        p: Tensor,
-        entry: dict[str, Any],
-        fp8_dev_cache: dict[torch.device, bool] | None = None,
-        *,
-        name: str | None = None,
-    ) -> None:
-        unbox_fp8_state_entry(p, entry)
-        p_local = to_local(p)
-        dev = p_local.device
-        has_fp8 = is_fp8_sqrtv_state(entry)
-        if fp8_dev_cache is None:
-            want_fp8_dev = fp8_sqrtv_enabled(dev, self._fp8_sqrtv)
-        else:
-            if dev not in fp8_dev_cache:
-                fp8_dev_cache[dev] = fp8_sqrtv_enabled(dev, self._fp8_sqrtv)
-            want_fp8_dev = fp8_dev_cache[dev]
-        want_fp8 = (
-            p.dtype == torch.bfloat16
-            and self._use_triton
-            and p.is_cuda
-            and want_fp8_dev
-            and is_fp8_sqrtv_eligible(p_local, name)
-        )
-        if has_fp8 and not want_fp8:
-            entry["exp_avg"] = dequantize_fp8_moment_to_bf16(
-                entry["exp_avg"], entry.pop("exp_avg_scale"), square=False
-            )
-            entry["exp_avg_sq"] = dequantize_fp8_moment_to_bf16(
-                entry["exp_avg_sq"], entry.pop("exp_avg_sq_scale"), square=True
-            )
-        elif not has_fp8 and want_fp8 and "exp_avg" in entry and "exp_avg_sq" in entry:
-            entry["exp_avg"], entry["exp_avg_scale"] = quantize_moment_to_fp8_blockwise(
-                entry["exp_avg"], take_sqrt=False
-            )
-            entry["exp_avg_sq"], entry["exp_avg_sq_scale"] = quantize_moment_to_fp8_blockwise(
-                entry["exp_avg_sq"], take_sqrt=True
-            )
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
-        live_names = getattr(self, "_loading_param_names", None)
-        if live_names is not None and len(live_names) == len(self.param_groups):
-            for g, names in zip(self.param_groups, live_names, strict=True):
-                if len(names) == len(g["params"]):
-                    g["param_names"] = names
         self._fused_meta_cache.clear()
-        self._fp8_meta_cache.clear()
-        fp8_dev_cache: dict[torch.device, bool] = {}
-        param_names = {
-            id(p): name for g in self.param_groups for p, name in zip(g["params"], g["param_names"], strict=True)
-        }
-        for p, entry in self.state.items():
-            if isinstance(p, Tensor) and isinstance(entry, dict):
-                self._restore_state_entry(p, entry, fp8_dev_cache, name=param_names.get(id(p)))
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -627,7 +543,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().settle_step(skipped)
         if skipped:
             self._fused_meta_cache.clear()
-            self._fp8_meta_cache.clear()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
@@ -663,13 +578,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        pending_fp8: dict[tuple, list[_FP8FusedUpdate]] = defaultdict(list)
-        fp8_dev_enabled: dict[torch.device, bool] = {}
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
-            fp8_hparams_cache: dict[int, tuple[float, float, float, float, float, float, float, float]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step;
                 # momentum states allocate lazily once a gradient actually arrives.
@@ -682,43 +594,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 is_scaled = id(p) in scaled_ids
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
-                    p_local = to_local(p)
-                    dev = p_local.device
+                    dev = to_local(p).device
                     if "exp_avg" not in state:
-                        use_fp8_dev = fp8_dev_enabled.get(dev)
-                        if use_fp8_dev is None:
-                            use_fp8_dev = fp8_sqrtv_enabled(dev, self._fp8_sqrtv)
-                            fp8_dev_enabled[dev] = use_fp8_dev
-                        if use_fp8_dev and is_fp8_sqrtv_eligible(p_local, name):
-                            init_fp8_sqrtv_state(p, state)
-                        else:
-                            state["exp_avg"] = torch.zeros_like(p)
-                            state["exp_avg_sq"] = torch.zeros_like(p)
+                        state["exp_avg"] = torch.zeros_like(p)
+                        state["exp_avg_sq"] = torch.zeros_like(p)
                     fused_params.append(p)
                     sr_idx = self._sr_indices.get(name)
                     if sr_idx is None:
                         sr_idx = sr_param_index(name)
                         self._sr_indices[name] = sr_idx
-                    # Dispatch strictly by the initialized state's actual format so a mid-run env toggle never mixes
-                    # 1B FP8 buffers into the 2B BF16 kernel (or vice versa).
-                    if is_fp8_sqrtv_state(state):
-                        fp8_update = make_fp8_fused_update(
-                            p,
-                            name,
-                            state,
-                            group,
-                            sr_key=_SR_KEY,
-                            sr_idx=sr_idx,
-                            meta_cache=self._fp8_meta_cache,
-                            hparams_cache=fp8_hparams_cache,
-                        )
-                        fp8_key = (fp8_update.group_key, is_scaled)
-                        fp8_launch = pending_fp8[fp8_key]
-                        fp8_launch.append(fp8_update)
-                        if len(fp8_launch) == FP8_MAX_TENSORS_PER_LAUNCH:
-                            fused_adam_fp8_sqrtv_step(fp8_launch, _scale_for(dev, is_scaled), skip)
-                            fp8_launch.clear()
-                        continue
                     update = _fused_update(p, name, state, group, sr_idx=sr_idx, meta_cache=self._fused_meta_cache)
                     if not update.tensors[0].numel():
                         continue
@@ -774,10 +658,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for (_group_key, is_scaled), fp8_launch in pending_fp8.items():
-            if fp8_launch:
-                dev = fp8_launch[0].tensors[0].device
-                fused_adam_fp8_sqrtv_step(fp8_launch, _scale_for(dev, is_scaled), skip)
         for (_group_key, is_scaled), launch in pending.items():
             if launch:
                 dev = launch[0].tensors[0].device
@@ -798,28 +678,17 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         weight_decay=args.weight_decay,
     )
     if is_global_main_process():
-        bf16_named = [
-            (name, p)
-            for g in grouped
-            for p, name in zip(g["params"], g["param_names"], strict=True)
-            if p.dtype == torch.bfloat16
-        ]
-        bf16_count = sum(p.numel() for _, p in bf16_named)
+        bf16_params = [p for g in grouped for p in g["params"] if p.dtype == torch.bfloat16]
+        bf16_count = sum(p.numel() for p in bf16_params)
         fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
-        launch_device = next((p.device for _, p in bf16_named if p.is_cuda), None)
+        launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
         bf16_step = (
             "eager step"
             if launch_device is None
             else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
         )
-        fp8_count = (
-            sum(p.numel() for name, p in bf16_named if is_fp8_sqrtv_eligible(to_local(p), name))
-            if launch_device is not None and fp8_sqrtv_enabled(launch_device)
-            else 0
-        )
-        fp8_note = f", {fp8_count / 1e6:.1f}M FP8 SqrtV moments" if fp8_count else ""
         logger.info(
-            f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}){fp8_note}, "
+            f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
         )
     return optimizer

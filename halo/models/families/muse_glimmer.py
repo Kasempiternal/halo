@@ -651,6 +651,8 @@ _UNIFORM_VARLEN_KEYS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_
 
 def _is_uniform_unpacked_cu_seqlens(batch_size: int, seq_len: int, kwargs: dict) -> bool:
     """True when ``cu_seq_lens_{q,k}`` and ``max_length_{q,k}`` describe ``batch_size`` full unpadded rows of ``seq_len``."""
+    if batch_size <= 0 or seq_len <= 0:
+        return False
     cu_q = kwargs.get("cu_seq_lens_q")
     cu_k = kwargs.get("cu_seq_lens_k")
     max_q = kwargs.get("max_length_q")

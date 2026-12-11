@@ -289,132 +289,6 @@ def _weightless_rmsnorm_bwd_kernel(
     tl.store(dx_ptr + row * stride_dx + cols, (dy - xn * dot) * rstd, mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["batch_size", "seq_len", "n_heads"])
-def _qk_norm_scale_rope_fwd_kernel(
-    x_ptr,
-    cos_ptr,
-    sin_ptr,
-    y_ptr,
-    rstd_ptr,
-    batch_size,
-    seq_len,
-    n_heads,
-    stride_xb,
-    stride_xs,
-    stride_xh,
-    stride_yb,
-    stride_yh,
-    stride_ys,
-    stride_cb,
-    stride_cs,
-    eps,
-    scale,
-    APPLY_ROPE: tl.constexpr,
-    HALF_D: tl.constexpr,
-):
-    """Reads ``[B, S, H, D]`` and writes ``[B, H, S, D]`` (or strided BSHD view) in one pass."""
-    tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    b = tok // seq_len
-    s = tok % seq_len
-    if b >= batch_size:
-        return
-    j = tl.arange(0, HALF_D)
-    x_base = x_ptr + b * stride_xb + s * stride_xs + head * stride_xh
-    x0 = tl.load(x_base + j).to(tl.float32)
-    x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
-
-    rstd = tl.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) / (2.0 * HALF_D) + eps)
-    tl.store(rstd_ptr + tok * n_heads + head, rstd)
-
-    rs = rstd * scale
-    u0 = x0 * rs
-    u1 = x1 * rs
-    if APPLY_ROPE:
-        c_base = cos_ptr + b * stride_cb + s * stride_cs
-        s_base = sin_ptr + b * stride_cb + s * stride_cs
-        c0 = tl.load(c_base + j).to(tl.float32)
-        c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
-        s0 = tl.load(s_base + j).to(tl.float32)
-        s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
-        y0 = u0 * c0 - u1 * s0
-        y1 = u1 * c1 + u0 * s1
-    else:
-        y0 = u0
-        y1 = u1
-
-    y_base = y_ptr + b * stride_yb + head * stride_yh + s * stride_ys
-    tl.store(y_base + j, y0)
-    tl.store(y_base + HALF_D + j, y1)
-
-
-@triton.jit(do_not_specialize=["batch_size", "seq_len", "n_heads"])
-def _qk_norm_scale_rope_bwd_kernel(
-    x_ptr,
-    cos_ptr,
-    sin_ptr,
-    dy_ptr,
-    rstd_ptr,
-    dx_ptr,
-    batch_size,
-    seq_len,
-    n_heads,
-    stride_xb,
-    stride_xs,
-    stride_xh,
-    stride_dyb,
-    stride_dyh,
-    stride_dys,
-    stride_dxb,
-    stride_dxs,
-    stride_dxh,
-    stride_cb,
-    stride_cs,
-    scale,
-    APPLY_ROPE: tl.constexpr,
-    HALF_D: tl.constexpr,
-):
-    """Reads ``dy [B, H, S, D]`` and writes ``dx [B, S, H, D]`` in one pass."""
-    tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    b = tok // seq_len
-    s = tok % seq_len
-    if b >= batch_size:
-        return
-    j = tl.arange(0, HALF_D)
-    dy_base = dy_ptr + b * stride_dyb + head * stride_dyh + s * stride_dys
-    dy0 = tl.load(dy_base + j).to(tl.float32)
-    dy1 = tl.load(dy_base + HALF_D + j).to(tl.float32)
-
-    if APPLY_ROPE:
-        c_base = cos_ptr + b * stride_cb + s * stride_cs
-        s_base = sin_ptr + b * stride_cb + s * stride_cs
-        c0 = tl.load(c_base + j).to(tl.float32)
-        c1 = tl.load(c_base + HALF_D + j).to(tl.float32)
-        s0 = tl.load(s_base + j).to(tl.float32)
-        s1 = tl.load(s_base + HALF_D + j).to(tl.float32)
-        g0 = (dy0 * c0 + dy1 * s1) * scale
-        g1 = (dy1 * c1 - dy0 * s0) * scale
-    else:
-        g0 = dy0 * scale
-        g1 = dy1 * scale
-
-    x_base = x_ptr + b * stride_xb + s * stride_xs + head * stride_xh
-    x0 = tl.load(x_base + j).to(tl.float32)
-    x1 = tl.load(x_base + HALF_D + j).to(tl.float32)
-    rstd = tl.load(rstd_ptr + tok * n_heads + head)
-
-    u0 = x0 * rstd
-    u1 = x1 * rstd
-    dot = (tl.sum(g0 * u0, axis=0) + tl.sum(g1 * u1, axis=0)) / (2.0 * HALF_D)
-    dx0 = (g0 - u0 * dot) * rstd
-    dx1 = (g1 - u1 * dot) * rstd
-
-    dx_base = dx_ptr + b * stride_dxb + s * stride_dxs + head * stride_dxh
-    tl.store(dx_base + j, dx0)
-    tl.store(dx_base + HALF_D + j, dx1)
-
-
 @triton.jit(do_not_specialize=["batch_size", "seq_len", "n_q_heads", "n_k_heads"])
 def _qk_norm_scale_rope_pair_fwd_kernel(
     q_ptr,
@@ -670,11 +544,13 @@ def _masked_scale_add_kernel(dx_ptr, dxl_ptr, mask_ptr, n_elements, inv_keep, BL
 def _masked_scale_add_inplace(
     dx: torch.Tensor, dx_lora: torch.Tensor, drop_mask: torch.Tensor, inv_keep: float
 ) -> None:
+    n = dx.numel()
+    if n <= 0:
+        return
     ext = get_muse_glimmer_cuda_ext() if cuda_muse_glimmer_ops_enabled() else None
     if ext is not None and is_mask_vec8_aligned(dx, dx_lora, drop_mask):
         ext.masked_scale_add_v8(dx, dx_lora, drop_mask, inv_keep)
         return
-    n = dx.numel()
     _masked_scale_add_kernel[(triton.cdiv(n, _ELEMWISE_BLOCK),)](
         dx,
         dx_lora,
@@ -1054,96 +930,6 @@ class _WeightlessRMSNormFunction(torch.autograd.Function):
         return dx.view(ctx.shape), None
 
 
-class _QKNormScaleRoPEFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        eps: float,
-        scale: float,
-        bshd_layout: bool,
-    ) -> torch.Tensor:
-        batch, seq, heads, dim = x.shape
-        x4d = x if x.stride(-1) == 1 else x.contiguous()
-        if bshd_layout:
-            y = torch.empty((batch, seq, heads, dim), device=x.device, dtype=x.dtype).transpose(1, 2)
-        else:
-            y = torch.empty((batch, heads, seq, dim), device=x.device, dtype=x.dtype)
-        rstd = torch.empty((batch * seq, heads), device=x.device, dtype=torch.float32)
-        apply_rope = cos is not None and sin is not None
-        cos_t = cos.contiguous() if apply_rope else x4d
-        sin_t = sin.contiguous() if apply_rope else x4d
-        stride_cb = cos_t.stride(0) if apply_rope and cos_t.shape[0] > 1 else 0
-        stride_cs = cos_t.stride(1) if apply_rope else 0
-        _qk_norm_scale_rope_fwd_kernel[(batch * seq, heads)](
-            x4d,
-            cos_t,
-            sin_t,
-            y,
-            rstd,
-            batch,
-            seq,
-            heads,
-            x4d.stride(0),
-            x4d.stride(1),
-            x4d.stride(2),
-            y.stride(0),
-            y.stride(1),
-            y.stride(2),
-            stride_cb,
-            stride_cs,
-            eps,
-            scale,
-            APPLY_ROPE=apply_rope,
-            HALF_D=dim // 2,
-            num_warps=2,
-        )
-        empty = x.new_empty(0)
-        ctx.save_for_backward(x4d, cos_t if apply_rope else empty, sin_t if apply_rope else empty, rstd)
-        ctx.apply_rope = apply_rope
-        ctx.scale = scale
-        ctx.shape = (batch, seq, heads, dim)
-        return y
-
-    @staticmethod
-    def backward(ctx, dy: torch.Tensor):
-        x4d, cos_t, sin_t, rstd = ctx.saved_tensors
-        batch, seq, heads, dim = ctx.shape
-        dy4d = dy if dy.stride(-1) == 1 else dy.contiguous()
-        dx = torch.empty((batch, seq, heads, dim), device=x4d.device, dtype=x4d.dtype)
-        stride_cb = cos_t.stride(0) if ctx.apply_rope and cos_t.shape[0] > 1 else 0
-        stride_cs = cos_t.stride(1) if ctx.apply_rope else 0
-        _qk_norm_scale_rope_bwd_kernel[(batch * seq, heads)](
-            x4d,
-            cos_t,
-            sin_t,
-            dy4d,
-            rstd,
-            dx,
-            batch,
-            seq,
-            heads,
-            x4d.stride(0),
-            x4d.stride(1),
-            x4d.stride(2),
-            dy4d.stride(0),
-            dy4d.stride(1),
-            dy4d.stride(2),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            stride_cb,
-            stride_cs,
-            ctx.scale,
-            APPLY_ROPE=ctx.apply_rope,
-            HALF_D=dim // 2,
-            num_warps=2,
-        )
-        return dx, None, None, None, None, None
-
-
 class _QKNormScaleRoPEPairFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1178,41 +964,42 @@ class _QKNormScaleRoPEPairFunction(torch.autograd.Function):
         sin_t = sin.contiguous() if apply_rope else q4d
         stride_cb = cos_t.stride(0) if apply_rope and cos_t.shape[0] > 1 else 0
         stride_cs = cos_t.stride(1) if apply_rope else 0
-        head_blocks = triton.cdiv(q_heads + k_heads, _QK_HEADS_PER_CTA)
-        _qk_norm_scale_rope_pair_fwd_kernel[(batch * seq, head_blocks)](
-            q4d,
-            k4d,
-            cos_t,
-            sin_t,
-            yq_view,
-            yk_view,
-            rstd_q,
-            rstd_k,
-            batch,
-            seq,
-            q_heads,
-            k_heads,
-            q4d.stride(0),
-            q4d.stride(1),
-            q4d.stride(2),
-            k4d.stride(0),
-            k4d.stride(1),
-            k4d.stride(2),
-            yq_view.stride(0),
-            yq_view.stride(1),
-            yq_view.stride(2),
-            yk_view.stride(0),
-            yk_view.stride(1),
-            yk_view.stride(2),
-            stride_cb,
-            stride_cs,
-            eps,
-            q_scale,
-            APPLY_ROPE=apply_rope,
-            HALF_D=dim // 2,
-            HEADS_PER_CTA=_QK_HEADS_PER_CTA,
-            num_warps=2,
-        )
+        if batch * seq > 0:
+            head_blocks = triton.cdiv(q_heads + k_heads, _QK_HEADS_PER_CTA)
+            _qk_norm_scale_rope_pair_fwd_kernel[(batch * seq, head_blocks)](
+                q4d,
+                k4d,
+                cos_t,
+                sin_t,
+                yq_view,
+                yk_view,
+                rstd_q,
+                rstd_k,
+                batch,
+                seq,
+                q_heads,
+                k_heads,
+                q4d.stride(0),
+                q4d.stride(1),
+                q4d.stride(2),
+                k4d.stride(0),
+                k4d.stride(1),
+                k4d.stride(2),
+                yq_view.stride(0),
+                yq_view.stride(1),
+                yq_view.stride(2),
+                yk_view.stride(0),
+                yk_view.stride(1),
+                yk_view.stride(2),
+                stride_cb,
+                stride_cs,
+                eps,
+                q_scale,
+                APPLY_ROPE=apply_rope,
+                HALF_D=dim // 2,
+                HEADS_PER_CTA=_QK_HEADS_PER_CTA,
+                num_warps=2,
+            )
         empty = q.new_empty(0)
         ctx.save_for_backward(q4d, k4d, cos_t if apply_rope else empty, sin_t if apply_rope else empty, rstd_q, rstd_k)
         ctx.apply_rope = apply_rope
@@ -1239,50 +1026,51 @@ class _QKNormScaleRoPEPairFunction(torch.autograd.Function):
         dyk4d = dy_k if dy_k.stride(-1) == 1 else dy_k.contiguous()
         dx_q = torch.empty((batch, seq, q_heads, dim), device=q4d.device, dtype=q4d.dtype)
         dx_k = torch.empty((batch, seq, k_heads, dim), device=k4d.device, dtype=k4d.dtype)
-        stride_cb = cos_t.stride(0) if ctx.apply_rope and cos_t.shape[0] > 1 else 0
-        stride_cs = cos_t.stride(1) if ctx.apply_rope else 0
-        head_blocks = triton.cdiv(q_heads + k_heads, _QK_HEADS_PER_CTA)
-        _qk_norm_scale_rope_pair_bwd_kernel[(batch * seq, head_blocks)](
-            q4d,
-            k4d,
-            cos_t,
-            sin_t,
-            dyq4d,
-            dyk4d,
-            rstd_q,
-            rstd_k,
-            dx_q,
-            dx_k,
-            batch,
-            seq,
-            q_heads,
-            k_heads,
-            q4d.stride(0),
-            q4d.stride(1),
-            q4d.stride(2),
-            k4d.stride(0),
-            k4d.stride(1),
-            k4d.stride(2),
-            dyq4d.stride(0),
-            dyq4d.stride(1),
-            dyq4d.stride(2),
-            dyk4d.stride(0),
-            dyk4d.stride(1),
-            dyk4d.stride(2),
-            dx_q.stride(0),
-            dx_q.stride(1),
-            dx_q.stride(2),
-            dx_k.stride(0),
-            dx_k.stride(1),
-            dx_k.stride(2),
-            stride_cb,
-            stride_cs,
-            ctx.q_scale,
-            APPLY_ROPE=ctx.apply_rope,
-            HALF_D=dim // 2,
-            HEADS_PER_CTA=_QK_HEADS_PER_CTA,
-            num_warps=2,
-        )
+        if batch * seq > 0:
+            stride_cb = cos_t.stride(0) if ctx.apply_rope and cos_t.shape[0] > 1 else 0
+            stride_cs = cos_t.stride(1) if ctx.apply_rope else 0
+            head_blocks = triton.cdiv(q_heads + k_heads, _QK_HEADS_PER_CTA)
+            _qk_norm_scale_rope_pair_bwd_kernel[(batch * seq, head_blocks)](
+                q4d,
+                k4d,
+                cos_t,
+                sin_t,
+                dyq4d,
+                dyk4d,
+                rstd_q,
+                rstd_k,
+                dx_q,
+                dx_k,
+                batch,
+                seq,
+                q_heads,
+                k_heads,
+                q4d.stride(0),
+                q4d.stride(1),
+                q4d.stride(2),
+                k4d.stride(0),
+                k4d.stride(1),
+                k4d.stride(2),
+                dyq4d.stride(0),
+                dyq4d.stride(1),
+                dyq4d.stride(2),
+                dyk4d.stride(0),
+                dyk4d.stride(1),
+                dyk4d.stride(2),
+                dx_q.stride(0),
+                dx_q.stride(1),
+                dx_q.stride(2),
+                dx_k.stride(0),
+                dx_k.stride(1),
+                dx_k.stride(2),
+                stride_cb,
+                stride_cs,
+                ctx.q_scale,
+                APPLY_ROPE=ctx.apply_rope,
+                HALF_D=dim // 2,
+                HEADS_PER_CTA=_QK_HEADS_PER_CTA,
+                num_warps=2,
+            )
         return dx_q, dx_k, None, None, None, None, None, None
 
 
@@ -1907,10 +1695,8 @@ def qk_norm_scale_rope(
     bshd_layout: bool = False,
 ) -> torch.Tensor:
     """Weightless RMSNorm, optional query ``scale``, optional RoPE, and ``[B, S, H, D] -> [B, H, S, D]`` transpose."""
-    dim = x.shape[-1]
-    half = dim // 2
-    if x.is_cuda and dim % 2 == 0 and dim <= _MAX_HEAD_DIM and half > 0 and (half & (half - 1)) == 0:
-        return _QKNormScaleRoPEFunction.apply(x, cos, sin, eps, scale, bshd_layout)
+    del bshd_layout
+    half = x.shape[-1] // 2
     out = weightless_rms_norm(x, eps).transpose(1, 2)
     if scale != 1.0:
         out = out * scale

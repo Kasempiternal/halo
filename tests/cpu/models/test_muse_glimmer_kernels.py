@@ -30,11 +30,8 @@ from halo.kernels.muse_glimmer import (
     weightless_rms_norm,
 )
 from halo.kernels.softcap_cross_entropy import (
-    clear_early_lm_head_rs_hooks,
     fused_masked_softcap_ce,
     fused_rmsnorm_masked_softcap_ce,
-    register_early_lm_head_rs_hook,
-    unregister_early_lm_head_rs_hook,
 )
 from halo.models.attention.backend_setup import (
     consume_attention_mask_all_ones,
@@ -391,7 +388,7 @@ def test_shared_full_ft_linears_and_shared_lora_groups_match_individual():
         assert torch.allclose(b4[i].grad, b4g[i].grad, atol=1e-5)
 
 
-def test_flash_packed_memo_and_attention_mask_all_ones_and_early_rs_registry():
+def test_flash_packed_memo_and_attention_mask_all_ones():
     patch_transformers_flash_packed_memo()
     patch_transformers_flash_packed_memo()
 
@@ -408,12 +405,6 @@ def test_flash_packed_memo_and_attention_mask_all_ones_and_early_rs_registry():
     mask_with_pad = torch.ones(2, 8, dtype=torch.long)
     mask_with_pad[0, -1] = 0
     assert consume_attention_mask_all_ones(mask_with_pad) is False
-
-    seen: list[torch.Tensor] = []
-    register_early_lm_head_rs_hook(12345, lambda g: (seen.append(g), True)[1])
-    unregister_early_lm_head_rs_hook(12345)
-    clear_early_lm_head_rs_hooks()
-    assert seen == []
 
 
 def test_softcap_ce_all_ignored_labels_keeps_loss_differentiable():
@@ -600,6 +591,18 @@ def test_fused_shared_lora_3_plus_linear_and_cudagraph_guards(monkeypatch):
         2, 1024, {"cu_seq_lens_q": torch.tensor([0, 1024, 1800]), "cu_seq_lens_k": torch.tensor([0, 1024, 1800]), "max_length_q": 1024, "max_length_k": 1024}
     )
     assert not muse_glimmer_family._is_uniform_unpacked_cu_seqlens(1, 1024, {})
+    assert not muse_glimmer_family._is_uniform_unpacked_cu_seqlens(
+        1, 0, {"cu_seq_lens_q": torch.tensor([0, 0]), "cu_seq_lens_k": torch.tensor([0, 0]), "max_length_q": 0, "max_length_k": 0}
+    )
+
+    assert muse_cg._is_harmless_cg_kwargs({"return_dict": True, "cache_position": None}) is True
+    assert muse_cg._is_harmless_cg_kwargs({"cache_position": torch.tensor([0, 1])}) is False
+    assert muse_cg._is_harmless_cg_kwargs({"return_dict": torch.tensor([True, False])}) is False
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (1 * 1024**3, 80 * 1024**3))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 2 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: 1 * 1024**3)
+    assert muse_cg._allocator_aware_free_bytes(torch.device("cuda", 0)) == 2 * 1024**3
 
 
 if __name__ == "__main__":

@@ -13,7 +13,6 @@ from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
-    has_pending_fsdp2_post_backward,
     reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
@@ -102,7 +101,7 @@ class GradientSyncMixin:
         if cached_model is not model:
             groups = fsdp2_param_groups(model)
             self._fsdp2_groups_of = (model, groups)
-        if not groups or not has_pending_fsdp2_post_backward(groups):
+        if not groups:
             return
         reduced = complete_fsdp2_post_backward(groups)
         reject_unfinished_fsdp2_backward(groups)

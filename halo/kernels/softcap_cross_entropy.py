@@ -5,8 +5,6 @@ or Triton in-place softcap CE with zero host syncs, and falls back to exact Cut 
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 import torch.nn.functional as F
 import triton
@@ -27,22 +25,6 @@ _sm_count_cache: dict[int, int] = {}
 _valid_idx_streams: dict[int, torch.cuda.Stream] = {}
 _valid_idx_in_slots: dict[int, list] = {}
 _valid_idx_out_slots: dict[int, list[list]] = {}
-_early_lm_head_rs_hooks: dict[int, Callable[[torch.Tensor], bool]] = {}
-
-
-def register_early_lm_head_rs_hook(weight_owner_id: int, callback: Callable[[torch.Tensor], bool]) -> None:
-    """Register a sharding-agnostic early ``lm_head`` grad hook keyed by ``id(lm_head.weight)``."""
-    _early_lm_head_rs_hooks[weight_owner_id] = callback
-
-
-def unregister_early_lm_head_rs_hook(weight_owner_id: int) -> None:
-    """Remove any registered early ``lm_head`` grad hook for ``weight_owner_id``."""
-    _early_lm_head_rs_hooks.pop(weight_owner_id, None)
-
-
-def clear_early_lm_head_rs_hooks() -> None:
-    """Clear all registered early ``lm_head`` grad hooks."""
-    _early_lm_head_rs_hooks.clear()
 
 
 def _persistent_dw_grid(device: torch.device, numel: int, block_size: int = _SCALE_CAST_BLOCK_SIZE) -> int:
@@ -1345,10 +1327,6 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
                 grad_h = torch.zeros(ctx.h_shape, device=device, dtype=ctx.h_dtype)
             if ctx.needs_w:
                 grad_w = torch.zeros(ctx.w_shape, device=device, dtype=ctx.w_dtype)
-                if ctx.weight_owner_id is not None:
-                    early_rs_hook = _early_lm_head_rs_hooks.get(ctx.weight_owner_id)
-                    if early_rs_hook is not None and early_rs_hook(grad_w):
-                        grad_w = None
             if ctx.needs_norm_w:
                 grad_norm_w = torch.zeros(ctx.norm_w_shape, device=device, dtype=ctx.norm_w_dtype)
             return (grad_h, grad_w, grad_norm_w) + (None,) * 15
@@ -1449,10 +1427,6 @@ class _FusedMaskedSoftcapCE(torch.autograd.Function):
                     BLOCK_SIZE=_SCALE_CAST_BLOCK_SIZE,
                     num_warps=8,
                 )
-            if ctx.weight_owner_id is not None and grad_w is not None:
-                early_rs_hook = _early_lm_head_rs_hooks.get(ctx.weight_owner_id)
-                if early_rs_hook is not None and early_rs_hook(grad_w):
-                    grad_w = None
 
         if ctx.needs_h or ctx.needs_norm_w:
             if ctx.apply_norm:
