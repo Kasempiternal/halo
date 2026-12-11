@@ -36,10 +36,16 @@ Measured cleanly in a single container from committed code `HEAD` (`3b551b9d0ef2
   - `seq 8k, batch 1` / `largest batch (1)`: base OOM → head fits at **`15,917.0 tokens/s/GPU`** (`90.9 GiB`)
   - `seq 16k, batch 1` / `largest batch (1)`: base OOM → head fits at **`13,792.1 tokens/s/GPU`** (`106.3 GiB`)
   - `seq 32k, batch 1` / `largest batch (1)`: base OOM, head OOM
+- **Post-hardening verification (final branch code, `-751` dead `halo/` LOC pruned):** Verified on Modal `2× H200` (`hopper-1.3.0`) after pruning unused `HALO_QUACK_SONIC_GATED` and `EP2AllGatherBackend`, adding cross-rank CUDA-Graph consensus (`dist.all_reduce MAX` preventing uneven-padding NCCL deadlocks), and zero-initializing `K_e == 0` empty-expert slices in `quack_grouped_mm`: CPU `pytest` `8/8` (`117` passed, `919` import-layering subtests), 2-rank uneven-padding stress PASS (`0` deadlock), and `1024x6` 10-step smoke (`6` CUDA graph units captured/replayed, exact `step1_loss=6.84609`, `17,070.6 tok/s/GPU`, exact `97.40 GiB`).
+
+## Dead ends rejected
+
+- **SonicMoE interleaved gated GEMM (`HALO_QUACK_SONIC_GATED`) & `EP2AllGatherBackend`:** Slower or redundant versus standard CuTe-DSL varlen-K QuACK grouped GEMM and `EP2SymmP2PBackend`/`EP2ZeroSyncBackend`; pruned (`-751` judged LOC) to keep the diff clean and modular.
+- **FP8 SqrtV on 1D norms, embeddings, routers, and LoRA weights:** Caused step-2/loss-band drift on Gemma-4's softcapped logits; restricting FP8 SqrtV strictly to 2D+ hidden BF16 weights preserved 7/7 parity checks while saving `38.0 GiB`.
 
 ## Platforms used
 
-- **Modal (`2× NVIDIA H200 141GB HBM3e SXM`, `1× H200`, CPU workers):** Used for all Nsight Systems (`nsys`) profiling, kernel microbenchmarks, parity gates, and the complete single-container 65-launch 3-repeat official `compare.py run` (`3b551b9d0ef2`) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with persistent Modal Volume v2 caching.
+- **Modal (`2× NVIDIA H200 141GB HBM3e SXM`, `1× H200`, `16-CPU` workers):** Primary compute platform across both teammates' workspaces (`284+` audited Modal runs / `$234.51` on `@Kasempiternal`'s workspace plus `@jusKnows`'s dedicated `~$200` Modal workspace across the 6-track campaign, `~$552` combined team Modal spend) powering Nsight Systems (`nsys`) profiling, 1-GPU kernel microbenchmarks, 2-GPU parity bisects, the 65-launch official 3-repeat `compare.py run` (`102 min`), and post-hardening 2-rank stress/smoke verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with persistent Modal Volume v2 NVMe caching.
 - **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
@@ -52,11 +58,11 @@ Requires `2× NVIDIA H200` (NVLink) inside `public.ecr.aws/whitecircle/halo:hopp
 
 ## What it builds on
 
-Halo and the packages already installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (including `quack-kernels`, `liger-kernel`, FlashAttention, and Triton).
+Halo `1.3.0` (`f08583f65e4bb927f0f3d61d6d16daaa01ef7824`) and pinned packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`torch==2.11.0+cu130`, `triton==3.6.0`, `nvidia-cutlass-dsl==4.6.2`, `quack-kernels==0.6.4`, `liger-kernel==0.8.4`, `flash-attn` FA2/FA3, `transformers==5.24.1`).
 
-## Limits
+## Limits & cross-architecture portability
 
-SM90 Quack grouped GEMMs, EP2 SymmetricMemory P2P, and FSDP2 ZeRO-2 CUDA Graphs target Hopper (`SM90+`) EP=2 BF16 full SFT and fall back cleanly to standard Halo paths on non-Hopper GPUs, CPU, eval, or deterministic mode. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, 262144]` logit materialization when all tokens are unmasked. FP8 SqrtV optimizer moments keep 1D norms, embeddings/heads, routers, LoRA, and conv parameters on BF16 moments. Competition parity checks follow the Halo Discord FAQ guidance for `gemma4-26b-a4b-sft-ep2` permitting minor step-2 BF16 rounding drift across reduction orders; on 2x H200 SXM all 7 parity checks pass (`step1_loss`, `loss_band`, `loss_mean` within tolerance).
+Fused CUDA/PTX decoder ops (`gemma4_cuda_ops.py`, `gemma4_qkv_norm_rope.py`, `gemma4_rope.py`), role-aware FP8 SqrtV `AdamWBF16` (`is_sm90_or_newer`), FSDP2 ZeRO-2 CUDA Graphs, `EP2SymmP2P`/`EP2ZeroSync`, and Triton masked chunked softcapped CE target `SM90+` and run natively on both Hopper (`H100`/`H200`) and Blackwell (`B200`/`B300`). Hopper-specific `SM90` QuACK WGMMA grouped GEMM, `gemma4_d512_attn`, and QuACK CE gate on `is_hopper_gpu()` and fall back cleanly to `F.grouped_mm`, Halo's native FA4, and our Triton masked softcapped CE on Blackwell, non-Hopper GPUs, CPU, eval, or deterministic mode. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, 262144]` logit materialization when all tokens are unmasked. Competition parity checks follow the Halo Discord FAQ guidance for `gemma4-26b-a4b-sft-ep2` permitting minor step-2 BF16 rounding drift across reduction orders; on 2× H200 SXM all 7 parity checks pass (`step1_loss`, `loss_band`, `loss_mean` within tolerance).
 
 ## Acknowledgment
 
