@@ -12,7 +12,6 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.ep2_allgather import warm_ep2_pack_kernels
 from halo.env import env_flag
-from halo.hardware import is_hopper_gpu
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -25,10 +24,6 @@ from halo.kernels.moe_fused_grouped import (
     warm_fused_grouped_moe_kernels,
 )
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_quack_grouped import (
-    quack_sonic_gated_available,
-    warm_quack_sonic_gated_kernels,
-)
 from halo.kernels.moe_route_sort import (
     RECEIVE_COUNTS_DISAGREE,
     sort_routing_by_expert,
@@ -43,20 +38,6 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
-
-
-def interleave_gate_up_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Reorder ``[..., 2M]`` concat ``[gate | up]`` into contiguous interleaved ``[g0, u0, g1, u1, ...]``."""
-    half = weight.shape[-1] // 2
-    out = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
-    out[..., ::2] = weight[..., :half]
-    out[..., 1::2] = weight[..., half:]
-    return out
-
-
-def deinterleave_gate_up_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Reorder ``[..., 2M]`` interleaved ``[g0, u0, g1, u1, ...]`` back into concat ``[gate | up]``."""
-    return torch.cat((weight[..., ::2], weight[..., 1::2]), dim=-1).contiguous()
 
 
 class EPExpertComputeMixin:
@@ -82,14 +63,10 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
-    # Whether ``gate_up_proj`` stores contiguous interleaved ``[g0, u0, ...]`` columns for SM90 SonicMoE fusion.
-    _gate_up_interleaved: bool = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
         per-expert loop, where the grouped kernels and their fake-quant never run."""
-        if lowp is not None:
-            self._deinterleave_gate_up_param_inplace()
         self._lowp, self._lowp_weight_cacheable = lowp, weight_cacheable
         return self._use_grouped_mm
 
@@ -114,91 +91,6 @@ class EPExpertComputeMixin:
         self.act_fn = act_fn
         self._fused_glu_mul = resolve_fused_glu_mul(act_fn)
 
-    def _should_interleave_gate_up(self, gate_up: torch.Tensor) -> bool:
-        """Whether Hopper SM90 SonicMoE fused ``gemm_gated``/``gemm_dgated`` should store ``gate_up_proj``
-        in contiguous interleaved ``[E, H, 2M]`` layout (``[g0, u0, g1, u1, ...]`` along dim -1)."""
-        if not (
-            env_flag("HALO_QUACK_SONIC_GATED", False)
-            and env_flag("HALO_FUSED_GROUPED_MOE", True)
-            and env_flag("HALO_QUACK_GROUPED_MM", True)
-            and self._use_grouped_mm
-            and not self.fp32_experts
-            and not self.ep_config.experts_fsdp_managed
-            and self.ep_config.expert_lora is None
-            and isinstance(self._fused_glu_mul, GluCombine)
-            and self._fused_glu_mul.activation == 1
-            and fused_glu_enabled()
-            and not torch.are_deterministic_algorithms_enabled()
-            and is_hopper_gpu()
-            and quack_sonic_gated_available()
-        ):
-            return False
-        if gate_up.ndim != 3:
-            return False
-        _, two_m, hidden = gate_up.shape
-        return gate_up.dtype == torch.bfloat16 and two_m >= 64 and two_m % 32 == 0 and hidden % 16 == 0
-
-    def _deinterleave_gate_up_param_inplace(self) -> None:
-        """Convert an interleaved ``gate_up_proj`` back to standard concat ``[gate | up]`` layout in place."""
-        if getattr(self, "_gate_up_interleaved", False) and hasattr(self, "gate_up_proj"):
-            with torch.no_grad():
-                self.gate_up_proj.data.copy_(deinterleave_gate_up_weight(self.gate_up_proj.data))
-            self._gate_up_interleaved = False
-            if hasattr(self.gate_up_proj, "_halo_gate_up_interleaved"):
-                delattr(self.gate_up_proj, "_halo_gate_up_interleaved")
-
-    def export_local_expert_tensor(self, attr: str, tensor: torch.Tensor) -> torch.Tensor:
-        """Return ``tensor`` in standard concat ``[E, K, N]`` matmul layout for checkpoint export/gather."""
-        if getattr(self, "_gate_up_interleaved", False) and attr == "gate_up_proj":
-            return deinterleave_gate_up_weight(tensor)
-        return tensor
-
-    def gather_expert_tensors(self, local, *, retain: bool = True, dst: int | None = None) -> dict:
-        """De-interleave ``gate_up_proj`` into concat ``[gate | up]`` before gathering across EP ranks."""
-        if getattr(self, "_gate_up_interleaved", False) and "gate_up_proj" in local:
-            local = {attr: self.export_local_expert_tensor(attr, tensor) for attr, tensor in local.items()}
-        return super().gather_expert_tensors(local, retain=retain, dst=dst)
-
-    def _apply(self, fn, recurse: bool = True):
-        res = super()._apply(fn, recurse=recurse)
-        if getattr(self, "_gate_up_interleaved", False) and hasattr(self, "gate_up_proj"):
-            self.gate_up_proj._halo_gate_up_interleaved = True
-        return res
-
-    def _save_to_state_dict(self, destination, prefix, keep_vars):
-        super()._save_to_state_dict(destination, prefix, keep_vars)
-        key = f"{prefix}gate_up_proj"
-        if not keep_vars and getattr(self, "_gate_up_interleaved", False) and key in destination:
-            destination[key] = deinterleave_gate_up_weight(destination[key])
-
-    def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-    ):
-        key = f"{prefix}gate_up_proj"
-        if getattr(self, "_gate_up_interleaved", False) and key in state_dict:
-            orig = state_dict[key]
-            interleaved = interleave_gate_up_weight(orig)
-            if isinstance(state_dict, dict):
-                state_dict[key] = interleaved
-                try:
-                    super()._load_from_state_dict(
-                        state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-                    )
-                finally:
-                    state_dict[key] = orig
-            else:
-                patched = dict(state_dict)
-                patched[key] = interleaved
-                super()._load_from_state_dict(
-                    patched, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-                )
-            if hasattr(self, "gate_up_proj"):
-                self.gate_up_proj._halo_gate_up_interleaved = True
-            return
-        super()._load_from_state_dict(
-            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-        )
-
     def _init_fused_glu_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """Store this rank's fused-GLU experts in matmul convention ``[E, K, N]``: ``gate_up_proj`` + ``down_proj``, or
         gate and up apart under ETP, where sharding fused halves misaligns them, or on a ``SEPARATE_GLU`` family."""
@@ -206,23 +98,10 @@ class EPExpertComputeMixin:
         start, end = self._local_expert_range(weights_already_sharded)
         gate_up = experts.gate_up_proj.data[start:end]  # [E, 2M, H], dim 1 = [gate(M) | up(M)]
         down = experts.down_proj.data[start:end]  # [E, H, M]
-        self._gate_up_interleaved = False
         if self.expert_tp_size > 1 or self.FAMILY.expert_layout.kind is ExpertLayoutKind.SEPARATE_GLU:
             self._store_separate_glu_params(*gate_up.chunk(2, dim=1), down)
         else:
-            if self._should_interleave_gate_up(gate_up):
-                e_cnt, two_m, h_dim = gate_up.shape
-                interleaved = (
-                    gate_up.view(e_cnt, 2, two_m // 2, h_dim)
-                    .permute(0, 3, 2, 1)
-                    .reshape(e_cnt, h_dim, two_m)
-                    .contiguous()
-                )
-                self.gate_up_proj = nn.Parameter(interleaved)
-                self.gate_up_proj._halo_gate_up_interleaved = True
-                self._gate_up_interleaved = True
-            else:
-                self.gate_up_proj = nn.Parameter(gate_up.transpose(1, 2).contiguous())
+            self.gate_up_proj = nn.Parameter(gate_up.transpose(1, 2).contiguous())
             self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _local_expert_range(self, weights_already_sharded: bool) -> tuple[int, int]:
@@ -269,7 +148,6 @@ class EPExpertComputeMixin:
         LoRA-frozen base stays frozen); skipped where FSDP2 manages the experts and casts them to bf16."""
         if not self.fp32_experts:
             return
-        self._deinterleave_gate_up_param_inplace()
         if self.ep_config.experts_fsdp_managed:
             logger.warning(
                 f"{type(self).__name__}: fp32_experts has NO effect with fsdp_shard_ep1_experts at "
@@ -313,10 +191,6 @@ class EPExpertComputeMixin:
                     warm_fused_grouped_moe_kernels(
                         self._expert_intermediate_width(), self._fused_glu_mul, device, dtype, hidden=hidden
                     )
-                    if getattr(self, "_gate_up_interleaved", False):
-                        warm_quack_sonic_gated_kernels(
-                            self.experts_per_rank, hidden, self._expert_intermediate_width(), device, dtype
-                        )
                 if dispatched and getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "supports_zero_sync_static_cap", False):
                     warm_ep2_pack_kernels(hidden, top_k, device)
             if dispatched:
@@ -613,9 +487,7 @@ class EPExpertComputeMixin:
         return self.act_fn(gate) * up
 
     def _glu_combine_packed(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """:meth:`_glu_combine` over a fused ``[gate | up]`` or interleaved ``[g0, u0, ...]`` output."""
-        if getattr(self, "_gate_up_interleaved", False):
-            return self._glu_combine(gate_up[..., ::2].contiguous(), gate_up[..., 1::2].contiguous())
+        """:meth:`_glu_combine` over a fused ``[gate | up]`` output, bypassing ``chunk(2)``."""
         if isinstance(self._fused_glu_mul, GluCombine):
             return self._fused_glu_mul.packed(gate_up)
         gate, up = gate_up.chunk(2, dim=-1)

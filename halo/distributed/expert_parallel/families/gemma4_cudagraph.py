@@ -153,8 +153,22 @@ class _Gemma4UnitGraphRunner:
         self._pinned_free_fns: list[tuple[Any, Any]] = []
         self._ep_backends: list[EP2SymmP2PBackend] = []
         self._ep_group: Any = None
+        self._consensus_pg: Any = None
+        self._consensus_pg_checked: bool = False
         self._pool: Any = None
         self._param_dtype: torch.dtype | None = None
+
+    def _get_consensus_pg(self) -> Any:
+        if self._ep_group is not None:
+            return self._ep_group
+        if not self._consensus_pg_checked:
+            self._consensus_pg_checked = True
+            for layer in getattr(self.model, "layers", ()):
+                backend = getattr(getattr(getattr(layer, "experts", None), "dispatcher", None), "backend", None)
+                if backend is not None and hasattr(backend, "_group"):
+                    self._consensus_pg = backend._group
+                    break
+        return self._consensus_pg if self._consensus_pg is not None else dist.group.WORLD
 
     def invalidate(self) -> None:
         """Restore FSDP2 free hooks, release pinned graphs/mempool, and unpin EP2 equal-len state."""
@@ -166,6 +180,9 @@ class _Gemma4UnitGraphRunner:
                 u.group.device_handle.current_stream().wait_event(pre[2])
             if getattr(u.group, "_all_gather_result", None) is not None:
                 u.group.wait_for_unshard()
+            if getattr(u.group, "is_unsharded", False) and getattr(u.group, "_training_state", None) == TrainingState.FORWARD:
+                with u.group.use_training_state(TrainingState.IDLE):
+                    u.group.reshard()
         for backend in self._ep_backends:
             backend.set_captured_equal_len(None)
         self._ep_backends.clear()
@@ -583,14 +600,20 @@ class _Gemma4UnitGraphRunner:
         sliding_mask = causal_mask_mapping.get("sliding_attention")
         full_mask = causal_mask_mapping.get("full_attention")
         max_tokens = env_non_negative_int("HALO_FSDP_CUDAGRAPH_MAX_TOKENS", 8192)
-        eligible = (
+        if not (
             env_flag("HALO_FSDP_CUDAGRAPH", True)
             and model.training
             and torch.is_grad_enabled()
-            and hidden_states.requires_grad
-            and position_ids_was_none
             and hidden_states.is_cuda
             and not torch.are_deterministic_algorithms_enabled()
+        ):
+            if self._active_key is not None:
+                self.invalidate()
+            return None
+
+        local_eligible = (
+            hidden_states.requires_grad
+            and position_ids_was_none
             and cache is None
             and per_layer_inputs is None
             and not getattr(model, "hidden_size_per_layer_input", 0)
@@ -604,59 +627,103 @@ class _Gemma4UnitGraphRunner:
             and (sliding_mask is None or bool(getattr(sliding_mask, STATIC_SLIDING_CAUSAL_ATTR, False)))
             and hidden_states.shape[0] * hidden_states.shape[1] <= max_tokens
         )
-        if not eligible:
-            if self._active_key is not None:
-                self.invalidate()
-            return None
 
         # A second forward while a prior graphed forward has not run backward (DPO/SMPO/GRPO/distillation)
         # would overwrite the live static graph pool; decline replay cleanly without invalidating the live graph.
-        if self._in_flight_out is not None and self._in_flight_out() is not None:
+        in_flight = self._in_flight_out is not None and self._in_flight_out() is not None
+        if in_flight and not dist.is_initialized():
             return None
 
-        key = (
-            hidden_states.shape[0],
-            hidden_states.shape[1],
-            hidden_states.dtype,
-            sliding_mask is not None,
-            n_layers,
+        batch, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+        has_sliding = sliding_mask is not None
+        key = (batch, seq_len, hidden_states.dtype, has_sliding, n_layers)
+        local_active_match = (
+            local_eligible
+            and not in_flight
+            and self._active_key == key
+            and bool(self._units)
+            and sliding_mask is self._active_sliding_mask
         )
-        if self._active_key == key and self._units and sliding_mask is self._active_sliding_mask:
-            if (
-                all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units)
-                and not any(p.grad is not None for p in self._all_grad_params)
-                and not any(fp.unsharded_accumulated_grad is not None for fp in self._all_trainable_fps)
-            ):
-                return self._replay(hidden_states, position_embeddings)
-            self.invalidate()
+        local_can_replay = (
+            local_active_match
+            and all(u.group.reduce_grads and u.group.reshard_after_backward for u in self._units)
+            and not any(p.grad is not None for p in self._all_grad_params)
+            and not any(fp.unsharded_accumulated_grad is not None for fp in self._all_trainable_fps)
+        )
+        if local_active_match and not local_can_replay:
             self._failed_keys.add(key)
-            return None
 
-        if self._active_key is not None:
-            self.invalidate()
+        local_ready_capture = local_eligible and not in_flight and (key in self._warmed_keys) and (key not in self._failed_keys)
 
-        if key in self._failed_keys:
-            return None
-        if key not in self._warmed_keys:
-            self._warmed_keys.add(key)
-            return None
+        if dist.is_initialized():
+            pg = self._get_consensus_pg()
+            vec = torch.tensor(
+                [
+                    0 if local_eligible else 1,
+                    1 if in_flight else 0,
+                    0 if local_can_replay else 1,
+                    0 if local_ready_capture else 1,
+                    batch,
+                    -batch,
+                    seq_len,
+                    -seq_len,
+                    1 if has_sliding else 0,
+                    0 if has_sliding else 1,
+                ],
+                device=hidden_states.device,
+                dtype=torch.int64,
+            )
+            dist.all_reduce(vec, op=dist.ReduceOp.MAX, group=pg)
+            vals = vec.tolist()
+            if vals[1] != 0:
+                return None
+            ranks_match = vals[0] == 0 and vals[4] == -vals[5] and vals[6] == -vals[7] and (vals[8] + vals[9] <= 1)
+            if not ranks_match:
+                if self._active_key is not None:
+                    self.invalidate()
+                return None
+            if vals[2] == 0:
+                return self._replay(hidden_states, position_embeddings)
+            if self._active_key is not None:
+                self.invalidate()
+            if vals[3] != 0:
+                if key not in self._failed_keys:
+                    self._warmed_keys.add(key)
+                return None
+        else:
+            if not local_eligible:
+                if self._active_key is not None:
+                    self.invalidate()
+                return None
+            if local_active_match:
+                if local_can_replay:
+                    return self._replay(hidden_states, position_embeddings)
+                self.invalidate()
+                self._failed_keys.add(key)
+                return None
+            if self._active_key is not None:
+                self.invalidate()
+            if key in self._failed_keys:
+                return None
+            if key not in self._warmed_keys:
+                self._warmed_keys.add(key)
+                return None
 
         layers = list(model.layers[: model.config.num_hidden_layers])
         discovered = self._discover_units(layers)
-        if discovered is None:
-            self._failed_keys.add(key)
-            return None
-
-        if any(
+        local_cap_ok = discovered is not None and not any(
             _unit_has_existing_grads(
                 group,
                 tuple(p for layer in u_layers for p in layer.parameters() if p.requires_grad),
             )
             for group, u_layers in discovered[0]
-        ):
+        )
+        cap_pg = discovered[2] if discovered is not None else self._get_consensus_pg()
+        if not self._check_rank_agreement(batch * seq_len, local_cap_ok, cap_pg, hidden_states.device):
             self._failed_keys.add(key)
             return None
 
+        assert discovered is not None
         if self._capture(
             key,
             hidden_states,

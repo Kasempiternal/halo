@@ -12,7 +12,6 @@ from transformers.models.gemma4 import modeling_gemma4
 from halo.distributed import fsdp
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
 from halo.distributed.expert_parallel.deepep.ep2_allgather import (
-    EP2AllGatherBackend,
     EP2SymmP2PBackend,
     EP2ZeroSyncBackend,
 )
@@ -115,7 +114,7 @@ def test_gemma4_rope_cpu_contracts_and_patch_idempotency(monkeypatch):
         modeling_gemma4.apply_rotary_pos_emb = orig_fn
 
 
-def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
+def test_ep2_zerosync_backend_two_rank_parity(monkeypatch):
     ep_cfg_r0 = SimpleNamespace(
         dispatch_ep_group="g0",
         experts_per_rank=4,
@@ -128,8 +127,8 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
         expert_start_idx=4,
         expert_end_idx=8,
     )
-    b0 = EP2AllGatherBackend(SimpleNamespace(), ep_cfg_r0)
-    b1 = EP2AllGatherBackend(SimpleNamespace(), ep_cfg_r1)
+    b0 = EP2ZeroSyncBackend(SimpleNamespace(), ep_cfg_r0)
+    b1 = EP2ZeroSyncBackend(SimpleNamespace(), ep_cfg_r1)
 
     x0 = torch.randn(3, 8, requires_grad=True)
     x1 = torch.randn(5, 8, requires_grad=True)
@@ -171,7 +170,7 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
     assert dew_ref.shape == expert_weights.shape
 
     # Also test backend dispatch/combine methods with mock rank-0 collectives (n0=0, n1=4 edge case)
-    def fake_ag_empty(out_t, in_t, group=None):
+    def fake_ag_empty(out_t, in_t, group=None, async_op=False):
         if out_t.shape == (2,):
             out_t.copy_(torch.tensor([0, 4], dtype=torch.int64))
         elif out_t.dtype == torch.int32:
@@ -180,9 +179,11 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
             out_t.zero_()
             if in_t.shape[0] > 0:
                 out_t[: in_t.shape[0]].copy_(in_t)
+        return SimpleNamespace(wait=lambda: None) if async_op else None
 
-    def fake_rs(out_t, in_t, op=None, group=None):
+    def fake_rs(out_t, in_t, op=None, group=None, async_op=False):
         out_t.copy_(in_t[: out_t.shape[0]] + in_t[out_t.shape[0] :])
+        return SimpleNamespace(wait=lambda: None) if async_op else None
 
     monkeypatch.setattr("halo.distributed.expert_parallel.deepep.ep2_allgather.dist.all_gather_into_tensor", fake_ag_empty)
     monkeypatch.setattr("halo.distributed.expert_parallel.deepep.ep2_allgather.dist.reduce_scatter_tensor", fake_rs)
@@ -191,7 +192,7 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
         torch.empty(0, 8), torch.empty(0, 2, dtype=torch.long), torch.empty(0, 2)
     )
     assert rx.shape == (8, 8) and ridx.shape == (8, 2) and rw.shape == (8, 2)
-    assert all(type(c) is int for c in rcounts) and sum(rcounts) == 0 and handle.n_local == 0 and handle.n_max == 4
+    assert rcounts is None and handle.n_local == 0 and handle.n_max == 4
     comb = b0.combine_forward(rx, rw, handle)
     assert comb.shape == (0, 8)
     gcomb = b0.combine_backward(comb, handle)
@@ -211,7 +212,7 @@ def test_ep2_allgather_backend_two_rank_parity(monkeypatch):
     )
     monkeypatch.setenv("HALO_EP2_ALLGATHER", "1")
     d = disp_mod.DeepEPDispatcher(ep_cfg, num_experts=8, hidden_dim=8)
-    assert isinstance(d.backend, (EP2SymmP2PBackend, EP2ZeroSyncBackend, EP2AllGatherBackend))
+    assert isinstance(d.backend, (EP2SymmP2PBackend, EP2ZeroSyncBackend))
 
     monkeypatch.setenv("HALO_EP2_ALLGATHER", "0")
     monkeypatch.setattr(disp_mod, "deep_ep_available", lambda: True)

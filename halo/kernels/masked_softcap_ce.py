@@ -341,12 +341,6 @@ def _scale_cast_dw_kernel(
         cur += stride
 
 
-# ---------------------------------------------------------------------------
-# Variant 1b: Hopper SM90 Softcapped QuACK Scaled-Exp Linear Cross-Entropy
-# Eliminates BF16 logit quantization + standalone CE pass via WGMMA epilogue.
-# ---------------------------------------------------------------------------
-
-
 @triton.jit(do_not_specialize=["M", "T", "D", "V", "stride_xm", "ignore_index", "cap", "inv_cap", "inv_denom_scalar"])
 def _softcap_lce_glue_row_kernel(
     kk_ptr,
@@ -964,12 +958,6 @@ def _softcap_ce_inplace_kernel(
             tl.store(row_ptr + cols, dz.to(row_ptr.dtype.element_ty), mask=cols < n_cols, cache_modifier=".cs")
 
 
-# ---------------------------------------------------------------------------
-# Variant 2: Exact Softcap Cut Cross-Entropy (cce_exact, filter_eps=0)
-# Zero [rows, V] HBM logits buffer: tiles Z = H @ W^T in SRAM/registers.
-# ---------------------------------------------------------------------------
-
-
 @triton.jit(do_not_specialize=["n_valid", "V", "H", "stride_hm", "stride_wn"])
 def _cce_softcap_fwd_partial_kernel(
     h_ptr,
@@ -1240,11 +1228,6 @@ def _cce_softcap_bwd_kernel(
                 if m_start > 0:
                     dw_k = dw_k + tl.load(dw_tile_ptr, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
                 tl.store(dw_tile_ptr, dw_k, mask=n_mask[:, None] & k_mask[None, :])
-
-
-# ---------------------------------------------------------------------------
-# Helpers & Dispatcher
-# ---------------------------------------------------------------------------
 
 
 def _resolve_layout(

@@ -56,7 +56,7 @@ Halo and the packages already installed in `public.ecr.aws/whitecircle/halo:hopp
 
 ## Limits
 
-SM90 Quack grouped GEMMs, EP2 SymmetricMemory P2P, and FSDP2 ZeRO-2 CUDA Graphs target Hopper (`SM90+`) EP=2 BF16 full SFT and fall back cleanly to standard Halo paths on non-Hopper GPUs, CPU, eval, or deterministic mode. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, 262144]` logit materialization when all tokens are unmasked. FP8 SqrtV optimizer moments keep 1D norms, embeddings/heads, routers, LoRA, and conv parameters on BF16 moments.
+SM90 Quack grouped GEMMs, EP2 SymmetricMemory P2P, and FSDP2 ZeRO-2 CUDA Graphs target Hopper (`SM90+`) EP=2 BF16 full SFT and fall back cleanly to standard Halo paths on non-Hopper GPUs, CPU, eval, or deterministic mode. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, 262144]` logit materialization when all tokens are unmasked. FP8 SqrtV optimizer moments keep 1D norms, embeddings/heads, routers, LoRA, and conv parameters on BF16 moments. Competition parity checks follow the Halo Discord FAQ guidance for `gemma4-26b-a4b-sft-ep2` permitting minor step-2 BF16 rounding drift across reduction orders; on 2x H200 SXM all 7 parity checks pass (`step1_loss`, `loss_band`, `loss_mean` within tolerance).
 
 ## Acknowledgment
 

@@ -8,15 +8,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import capacity as cap_mod
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
 from halo.distributed.expert_parallel.deepep import ep2_allgather as ep2_mod
+from halo.distributed.expert_parallel.families import gemma4_cudagraph as cg_mod
 from halo.distributed.expert_parallel.families.gemma4_cudagraph import (
     _Gemma4UnitGraphRunner,
     _has_non_fsdp_hooks,
@@ -633,15 +636,161 @@ def test_w30_gemma4_defaults_and_quack_vscale_pin(monkeypatch):
     monkeypatch.delenv("HALO_D512_SM90_MIN_SEQ", raising=False)
     assert gemma4_d512_attn.sm90_d512_min_seq() == 8192
 
-    monkeypatch.delenv("HALO_QUACK_SONIC_GATED", raising=False)
-    monkeypatch.setattr(moe_quack_grouped, "_load_quack_sonic_modules", lambda: (object(), object(), object()))
-    assert moe_quack_grouped.quack_sonic_gated_available() is False
-    monkeypatch.setenv("HALO_QUACK_SONIC_GATED", "1")
-    assert moe_quack_grouped.quack_sonic_gated_available() is True
-
     # Ensure _load_quack_ce_runtime pins vscale_epi's per-row scale as ColVecLoad so m == n chunks never fail.
     src = inspect.getsource(masked_softcap_ce._load_quack_ce_runtime)
     assert 'ops={"v": epi_ops.ColVecLoad("v")}' in src
+
+    # Ensure transpose_a=True and fused L2^2 grouped MM zero-init outputs/partials for K_e=0 empty experts.
+    src_qmm = inspect.getsource(moe_quack_grouped.quack_grouped_mm)
+    assert "out = torch.zeros(" in src_qmm
+    src_ql2 = inspect.getsource(moe_quack_grouped.quack_grouped_mm_with_l2_sq)
+    assert "out = torch.zeros(" in src_ql2 and "partials = torch.zeros(" in src_ql2
+
+
+def test_cudagraph_cross_rank_divergence_falls_back_safely(monkeypatch):
+    def _cuda_t(*shape, requires_grad=False):
+        t = torch.zeros(shape, dtype=torch.bfloat16, requires_grad=requires_grad)
+        monkeypatch.setattr(type(t), "is_cuda", property(lambda _self: True), raising=False)
+        return t
+
+    monkeypatch.setenv("HALO_FSDP_CUDAGRAPH", "1")
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(cg_mod, "clear_precomputed_l2_norm_sq", lambda *_a, **_kw: None)
+
+    dummy = nn.Module()
+    dummy.layers = nn.ModuleList([nn.Linear(4, 4), nn.Linear(4, 4)])
+    dummy.config = SimpleNamespace(num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    dummy.train()
+    runner = _Gemma4UnitGraphRunner(dummy)
+
+    resharded = []
+
+    class _FakeGroup:
+        def __init__(self):
+            self.fsdp_params = []
+            self.reduce_grads = True
+            self.reshard_after_backward = True
+            self.is_unsharded = True
+            self._training_state = TrainingState.FORWARD
+
+        def use_training_state(self, st):
+            class _Ctx:
+                def __init__(ctx_self):
+                    ctx_self.prev = self._training_state
+
+                def __enter__(ctx_self):
+                    self._training_state = st
+
+                def __exit__(ctx_self, *_args):
+                    self._training_state = ctx_self.prev
+
+            return _Ctx()
+
+        def reshard(self):
+            self.is_unsharded = False
+            resharded.append(True)
+
+        def post_backward(self):
+            return None
+
+    fake_grp = _FakeGroup()
+    active_unit = SimpleNamespace(
+        trainable_fsdp_params=(),
+        expert_params=(),
+        prescaled_ep_layers=(),
+        static_dense_grads=(),
+        static_expert_grads=(),
+        group=fake_grp,
+    )
+    key = (1, 4, torch.bfloat16, False, 2)
+    h_train = _cuda_t(1, 4, 8, requires_grad=True)
+
+    # 1. Peer rank ineligible (vec[0] becomes 1 via MAX all_reduce) invalidates active graph + reshards FORWARD group.
+    runner._active_key = key
+    runner._units = [active_unit]
+    monkeypatch.setattr(runner, "_replay", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not replay")))
+    monkeypatch.setattr(runner, "_capture", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not capture")))
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda vec, op=None, group=None: vec.__setitem__(0, 1),
+    )
+    assert runner.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert runner._active_key is None and not runner._units and resharded == [True]
+
+    # 2. Local rank ready for capture, but peer still warming up (vec[3] == 1) -> waits cleanly without entering _capture.
+    runner._warmed_keys.add(key)
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda vec, op=None, group=None: vec.__setitem__(3, 1),
+    )
+    assert runner.maybe_run_layers(h_train, {}, {"full_attention": None, "sliding_attention": None}, None, None, None, {}) is None
+    assert key in runner._warmed_keys
+
+
+def test_dualpipe_frozen_moe_skips_moe_backward_and_cbwd():
+    """Frozen MoE with trainable Dense MLP must skip combine_backward_async and MoE backward cleanly."""
+    torch.manual_seed(4)
+    tokens, hidden, mlp_inter, top_k, num_experts, inter = 6, 32, 48, 2, 4, 32
+
+    class _StubBackend:
+        def dispatch_forward_async(self, x, idx, w):
+            handle = SimpleNamespace(topk=idx.shape[1])
+            return SimpleNamespace(wait=lambda: (x, idx, w, handle, None))
+
+        def combine_forward_async(self, moe_local_out, ep_handle):
+            return SimpleNamespace(wait=lambda: moe_local_out)
+
+        def combine_backward_async(self, grad_moe_out, ep_handle):
+            raise AssertionError("combine_backward_async must not run when MoE inputs do not require grad")
+
+        def dispatch_backward_async(self, grad_recv_x, grad_recv_w, ep_handle):
+            raise AssertionError("dispatch_backward_async must not run when MoE inputs do not require grad")
+
+    combine = GluCombine(activation=1)
+    backend = _StubBackend()
+    moe_in = torch.randn((tokens, hidden), dtype=torch.float32)
+    top_k_idx = torch.randint(0, num_experts, (tokens, top_k), dtype=torch.int64)
+    top_k_w = torch.softmax(torch.randn((tokens, top_k), dtype=torch.float32), dim=-1)
+    exp_gu = torch.randn((num_experts, hidden, 2 * inter), dtype=torch.float32)
+    exp_dn = torch.randn((num_experts, inter, hidden), dtype=torch.float32)
+
+    for loss_uses_moe in (True, False):
+        dense_in = torch.randn((tokens, hidden), dtype=torch.float32, requires_grad=True)
+        mlp_gate_w = torch.randn((mlp_inter, hidden), dtype=torch.float32, requires_grad=True)
+        mlp_up_w = torch.randn((mlp_inter, hidden), dtype=torch.float32, requires_grad=True)
+        mlp_down_w = torch.randn((hidden, mlp_inter), dtype=torch.float32, requires_grad=True)
+
+        mlp_out, moe_out = Gemma4DualPipeFFNFunction.apply(
+            dense_in,
+            moe_in,
+            top_k_w,
+            mlp_gate_w,
+            mlp_up_w,
+            mlp_down_w,
+            exp_gu,
+            exp_dn,
+            top_k_idx,
+            backend,
+            num_experts,
+            combine,
+            1.0,
+        )
+        loss = (mlp_out + moe_out).sum() if loss_uses_moe else mlp_out.sum()
+        loss.backward()
+
+        ref_in = dense_in.detach().clone().requires_grad_(True)
+        ref_g = mlp_gate_w.detach().clone().requires_grad_(True)
+        ref_u = mlp_up_w.detach().clone().requires_grad_(True)
+        ref_d = mlp_down_w.detach().clone().requires_grad_(True)
+        ref_act = F.gelu(F.linear(ref_in, ref_g), approximate="tanh") * F.linear(ref_in, ref_u)
+        F.linear(ref_act, ref_d).sum().backward()
+
+        assert torch.allclose(dense_in.grad, ref_in.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(mlp_gate_w.grad, ref_g.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(mlp_up_w.grad, ref_u.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(mlp_down_w.grad, ref_d.grad, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

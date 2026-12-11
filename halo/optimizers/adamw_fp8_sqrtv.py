@@ -24,12 +24,10 @@ from halo.runtime.dtensor import to_local
 
 # Block size for blockwise BF16 scales (every Gemma-4 expert proj 2816x704 = 15,488 * 128 has zero cross-expert bleed).
 FP8_SCALE_BLOCK_SIZE = 128
-# Exact FP8 E4M3FN finite max (448.0) for RNE first moment m.
+# Exact FP8 E4M3FN finite max for RNE first moment m; sqrt(v) targets 416.0 so worst-case BF16 scale
+# round-down (-0.39%) stays below 448.0 (amax/scale <= 417.63) for unbiased stochastic rounding.
 _FP8_E4M3_MAX = 448.0
 _INV_FP8_E4M3_MAX = tl.constexpr(1.0 / _FP8_E4M3_MAX)
-# Second-moment sqrt(v) scale target (416.0, one E4M3 step below 448.0): even under worst-case BF16 scale round-down
-# (-0.39%), amax / scale <= 417.63 < 448.0, so stochastic rounding to E4M3FN never hits the 448.0 ceiling and remains
-# strictly unbiased for every element in the 128-element block (both outlier max and non-max channels).
 _FP8_SV_SR_MAX = 416.0
 _INV_FP8_SV_SR_MAX = tl.constexpr(1.0 / _FP8_SV_SR_MAX)
 # Smallest positive normal BF16 (2^-126, exact 0x0080): keeps 1.0 / scale <= 2^126 finite in FP32.
@@ -38,7 +36,6 @@ _MIN_NORMAL_BF16_PY = 2.0**-126
 # Smallest normal FP8 E4M3FN magnitude (2^-6 = 0.015625) and subnormal grid step (2^-9 = 1/512).
 _FP8_E4M3_MIN_NORMAL = tl.constexpr(0.015625)
 
-# Rows of the int64 index table: first_program, n_blocks, seed, and 6 role element offsets.
 _FP8_ROW_FIRST_PROGRAM = tl.constexpr(0)
 _FP8_ROW_N_BLOCKS = tl.constexpr(1)
 _FP8_ROW_SEED = tl.constexpr(2)
@@ -53,7 +50,6 @@ _FP8_ROLE_ROWS = tuple(
 )
 _FP8_INDEX_ROWS = _FP8_ROW_SVS.value + 1
 
-# Rows of the fp32 hparam table.
 _FP8_ROW_BETA1 = tl.constexpr(0)
 _FP8_ROW_BETA2 = tl.constexpr(1)
 _FP8_ROW_STEP_SIZE = tl.constexpr(2)
@@ -82,7 +78,7 @@ _fp8_captured_keepalive: list[tuple[Tensor, Tensor]] = []
 # 128b BF16 & 64b FP8 evict_first accesses, 1-shot Philox4x32-7, 16 tiles/program (16,384 elems/CTA).
 _FP8_SUBBLOCKS = 8
 _FP8_TILES_PER_PROGRAM = 16
-_FP8_BLOCK_SIZE = _FP8_SUBBLOCKS * FP8_SCALE_BLOCK_SIZE  # 1024
+_FP8_BLOCK_SIZE = _FP8_SUBBLOCKS * FP8_SCALE_BLOCK_SIZE
 _FP8_NUM_WARPS = 4
 _FP8_ELEMS_PER_LANE = 8
 
@@ -212,7 +208,6 @@ def _adamw_fp8_sqrtv_kernel(
         tile_elem_base = tile.to(tl.int64) * TILE_ELEMS
         local_offs = tl.arange(0, SUBBLOCKS)[:, None] * 128 + tl.arange(0, 128)[None, :]
 
-        # Upfront parallel streaming reads for full HBM3e memory-level parallelism.
         p = tl.load(p_ptr + tile_elem_base + local_offs, mask=mask2d, other=0.0, eviction_policy="evict_first").to(
             tl.float32
         )
@@ -231,12 +226,10 @@ def _adamw_fp8_sqrtv_kernel(
         m = mq_raw.to(tl.float32) * ms[:, None]
         sv = svq_raw.to(tl.float32) * svs[:, None]
 
-        # FP32 EMA updates; reconstruct v = sv * sv, compute sv_new once and reuse for denom + FP8 store.
         m_new = tl.fma(one_minus_beta1, grad, beta1 * m)
         v_new = tl.fma(one_minus_beta2 * grad, grad, beta2 * (sv * sv))
         sv_new = tl.math.sqrt(tl.maximum(v_new, 0.0))
 
-        # B=128 blockwise FP8 E4M3FN quantization for m (deterministic native SM90 cvt.rn.satfinite.e4m3x2.f32).
         m_amax = tl.max(tl.abs(m_new), axis=1)
         m_scale_bf16 = tl.where(m_amax > 0.0, tl.maximum(m_amax * _INV_FP8_E4M3_MAX, _MIN_NORMAL_BF16), 0.0).to(
             tl.bfloat16
@@ -285,12 +278,12 @@ class _RawTensorBox:
 
 class _FP8FusedUpdate(NamedTuple):
     param: Tensor
-    tensors: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]  # local p, grad, mq, svq, ms, svs
+    tensors: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
     ptrs: tuple[int, int, int, int, int, int]
     numel: int
     hparams: tuple[float, float, float, float, float, float, float, float]
     seed: int
-    aligned: tuple[bool, bool, bool, bool]  # P_ALIGNED, GRAD_ALIGNED, MQ_ALIGNED, SVQ_ALIGNED
+    aligned: tuple[bool, bool, bool, bool]
     group_key: tuple
 
 

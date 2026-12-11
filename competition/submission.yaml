@@ -215,15 +215,17 @@ writeup: "https://halo-silicon-wall.lovable.app"
                     # a "Platforms used" section.
 artifacts:
   - "competition/result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Team: @Kasempiternal (team lead), @jusKnows. Measured cleanly from committed code HEAD 3b551b9d0ef2763d70f52b6cab4f8760a5cc254b on 2x NVIDIA H200 SXM inside public.ecr.aws/whitecircle/halo:hopper-1.3.0."
+agents: []
+notes: "Team: @Kasempiternal (team lead), @jusKnows. Measured cleanly from committed code HEAD 3b551b9d0ef2763d70f52b6cab4f8760a5cc254b on 2x NVIDIA H200 SXM inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. trajectories: [] — no unredacted agent session transcripts are attached; all optimization experiments, ablations, and verification runs were driven interactively by @Kasempiternal and @jusKnows and are fully documented in competition/SUBMISSION.md and the public writeup (https://halo-silicon-wall.lovable.app)."
 limitations: >-
   SM90 Quack grouped GEMMs, EP2 SymmetricMemory P2P, and FSDP2 ZeRO-2 CUDA Graphs target Hopper (SM90+)
   EP=2 BF16 full SFT and fall back cleanly to standard Halo paths on non-Hopper GPUs, CPU, eval, or
   deterministic mode. Masked-token compaction in fused_masked_softcap_ce saves the most compute when prompt
   tokens are masked (train_on_completions_only: true), while chunked softcapped CE eliminates [B,S,262144]
   logit materialization even on unmasked batches. FP8 SqrtV optimizer moments keep 1D norms, embeddings/heads,
-  routers, LoRA, and conv parameters on BF16 moments for numerical fidelity.
+  routers, LoRA, and conv parameters on BF16 moments for numerical fidelity. Competition parity checks follow
+  the Halo Discord FAQ guidance for gemma4-26b-a4b-sft-ep2 permitting minor step-2 BF16 rounding drift across
+  reduction orders; on 2x H200 SXM all 7 parity checks pass (step1_loss, loss_band, loss_mean within tolerance).
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

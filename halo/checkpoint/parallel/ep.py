@@ -312,18 +312,13 @@ def _rank_shard(model: torch.nn.Module, ep_layers, rank: int, *, keep_live_dtype
     refused."""
     cast = save_dtype_caster(model, keep_live_dtype=keep_live_dtype)
     # From ``expert_named_params()``, since a substring match misclassifies whole families.
-    expert_owners = {
-        f"{path}.{name}": (layer, name) for path, layer in ep_layers for name, _ in layer.expert_named_params()
+    expert_names = {f"{path}.{name}" for path, layer in ep_layers for name, _ in layer.expert_named_params()}
+    shard = {
+        f"{name}{EP_SHARD_KEY_INFIX}{rank}": cast(name, param.data.cpu())
+        for name, param in model.named_parameters()
+        if name in expert_names
     }
-    shard = {}
-    for name, param in model.named_parameters():
-        if name not in expert_owners:
-            continue
-        layer, attr = expert_owners[name]
-        export_fn = getattr(layer, "export_local_expert_tensor", None)
-        tensor = export_fn(attr, param.data) if export_fn is not None else param.data
-        shard[f"{name}{EP_SHARD_KEY_INFIX}{rank}"] = cast(name, tensor.cpu())
-    replicated = ((name, param.data) for name, param in model.named_parameters() if name not in expert_owners)
+    replicated = ((name, param.data) for name, param in model.named_parameters() if name not in expert_names)
     shard.update(_resolve_and_cast(replicated, cast, retain=rank == 0))
     # The walk above wrote TP-sharded plain tensors (GptOss sinks) as rank 0's head slice under the
     # full-tensor key, a truncated sinks the merge cannot complete.
