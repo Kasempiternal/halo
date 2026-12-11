@@ -567,7 +567,6 @@ def _try_read_parquet_parallel(
                             raise ValueError(f"Decompressed Parquet page size {len(raw)} != header {usz}.")
                         return raw
 
-                    # Phase 1: 100% GIL-free parallel decompression across pinned CPU workers.
                     decomp_workers = max(1, min(max_workers - (1 if fallback_cols else 0), len(tasks)))
                     with ThreadPoolExecutor(max_workers=decomp_workers) as pool:
                         raw_pages = list(pool.map(_decompress, tasks))
@@ -577,7 +576,6 @@ def _try_read_parquet_parallel(
                 del mm_arr
                 mv.release()
 
-        # Phase 2: acyclic single-copy string assembly with cyclic GC paused to avoid Gen-1/2 sweeps.
         if tasks:
             with gc_paused():
                 dicts: dict[tuple[int, int], tuple[list[memoryview], list[int]]] = {}
@@ -630,7 +628,6 @@ def _try_read_parquet_parallel(
                     if arr is None:
                         return None
                     par_arrays[name] = arr
-                # Drop temporary memoryviews promptly before gc re-enables.
                 col_slices.clear()
                 dicts.clear()
 

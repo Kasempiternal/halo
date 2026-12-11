@@ -49,10 +49,13 @@ description: >-
   window extraction (verified across all 1,114,112 codepoints with 0 missed) paired with single-call batched
   Python NFC verification; and (5) multi-threaded hardware-bitset BFD packing feeding a direct C99 writev()
   4-file Arrow IPC stream writer with live PyArrow header self-verification and content-sensitive
-  ShardFpSample fingerprinting. Achieves 72.6788x (+7,167.88%, 1,929.8 -> 140,252.5 rows/s, 51.820s -> 0.713s)
-  on qwen3-4b-data-processing-cpu16 and 79.3028x (+7,830.28%, 2,136,876.5 -> 169,460,275.2 tok/s,
-  48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests and 1.00 warm-up ratios
-  across 5 interleaved cold repeats on 16 pinned CPUs (0 GPUs).
+  ShardFpSample fingerprinting. When tokenizer_backend: hf is configured, _native_prep.c replaces Halo's Python
+  preprocessing, tokenization, and BFD packing loop while producing bit-identical token IDs and shard outputs
+  (with automatic fallback to stock Python/HF Rust when unsupported or HALO_NATIVE_DATA_PREP=0). Achieves
+  72.6788x (+7,167.88%, 1,929.8 -> 140,252.5 rows/s, 51.820s -> 0.713s) on qwen3-4b-data-processing-cpu16 and
+  79.3028x (+7,830.28%, 2,136,876.5 -> 169,460,275.2 tok/s, 48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16
+  with 100% bit-exact batch_digests and 1.00 warm-up ratios across 5 interleaved cold repeats on 16 pinned
+  CPUs (0 GPUs).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -176,7 +179,7 @@ writeup: "https://halo-silicon-wall.lovable.app"
 artifacts:
   - "competition/result.json"
 agents: []
-notes: "Team: @Kasempiternal (team lead), @jusKnows. CPU-only row; run.hardware left empty per competition FAQ. Same commit 0113506106968cbe7839a719b2f44009b0b496b3 also achieves 79.3028x (2,136,876.5 -> 169,460,275.2 tok/s, 48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests and 1.00 warm-up ratio."
+notes: "Team: @Kasempiternal (team lead), @jusKnows. CPU-only row; run.hardware left empty per competition FAQ. When tokenizer_backend: hf is selected, _native_prep.c replaces the Python preprocessing, tokenization, and BFD packing loop while producing bit-identical token IDs and shard outputs. trajectories: [] — no unredacted agent session transcripts are attached; all optimization experiments, ablations, and verification runs were driven interactively by @Kasempiternal and @jusKnows and are fully documented in competition/SUBMISSION.md and the public writeup (https://halo-silicon-wall.lovable.app). Same commit 0113506106968cbe7839a719b2f44009b0b496b3 also achieves 79.3028x (2,136,876.5 -> 169,460,275.2 tok/s, 48.668s -> 0.614s) on qwen3-4b-tokenization-cpu16 with 100% bit-exact batch_digests and 1.00 warm-up ratio."
 limitations: >-
   Applies to Linux x86_64/POSIX hosts with gcc available for raw-text (mode=text, non-VLM,
   train_on_completions_only=False) HF fast tokenizers using supported ByteLevel BPE (Qwen3, o200k, Tekken) or

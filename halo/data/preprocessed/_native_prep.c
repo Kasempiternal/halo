@@ -92,6 +92,7 @@ NP_INTERNAL void *np_alloc_huge(size_t nbytes);
 NP_INTERNAL int append_non_ascii_window(
     const uint8_t *s, size_t sl, uint8_t **buf_p, size_t *pos_p, size_t *cap_p
 );
+#define NP_CHK_THREAD_JOIN(tids, created) do { for (int32_t _j = 0; _j < (created); _j++) pthread_join((tids)[_j], NULL); } while (0)
 
 #if !defined(NP_SPLIT_BUILD) || defined(NP_PART_1)
 NP_INTERNAL void *np_alloc_huge(size_t nbytes) {
@@ -1749,6 +1750,7 @@ void *bpe_load_json(
             }
             if (fb_cnt == 1) m->single_added_fb = last_fb;
             AddedTok *sorted = (AddedTok *)malloc((a_cnt ? a_cnt : 1u) * sizeof(AddedTok));
+            if (!sorted) { free(atoks); free(aarena); bpe_free(m); goto fail_mmap; }
             int32_t bkt_pos[256];
             memcpy(bkt_pos, m->added_bkt_start, sizeof(bkt_pos));
             for (size_t i = 0; i < a_cnt; i++) {
@@ -1785,6 +1787,7 @@ void *bpe_load_json(
     memset(vslices, 0, sizeof(vslices));
     size_t v_span = (size_t)(v_inner_e - v_inner_s);
     const uint8_t *v_cur = v_inner_s;
+    int32_t v_created = 0;
     for (int32_t w = 0; w < v_nw; w++) {
         vslices[w].start = v_cur;
         vslices[w].model = m;
@@ -1797,9 +1800,16 @@ void *bpe_load_json(
             v_cur = vslices[w].end;
         }
         if (v_nw == 1) vocab_parse_worker(&vslices[w]);
-        else pthread_create(&vtids[w], NULL, vocab_parse_worker, &vslices[w]);
+        else {
+            if (pthread_create(&vtids[w], NULL, vocab_parse_worker, &vslices[w]) != 0) {
+                NP_CHK_THREAD_JOIN(vtids, v_created);
+                for (int32_t k = 0; k < v_nw; k++) { free(vslices[k].arena); free(vslices[k].items); }
+                bpe_free(m); goto fail_mmap;
+            }
+            v_created++;
+        }
     }
-    if (v_nw > 1) for (int32_t w = 0; w < v_nw; w++) pthread_join(vtids[w], NULL);
+    if (v_nw > 1) NP_CHK_THREAD_JOIN(vtids, v_created);
 
     size_t total_arena = 0, total_items = 0;
     int32_t max_vocab_id = -1;
@@ -1826,11 +1836,19 @@ void *bpe_load_json(
     }
 
     /* Parallel lock-free vocab_ht assembly */
+    int32_t vi_created = 0;
     for (int32_t w = 0; w < v_nw; w++) {
         if (v_nw == 1) vocab_insert_worker(&vslices[w]);
-        else pthread_create(&vtids[w], NULL, vocab_insert_worker, &vslices[w]);
+        else {
+            if (pthread_create(&vtids[w], NULL, vocab_insert_worker, &vslices[w]) != 0) {
+                NP_CHK_THREAD_JOIN(vtids, vi_created);
+                for (int32_t k = 0; k < v_nw; k++) { free(vslices[k].arena); free(vslices[k].items); }
+                bpe_free(m); goto fail_mmap;
+            }
+            vi_created++;
+        }
     }
-    if (v_nw > 1) for (int32_t w = 0; w < v_nw; w++) pthread_join(vtids[w], NULL);
+    if (v_nw > 1) NP_CHK_THREAD_JOIN(vtids, vi_created);
     for (int32_t w = 0; w < v_nw; w++) { free(vslices[w].arena); free(vslices[w].items); }
     m->vocab_arena_len = total_arena;
 
@@ -1883,6 +1901,7 @@ void *bpe_load_json(
     memset(mslices, 0, sizeof(mslices));
     size_t m_span = (size_t)(m_inner_e - m_inner_s);
     const uint8_t *m_cur = m_inner_s;
+    int32_t mc_created = 0;
     for (int32_t w = 0; w < m_nw; w++) {
         mslices[w].start = m_cur;
         mslices[w].is_pair_array = is_pair_array;
@@ -1909,9 +1928,15 @@ void *bpe_load_json(
             m_cur = mslices[w].end;
         }
         if (m_nw == 1) merge_count_worker(&mslices[w]);
-        else pthread_create(&mtids[w], NULL, merge_count_worker, &mslices[w]);
+        else {
+            if (pthread_create(&mtids[w], NULL, merge_count_worker, &mslices[w]) != 0) {
+                NP_CHK_THREAD_JOIN(mtids, mc_created);
+                bpe_free(m); goto fail_mmap;
+            }
+            mc_created++;
+        }
     }
-    if (m_nw > 1) for (int32_t w = 0; w < m_nw; w++) pthread_join(mtids[w], NULL);
+    if (m_nw > 1) NP_CHK_THREAD_JOIN(mtids, mc_created);
 
     uint32_t total_merges = 0;
     for (int32_t w = 0; w < m_nw; w++) {
@@ -1928,23 +1953,35 @@ void *bpe_load_json(
         size_t z_base = (size_t)mht_sz / (size_t)m_nw;
         size_t z_rem = (size_t)mht_sz % (size_t)m_nw;
         size_t z_cur = 0u;
+        int32_t mz_created = 0;
         for (int32_t w = 0; w < m_nw; w++) {
             size_t cnt = z_base + ((size_t)w < z_rem ? 1u : 0u);
             zslices[w].base = m->merge_ht + z_cur;
             zslices[w].n_slots = cnt;
             z_cur += cnt;
-            pthread_create(&mtids[w], NULL, merge_zero_worker, &zslices[w]);
+            if (pthread_create(&mtids[w], NULL, merge_zero_worker, &zslices[w]) != 0) {
+                NP_CHK_THREAD_JOIN(mtids, mz_created);
+                bpe_free(m); goto fail_mmap;
+            }
+            mz_created++;
         }
-        for (int32_t w = 0; w < m_nw; w++) pthread_join(mtids[w], NULL);
+        NP_CHK_THREAD_JOIN(mtids, mz_created);
     } else {
         memset(m->merge_ht, 0xFF, (size_t)mht_sz * sizeof(MergeSlot));
     }
 
+    int32_t mi_created = 0;
     for (int32_t w = 0; w < m_nw; w++) {
         if (m_nw == 1) merge_insert_worker(&mslices[w]);
-        else pthread_create(&mtids[w], NULL, merge_insert_worker, &mslices[w]);
+        else {
+            if (pthread_create(&mtids[w], NULL, merge_insert_worker, &mslices[w]) != 0) {
+                NP_CHK_THREAD_JOIN(mtids, mi_created);
+                bpe_free(m); goto fail_mmap;
+            }
+            mi_created++;
+        }
     }
-    if (m_nw > 1) for (int32_t w = 0; w < m_nw; w++) pthread_join(mtids[w], NULL);
+    if (m_nw > 1) NP_CHK_THREAD_JOIN(mtids, mi_created);
     for (int32_t w = 0; w < m_nw; w++) {
         if (mslices[w].err != 0) { bpe_free(m); goto fail_mmap; }
     }
@@ -2063,7 +2100,7 @@ NP_INTERNAL int32_t *encode_segment_o200k_tekken(
 NP_INTERNAL int32_t *encode_segment_gemma4(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, int32_t *dst
 );
-NP_INTERNAL void encode_document(
+NP_INTERNAL int encode_document(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, TokVec *out, int *nfc_flag
 );
 
@@ -2134,12 +2171,13 @@ static inline HeapNode heap_pop(HeapNode *h, int *sz) {
 }
 
 NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, size_t len, int32_t **out_buf, size_t *out_cap) {
+    if (len > (size_t)0x1FFFFFFFu) return -1;
     int32_t max_n = (int32_t)len;
     int32_t *sym = (int32_t *)malloc((size_t)max_n * sizeof(int32_t));
     int32_t *prev = (int32_t *)malloc((size_t)max_n * sizeof(int32_t));
     int32_t *next = (int32_t *)malloc((size_t)max_n * sizeof(int32_t));
-    int hcap = max_n * 4 + 64;
-    HeapNode *heap = (HeapNode *)malloc((size_t)hcap * sizeof(HeapNode));
+    size_t hcap = (size_t)max_n * 4u + 64u;
+    HeapNode *heap = (HeapNode *)malloc(hcap * sizeof(HeapNode));
     if (!sym || !prev || !next || !heap) { free(sym); free(prev); free(next); free(heap); return -1; }
 
     int32_t n;
@@ -2153,16 +2191,20 @@ NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, si
         prev[i] = i - 1;
         next[i] = (i + 1 < n) ? (i + 1) : -1;
     }
-    int hsz = 0;
+    size_t hsz = 0;
     for (int32_t i = 0; i + 1 < n; i++) {
         uint64_t mv = merge_lookup(m, (uint32_t)sym[i], (uint32_t)sym[i + 1]);
         if (mv != UINT64_MAX) {
             HeapNode hn = { (uint32_t)(mv >> 32), i, (uint32_t)mv };
-            heap_push(heap, &hsz, hn);
+            int hsz_i = (int)hsz;
+            heap_push(heap, &hsz_i, hn);
+            hsz = (size_t)hsz_i;
         }
     }
     while (hsz > 0) {
-        HeapNode top = heap_pop(heap, &hsz);
+        int hsz_i = (int)hsz;
+        HeapNode top = heap_pop(heap, &hsz_i);
+        hsz = (size_t)hsz_i;
         int32_t i = top.pos;
         if (sym[i] < 0) continue;
         int32_t j = next[i];
@@ -2180,17 +2222,31 @@ NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, si
         if (pi >= 0) {
             uint64_t mv2 = merge_lookup(m, (uint32_t)sym[pi], (uint32_t)sym[i]);
             if (mv2 != UINT64_MAX) {
-                if (hsz >= hcap) { hcap *= 2; heap = (HeapNode *)realloc(heap, (size_t)hcap * sizeof(HeapNode)); }
+                if (hsz >= hcap) {
+                    size_t nhcap = hcap * 2u;
+                    HeapNode *nh = (HeapNode *)realloc(heap, nhcap * sizeof(HeapNode));
+                    if (!nh) { free(sym); free(prev); free(next); free(heap); return -1; }
+                    heap = nh; hcap = nhcap;
+                }
                 HeapNode hn = { (uint32_t)(mv2 >> 32), pi, (uint32_t)mv2 };
-                heap_push(heap, &hsz, hn);
+                hsz_i = (int)hsz;
+                heap_push(heap, &hsz_i, hn);
+                hsz = (size_t)hsz_i;
             }
         }
         if (nj >= 0) {
             uint64_t mv2 = merge_lookup(m, (uint32_t)sym[i], (uint32_t)sym[nj]);
             if (mv2 != UINT64_MAX) {
-                if (hsz >= hcap) { hcap *= 2; heap = (HeapNode *)realloc(heap, (size_t)hcap * sizeof(HeapNode)); }
+                if (hsz >= hcap) {
+                    size_t nhcap = hcap * 2u;
+                    HeapNode *nh = (HeapNode *)realloc(heap, nhcap * sizeof(HeapNode));
+                    if (!nh) { free(sym); free(prev); free(next); free(heap); return -1; }
+                    heap = nh; hcap = nhcap;
+                }
                 HeapNode hn = { (uint32_t)(mv2 >> 32), i, (uint32_t)mv2 };
-                heap_push(heap, &hsz, hn);
+                hsz_i = (int)hsz;
+                heap_push(heap, &hsz_i, hn);
+                hsz = (size_t)hsz_i;
             }
         }
     }
@@ -2198,8 +2254,11 @@ NP_INTERNAL int bpe_encode_long_uncached(const BpeModel *m, const uint8_t *s, si
     int cnt = 0;
     for (int32_t i = 0; i >= 0; i = next[i]) cnt++;
     if ((size_t)cnt > *out_cap) {
-        *out_cap = (size_t)cnt + 64u;
-        *out_buf = (int32_t *)realloc(*out_buf, *out_cap * sizeof(int32_t));
+        size_t ncap = (size_t)cnt + 64u;
+        int32_t *nb = (int32_t *)realloc(*out_buf, ncap * sizeof(int32_t));
+        if (!nb) { free(sym); free(prev); free(next); free(heap); return -1; }
+        *out_buf = nb;
+        *out_cap = ncap;
     }
     int k = 0;
     for (int32_t i = 0; i >= 0; i = next[i]) (*out_buf)[k++] = sym[i];
@@ -3017,17 +3076,18 @@ static inline int32_t *encode_segment(
 }
 
 /* Precondition: out has at least `len` writable int32 slots (ByteLevel invariant: <= 1 tok/byte). */
-NP_INTERNAL void encode_document(
+NP_INTERNAL int encode_document(
     const BpeModel *m, PtCache *c, const uint8_t *s, size_t len, TokVec *out, int *nfc_flag
 ) {
-    if (len == 0u) return;
-    if (tokvec_ensure(out, len) != 0) return;
+    if (len == 0u) return 0;
+    if (len > (size_t)0x1FFFFFFFu) return -1;
+    if (tokvec_ensure(out, len) != 0) return -1;
     int32_t *dst = out->data + out->len;
 
     if (m->n_added == 0) {
         dst = encode_segment(m, c, s, len, dst, nfc_flag);
         out->len = (size_t)(dst - out->data);
-        return;
+        return 0;
     }
 
     size_t seg_start = 0;
@@ -3063,6 +3123,7 @@ NP_INTERNAL void encode_document(
     }
     if (seg_start < len) dst = encode_segment(m, c, s + seg_start, len - seg_start, dst, nfc_flag);
     out->len = (size_t)(dst - out->data);
+    return 0;
 }
 #endif
 
@@ -3113,7 +3174,10 @@ int32_t bpe_encode_single(void *model_ptr, const uint8_t *s, int32_t slen, int32
         if (!tv.data) return -2;
     }
     int dummy_nfc = 0;
-    encode_document(m, NULL, s, (size_t)slen, &tv, &dummy_nfc);
+    if (encode_document(m, NULL, s, (size_t)slen, &tv, &dummy_nfc) != 0 || tv.len > (size_t)0x7FFFFFFFu) {
+        free(tv.data);
+        return -3;
+    }
     *out_ids = tv.data;
     *out_len = (int32_t)tv.len;
     return 0;
@@ -3216,7 +3280,9 @@ static void *tokenize_arrow_worker(void *arg) {
     }
     out_offs[0] = 0;
     int64_t kept = 0;
-    int32_t cap_len = a->truncate ? (a->add_eos ? (a->max_length - 1) : a->max_length) : -1;
+    int32_t cap_len = a->truncate
+        ? (a->max_length > 0 ? (a->add_eos ? (a->max_length - 1) : a->max_length) : 0)
+        : -1;
     int check_nfc = (a->model->norm_kind == NORM_NFC);
 
     int32_t ci = 0;
@@ -3246,16 +3312,23 @@ static void *tokenize_arrow_worker(void *arg) {
 
         size_t before = tv.len;
         int nfc_flag = 0;
-        encode_document(a->model, &cache, ch->data_ptr + s0, slen, &tv, &nfc_flag);
+        if (encode_document(a->model, &cache, ch->data_ptr + s0, slen, &tv, &nfc_flag) != 0) {
+            out->err = -3; break;
+        }
         if (__builtin_expect(check_nfc && nfc_flag, 0)) {
             if ((size_t)n_sus >= sus_cap) {
-                sus_cap = sus_cap ? (sus_cap * 2u) : 32u;
-                sus = (int64_t *)realloc(sus, sus_cap * sizeof(int64_t));
-                sus_woffs = (int32_t *)realloc(sus_woffs, (sus_cap + 1u) * sizeof(int32_t));
-                if (!sus || !sus_woffs) { out->err = -5; break; }
+                size_t ncap = sus_cap ? (sus_cap * 2u) : 32u;
+                int64_t *ns = (int64_t *)realloc(sus, ncap * sizeof(int64_t));
+                if (!ns) { out->err = -5; break; }
+                sus = ns;
+                int32_t *nw = (int32_t *)realloc(sus_woffs, (ncap + 1u) * sizeof(int32_t));
+                if (!nw) { out->err = -5; break; }
+                sus_woffs = nw;
+                sus_cap = ncap;
                 if (n_sus == 0) sus_woffs[0] = 0;
             }
-            if (append_non_ascii_window(ch->data_ptr + s0, slen, &sus_wbytes, &sus_wpos, &sus_wcap) != 0) {
+            if (append_non_ascii_window(ch->data_ptr + s0, slen, &sus_wbytes, &sus_wpos, &sus_wcap) != 0 ||
+                sus_wpos >= 0x7FFFFFFFu) {
                 out->err = -6; break;
             }
             sus[n_sus++] = gr;
@@ -3368,11 +3441,24 @@ int32_t bpe_tokenize_arrow_chunks(
         active++;
     }
     if (active == 0) { *out_n_chunks = 0; return 0; }
+    int32_t created = 0;
     for (int32_t w = 0; w < active; w++) {
         if (active == 1) tokenize_arrow_worker(&wargs[w]);
-        else pthread_create(&tids[w], NULL, tokenize_arrow_worker, &wargs[w]);
+        else {
+            if (pthread_create(&tids[w], NULL, tokenize_arrow_worker, &wargs[w]) != 0) {
+                NP_CHK_THREAD_JOIN(tids, created);
+                for (int32_t j = 0; j < active; j++) {
+                    free(out_chunks[j].offs_ptr); free(out_chunks[j].vals_ptr);
+                    free(out_chunks[j].suspect_rows); free(out_chunks[j].sus_win_bytes); free(out_chunks[j].sus_win_offs);
+                    memset(&out_chunks[j], 0, sizeof(TokChunkOut));
+                }
+                *out_n_chunks = 0;
+                return -2;
+            }
+            created++;
+        }
     }
-    if (active > 1) for (int32_t w = 0; w < active; w++) pthread_join(tids[w], NULL);
+    if (active > 1) NP_CHK_THREAD_JOIN(tids, created);
 
     int32_t err = 0;
     for (int32_t w = 0; w < active; w++) if (out_chunks[w].err != 0) err = out_chunks[w].err;
@@ -3538,20 +3624,28 @@ NP_INTERNAL int bfd_pack_pieces_into_shard(
     if (blen + (size_t)n_bins + 1u > *bins_cap_p) {
         size_t nc = (*bins_cap_p ? *bins_cap_p * 2u : 2048u);
         while (nc < blen + (size_t)n_bins + 1u) nc *= 2u;
-        *ids_offs_p = (int32_t *)realloc(*ids_offs_p, nc * sizeof(int32_t));
-        *lens_offs_p = (int32_t *)realloc(*lens_offs_p, nc * sizeof(int32_t));
+        int32_t *nio = (int32_t *)realloc(*ids_offs_p, nc * sizeof(int32_t));
+        if (!nio) { free(order); free(bin_next); free(item_head); free(item_tail); free(item_next); return -1; }
+        *ids_offs_p = nio;
+        int32_t *nlo = (int32_t *)realloc(*lens_offs_p, nc * sizeof(int32_t));
+        if (!nlo) { free(order); free(bin_next); free(item_head); free(item_tail); free(item_next); return -1; }
+        *lens_offs_p = nlo;
         *bins_cap_p = nc;
     }
     if (tlen + batch_toks > *toks_cap_p) {
         size_t nc = (*toks_cap_p ? *toks_cap_p * 2u : (batch_toks * 4u + 65536u));
         while (nc < tlen + batch_toks) nc *= 2u;
-        *ids_vals_p = (int32_t *)realloc(*ids_vals_p, nc * sizeof(int32_t));
+        int32_t *niv = (int32_t *)realloc(*ids_vals_p, nc * sizeof(int32_t));
+        if (!niv) { free(order); free(bin_next); free(item_head); free(item_tail); free(item_next); return -1; }
+        *ids_vals_p = niv;
         *toks_cap_p = nc;
     }
     if (plen + (size_t)m_pieces > *pcs_cap_p) {
         size_t nc = (*pcs_cap_p ? *pcs_cap_p * 2u : 8192u);
         while (nc < plen + (size_t)m_pieces) nc *= 2u;
-        *lens_vals_p = (int32_t *)realloc(*lens_vals_p, nc * sizeof(int32_t));
+        int32_t *nlv = (int32_t *)realloc(*lens_vals_p, nc * sizeof(int32_t));
+        if (!nlv) { free(order); free(bin_next); free(item_head); free(item_tail); free(item_next); return -1; }
+        *lens_vals_p = nlv;
         *pcs_cap_p = nc;
     }
 
@@ -3616,26 +3710,36 @@ typedef struct {
     TokSlab *slab_head;
 } FusedPhase1Args;
 
-static void record_suspect_doc(
+static int record_suspect_doc(
     const uint8_t *s, uint32_t sl, int32_t valid_row_idx,
     int32_t **sus_lidx, int32_t **sus_offs, uint8_t **sus_bytes,
     int32_t *n_sus, int32_t *sus_cap, size_t *sus_bpos, size_t *sus_bcap
 ) {
     if (*n_sus >= *sus_cap) {
-        *sus_cap = *sus_cap ? (*sus_cap * 2) : 16;
-        *sus_lidx = (int32_t *)realloc(*sus_lidx, (size_t)(*sus_cap) * sizeof(int32_t));
-        *sus_offs = (int32_t *)realloc(*sus_offs, (size_t)(*sus_cap + 1) * sizeof(int32_t));
+        int32_t ncap = *sus_cap ? (*sus_cap * 2) : 16;
+        int32_t *nl = (int32_t *)realloc(*sus_lidx, (size_t)ncap * sizeof(int32_t));
+        if (!nl) return -1;
+        *sus_lidx = nl;
+        int32_t *no = (int32_t *)realloc(*sus_offs, (size_t)(ncap + 1) * sizeof(int32_t));
+        if (!no) return -1;
+        *sus_offs = no;
+        *sus_cap = ncap;
         if (*n_sus == 0) (*sus_offs)[0] = 0;
     }
+    if (*sus_bpos + sl > (size_t)0x7FFFFFFFu) return -1;
     if (*sus_bpos + sl > *sus_bcap) {
-        *sus_bcap = (*sus_bpos + sl) * 2u + 4096u;
-        *sus_bytes = (uint8_t *)realloc(*sus_bytes, *sus_bcap);
+        size_t nbcap = (*sus_bpos + sl) * 2u + 4096u;
+        uint8_t *nb = (uint8_t *)realloc(*sus_bytes, nbcap);
+        if (!nb) return -1;
+        *sus_bytes = nb;
+        *sus_bcap = nbcap;
     }
     memcpy(*sus_bytes + *sus_bpos, s, sl);
     *sus_bpos += sl;
     (*sus_lidx)[*n_sus] = valid_row_idx;
     (*n_sus)++;
     (*sus_offs)[*n_sus] = (int32_t)(*sus_bpos);
+    return 0;
 }
 
 static TokSlab *slab_ensure(TokSlab **head_p, size_t need) {
@@ -3724,11 +3828,15 @@ static void *fused_phase1_worker(void *arg) {
                 if (sl > raw_len - pos) { tp->err = -9; break; }
                 if (sl > 0u) {
                     int nfc_flag = 0;
-                    encode_document(a->model, &cache, raw + pos, sl, &tv, &nfc_flag);
+                    if (encode_document(a->model, &cache, raw + pos, sl, &tv, &nfc_flag) != 0) {
+                        tp->err = -13; break;
+                    }
                     if (__builtin_expect(check_nfc && nfc_flag, 0)) {
-                        record_suspect_doc(
-                            raw + pos, sl, n_valid, &sus_lidx, &sus_offs, &sus_bytes, &n_sus, &sus_cap, &sus_bpos, &sus_bcap
-                        );
+                        if (record_suspect_doc(
+                                raw + pos, sl, n_valid, &sus_lidx, &sus_offs, &sus_bytes, &n_sus, &sus_cap, &sus_bpos, &sus_bcap
+                            ) != 0) {
+                            tp->err = -14; break;
+                        }
                     }
                     n_valid++;
                     toffs[n_valid] = (int32_t)tv.len;
@@ -3742,8 +3850,10 @@ static void *fused_phase1_worker(void *arg) {
             } else {
                 const PqDict *d = &a->dicts[pg->rg_idx];
                 if (pg->n_vals > idx_cap) {
-                    idx_cap = pg->n_vals + 256;
-                    idx_buf = (uint32_t *)realloc(idx_buf, (size_t)idx_cap * sizeof(uint32_t));
+                    int32_t ncap = pg->n_vals + 256;
+                    uint32_t *nib = (uint32_t *)realloc(idx_buf, (size_t)ncap * sizeof(uint32_t));
+                    if (!nib) { tp->err = -7; goto done_page_dict; }
+                    idx_buf = nib; idx_cap = ncap;
                 }
                 int bw = raw[body_off];
                 if (decode_rle_bitpacked_u32(
@@ -3764,11 +3874,15 @@ static void *fused_phase1_worker(void *arg) {
                             if (sl > 0u) {
                                 const uint8_t *sp = d->raw + d->offs[di];
                                 int nfc_flag = 0;
-                                encode_document(a->model, &cache, sp, sl, &tv, &nfc_flag);
+                                if (encode_document(a->model, &cache, sp, sl, &tv, &nfc_flag) != 0) {
+                                    tp->err = -13; break;
+                                }
                                 if (__builtin_expect(check_nfc && nfc_flag, 0)) {
-                                    record_suspect_doc(
-                                        sp, sl, n_valid, &sus_lidx, &sus_offs, &sus_bytes, &n_sus, &sus_cap, &sus_bpos, &sus_bcap
-                                    );
+                                    if (record_suspect_doc(
+                                            sp, sl, n_valid, &sus_lidx, &sus_offs, &sus_bytes, &n_sus, &sus_cap, &sus_bpos, &sus_bcap
+                                        ) != 0) {
+                                        tp->err = -14; break;
+                                    }
                                 }
                                 n_valid++;
                                 toffs[n_valid] = (int32_t)tv.len;
@@ -3776,6 +3890,7 @@ static void *fused_phase1_worker(void *arg) {
                         }
                     }
                 }
+                done_page_dict:;
             }
         }
 
@@ -3842,8 +3957,26 @@ void *pq_fused_tokenize_phase1(
     }
     if (nw == 1) fused_phase1_worker(&wargs[0]);
     else {
-        for (int32_t w = 0; w < nw; w++) pthread_create(&tids[w], NULL, fused_phase1_worker, &wargs[w]);
-        for (int32_t w = 0; w < nw; w++) pthread_join(tids[w], NULL);
+        int32_t created = 0;
+        for (int32_t w = 0; w < nw; w++) {
+            if (pthread_create(&tids[w], NULL, fused_phase1_worker, &wargs[w]) != 0) {
+                NP_CHK_THREAD_JOIN(tids, created);
+                free(dp_idx);
+                for (int32_t i = 0; i < n_dp; i++) {
+                    free(out_pages[i].tok_offs);
+                    if (out_pages[i].owns_tok_vals) free(out_pages[i].tok_vals);
+                    free(out_pages[i].sus_local_idx); free(out_pages[i].sus_bytes); free(out_pages[i].sus_offs);
+                }
+                free(out_pages);
+                for (int32_t j = 0; j < nw; j++) {
+                    TokSlab *sl = wargs[j].slab_head;
+                    while (sl) { TokSlab *nxt = sl->next; free(sl->data); free(sl); sl = nxt; }
+                }
+                goto fail_d;
+            }
+            created++;
+        }
+        NP_CHK_THREAD_JOIN(tids, created);
     }
 
     free(dp_idx);
@@ -3851,6 +3984,19 @@ void *pq_fused_tokenize_phase1(
     free(dicts);
 
     FusedTokHandle *h = (FusedTokHandle *)calloc(1, sizeof(FusedTokHandle));
+    if (!h) {
+        for (int32_t i = 0; i < n_dp; i++) {
+            free(out_pages[i].tok_offs);
+            if (out_pages[i].owns_tok_vals) free(out_pages[i].tok_vals);
+            free(out_pages[i].sus_local_idx); free(out_pages[i].sus_bytes); free(out_pages[i].sus_offs);
+        }
+        free(out_pages);
+        for (int32_t w = 0; w < nw; w++) {
+            TokSlab *sl = wargs[w].slab_head;
+            while (sl) { TokSlab *nxt = sl->next; free(sl->data); free(sl); sl = nxt; }
+        }
+        return NULL;
+    }
     h->pages = out_pages; h->n_data_pages = n_dp;
     for (int32_t w = 0; w < nw; w++) {
         TokSlab *sl = wargs[w].slab_head;
@@ -3862,6 +4008,7 @@ void *pq_fused_tokenize_phase1(
         }
     }
     h->page_valid_prefix = (int64_t *)malloc((size_t)(n_dp + 1) * sizeof(int64_t));
+    if (!h->page_valid_prefix) { fused_tok_free(h); return NULL; }
     h->page_valid_prefix[0] = 0;
     int64_t tot_v = 0, tot_o = 0, tot_s = 0;
     for (int32_t i = 0; i < n_dp; i++) {
@@ -3899,7 +4046,7 @@ int32_t fused_tok_get_suspect_windows(
         for (int32_t i = 0; i < tp->n_sus; i++) {
             const uint8_t *s = tp->sus_bytes + tp->sus_offs[i];
             int32_t sl = tp->sus_offs[i + 1] - tp->sus_offs[i];
-            if (append_non_ascii_window(s, (size_t)sl, &buf, &bpos, &cap) != 0) {
+            if (append_non_ascii_window(s, (size_t)sl, &buf, &bpos, &cap) != 0 || bpos >= 0x7FFFFFFFu) {
                 free(buf);
                 return -2;
             }
@@ -4036,7 +4183,10 @@ static void *fused_phase2_worker(void *arg) {
 
             if (a->strategy == 0) {
                 if ((size_t)n_pcs >= pbuf_cap) {
-                    pbuf_cap *= 2u; pbuf = (PackPiece *)realloc(pbuf, pbuf_cap * sizeof(PackPiece));
+                    size_t ncap = pbuf_cap * 2u;
+                    PackPiece *np = (PackPiece *)realloc(pbuf, ncap * sizeof(PackPiece));
+                    if (!np) { out->err = -6; goto fail; }
+                    pbuf = np; pbuf_cap = ncap;
                 }
                 if (rl >= a->seq_length) {
                     pbuf[n_pcs].src = src; pbuf[n_pcs].copy_len = a->seq_length;
@@ -4052,7 +4202,10 @@ static void *fused_phase2_worker(void *arg) {
                     int32_t chunk = (total - pos < a->seq_length) ? (total - pos) : a->seq_length;
                     int32_t has_eos = ((pos + chunk) == total);
                     if ((size_t)n_pcs >= pbuf_cap) {
-                        pbuf_cap *= 2u; pbuf = (PackPiece *)realloc(pbuf, pbuf_cap * sizeof(PackPiece));
+                        size_t ncap = pbuf_cap * 2u;
+                        PackPiece *np = (PackPiece *)realloc(pbuf, ncap * sizeof(PackPiece));
+                        if (!np) { out->err = -6; goto fail; }
+                        pbuf = np; pbuf_cap = ncap;
                     }
                     pbuf[n_pcs].src = src + pos;
                     pbuf[n_pcs].copy_len = has_eos ? (chunk - 1) : chunk;
@@ -4102,6 +4255,7 @@ int32_t pq_fused_pack_phase2(
     pthread_t tids[128];
     FusedPhase2Args wargs[128];
     int32_t base = n_batches / ns, rem = n_batches % ns, cur = 0;
+    int32_t created = 0;
     for (int32_t s = 0; s < ns; s++) {
         int32_t cnt = base + (s < rem ? 1 : 0);
         wargs[s].handle = h; wargs[s].b_start = cur; wargs[s].b_end = cur + cnt;
@@ -4109,9 +4263,21 @@ int32_t pq_fused_pack_phase2(
         wargs[s].seq_length = seq_length; wargs[s].strategy = strategy; wargs[s].out = &shards_out[s];
         cur += cnt;
         if (ns == 1) fused_phase2_worker(&wargs[s]);
-        else pthread_create(&tids[s], NULL, fused_phase2_worker, &wargs[s]);
+        else {
+            if (pthread_create(&tids[s], NULL, fused_phase2_worker, &wargs[s]) != 0) {
+                NP_CHK_THREAD_JOIN(tids, created);
+                for (int32_t j = 0; j < ns; j++) {
+                    free(shards_out[j].ids_offs); free(shards_out[j].ids_vals);
+                    free(shards_out[j].lens_offs); free(shards_out[j].lens_vals);
+                    memset(&shards_out[j], 0, sizeof(PackedShardOut));
+                }
+                *out_n_shards = 0;
+                return -7;
+            }
+            created++;
+        }
     }
-    if (ns > 1) for (int32_t s = 0; s < ns; s++) pthread_join(tids[s], NULL);
+    if (ns > 1) NP_CHK_THREAD_JOIN(tids, created);
     int32_t err = 0;
     for (int32_t s = 0; s < ns; s++) if (shards_out[s].err != 0) err = shards_out[s].err;
     if (err != 0) {
@@ -4428,6 +4594,7 @@ int32_t pq_fused_pack_and_write_arrow(
     ArrowFileWriterArgs wargs[128];
     pthread_t wtids[128];
     int32_t base = kept / nf, rem = kept % nf, cur = 0;
+    int32_t created = 0;
     for (int32_t f = 0; f < nf; f++) {
         int32_t cnt = base + (f < rem ? 1 : 0);
         wargs[f].path = file_paths[f];
@@ -4439,9 +4606,20 @@ int32_t pq_fused_pack_and_write_arrow(
         wargs[f].err = 0;
         cur += cnt;
         if (nf == 1) arrow_file_writer_worker(&wargs[f]);
-        else pthread_create(&wtids[f], NULL, arrow_file_writer_worker, &wargs[f]);
+        else {
+            if (pthread_create(&wtids[f], NULL, arrow_file_writer_worker, &wargs[f]) != 0) {
+                NP_CHK_THREAD_JOIN(wtids, created);
+                for (int32_t i = 0; i < kept; i++) {
+                    free(shards[i].ids_offs); free(shards[i].ids_vals);
+                    free(shards[i].lens_offs); free(shards[i].lens_vals);
+                }
+                *out_n_shards = 0; *out_n_files = 0; *out_total_bins = 0;
+                return -7;
+            }
+            created++;
+        }
     }
-    if (nf > 1) for (int32_t f = 0; f < nf; f++) pthread_join(wtids[f], NULL);
+    if (nf > 1) NP_CHK_THREAD_JOIN(wtids, created);
 
     int32_t werr = 0;
     for (int32_t f = 0; f < nf; f++) if (wargs[f].err != 0) werr = wargs[f].err;
@@ -4516,7 +4694,10 @@ static void *flat_pack_worker(void *arg) {
             const int32_t *src = a->tok_vals + s0;
             if (a->strategy == 0) {
                 if ((size_t)n_pcs >= pbuf_cap) {
-                    pbuf_cap *= 2u; pbuf = (PackPiece *)realloc(pbuf, pbuf_cap * sizeof(PackPiece));
+                    size_t ncap = pbuf_cap * 2u;
+                    PackPiece *np = (PackPiece *)realloc(pbuf, ncap * sizeof(PackPiece));
+                    if (!np) { out->err = -5; goto fail; }
+                    pbuf = np; pbuf_cap = ncap;
                 }
                 if (rl >= a->seq_length) {
                     pbuf[n_pcs].src = src; pbuf[n_pcs].copy_len = a->seq_length;
@@ -4532,7 +4713,10 @@ static void *flat_pack_worker(void *arg) {
                     int32_t chunk = (total - pos < a->seq_length) ? (total - pos) : a->seq_length;
                     int32_t has_eos = ((pos + chunk) == total);
                     if ((size_t)n_pcs >= pbuf_cap) {
-                        pbuf_cap *= 2u; pbuf = (PackPiece *)realloc(pbuf, pbuf_cap * sizeof(PackPiece));
+                        size_t ncap = pbuf_cap * 2u;
+                        PackPiece *np = (PackPiece *)realloc(pbuf, ncap * sizeof(PackPiece));
+                        if (!np) { out->err = -5; goto fail; }
+                        pbuf = np; pbuf_cap = ncap;
                     }
                     pbuf[n_pcs].src = src + pos;
                     pbuf[n_pcs].copy_len = has_eos ? (chunk - 1) : chunk;
@@ -4583,6 +4767,7 @@ int32_t bfd_pack_flat_shards(
     pthread_t tids[128];
     FlatPackArgs wargs[128];
     int32_t base = n_batches / ns, rem = n_batches % ns, cur = 0;
+    int32_t created = 0;
     for (int32_t s = 0; s < ns; s++) {
         int32_t cnt = base + (s < rem ? 1 : 0);
         wargs[s].tok_offs = tok_offs; wargs[s].tok_vals = tok_vals; wargs[s].n_rows = n_rows;
@@ -4591,9 +4776,21 @@ int32_t bfd_pack_flat_shards(
         wargs[s].seq_length = seq_length; wargs[s].strategy = strategy; wargs[s].out = &shards_out[s];
         cur += cnt;
         if (ns == 1) flat_pack_worker(&wargs[s]);
-        else pthread_create(&tids[s], NULL, flat_pack_worker, &wargs[s]);
+        else {
+            if (pthread_create(&tids[s], NULL, flat_pack_worker, &wargs[s]) != 0) {
+                NP_CHK_THREAD_JOIN(tids, created);
+                for (int32_t j = 0; j < ns; j++) {
+                    free(shards_out[j].ids_offs); free(shards_out[j].ids_vals);
+                    free(shards_out[j].lens_offs); free(shards_out[j].lens_vals);
+                    memset(&shards_out[j], 0, sizeof(PackedShardOut));
+                }
+                *out_n_shards = 0;
+                return -5;
+            }
+            created++;
+        }
     }
-    if (ns > 1) for (int32_t s = 0; s < ns; s++) pthread_join(tids[s], NULL);
+    if (ns > 1) NP_CHK_THREAD_JOIN(tids, created);
     int32_t err = 0;
     for (int32_t s = 0; s < ns; s++) if (shards_out[s].err != 0) err = shards_out[s].err;
     if (err != 0) {
