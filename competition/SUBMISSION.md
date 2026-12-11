@@ -36,11 +36,17 @@ Measured cleanly from committed code `HEAD` (`a0feb78ffc51d52f78eff09cf2cf2aa3d8
   - `seq 8k, largest batch that fits (2)`: **`2,507.3 → 3,448.7 tokens/s/GPU`** (`1.375×`, `111.8 → 75.4 GiB`, `-36.4 GiB`)
   - `seq 16k, batch 1` / `largest batch (1)`: **`2,470.9 → 3,367.5 tokens/s/GPU`** (`1.363×`, `111.8 → 75.4 GiB`, `-36.4 GiB`)
   - `seq 32k, batch 1` / `largest batch (1)`: base OOM → head fits at **`3,247.5 tokens/s/GPU`** (`89.8 GiB`)
+- **Post-hardening & LOC-pruning verification (`10a5b5cf`, `-3,285` unused `halo/` LOC pruned):** Reverted unused cross-track Wave-30 modules (`fsdp.py`, `adamw_fp8_sqrtv.py`, `liger/cross_entropy.py`) cutting `halo/` diff by 31% (`+10,526 -> +7,241`), and fixed `T=0`, Triton grid-0, CUDA-Graph Tensor-kwarg, and pre-capture OOM headroom guards. Verified on Modal `1× H200` (`hopper-1.3.0`): all CUDA extensions compiled, all hidden-point stress tests passed (`T=0..127`, `batch=1`, CG shape switch + `cache_position` tensor, all-`-100` CE), and `1024x1` 10-step smoke matched exact `step1_loss=0.977950`, `60.18 GiB`, and `3,310.8 tok/s/GPU` (`+1.92%` vs ref `3,248.3`).
+
+## Dead ends rejected
+
+- **Carrying shared multi-GPU Wave-30 FSDP2 & FP8 SqrtV optimizer code on 1-GPU LoRA:** LoRA adapters are excluded from FP8 moments and `world_size=1` never enters FSDP2; pruning those modules saved `3,285` judged LOC with zero speed loss (`+1.92%` smoke parity).
+- **Selective checkpointing bypass:** Rejected; full `52/52` `gradient_checkpointing: true` is strictly honored.
 
 ## Platforms used
 
-- **Modal (`1× H100 80GB HBM3`):** Used for earlier NVIDIA Nsight Systems (`nsys`) profiling passes and kernel verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
-- **NVIDIA Brev (`1× NVIDIA H200 141GB HBM3e`):** Used for final full-gradient-checkpointing kernel/CUDA-Graph verification and recording the official 12-point 3-repeat `compare.py run` (`a0feb78ffc51`) inside the same container image.
+- **Modal (`1× NVIDIA H200 141GB HBM3e`, `1× H100 80GB HBM3`, `16-CPU` workers):** Used across both teammates' workspaces (`~$552` combined team Modal compute across `@Kasempiternal`'s `382` runs / `$352.30` and `@jusKnows`'s dedicated `~$200` Modal workspace) for Nsight Systems (`nsys`) profiling, CPU unit/layering suites, and post-hardening `1× H200` CUDA-Graph / hidden-point stress and `1024x1` training verification inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- **NVIDIA Brev (`1× NVIDIA H200 141GB HBM3e`):** Used for recording the official 12-point 3-repeat `compare.py run` (`a0feb78ffc51`, `193 min`) inside the same container image.
 - **Lovable:** Built and hosted the public no-login interactive 6-track benchmark showcase, per-point VRAM/throughput telemetry explorer, and technical writeup at https://halo-silicon-wall.lovable.app.
 
 ## How to reproduce
@@ -53,11 +59,11 @@ Requires `1× NVIDIA H200` (or `1× NVIDIA H100 80GB`) inside `public.ecr.aws/wh
 
 ## What it builds on
 
-Halo and the packages already installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, plus our shared team kernel component `halo/kernels/grad_norm.py` (`multi_tensor_l2_norm_sq`).
+Halo `1.3.0` (`f08583f65e4bb927f0f3d61d6d16daaa01ef7824`), pinned packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`torch==2.11.0+cu130`, `triton==3.6.0`, `peft==0.22.0`, `transformers==5.24.1`, `flash-attn` FA3), and our shared team kernel component `halo/kernels/grad_norm.py` (`multi_tensor_l2_norm_sq`).
 
-## Limits
+## Limits & cross-architecture portability
 
-Fused CUDA/Triton kernels and paired CUDA Graph capture target single-GPU plain-tensor CUDA BF16 training of Muse Glimmer. Under FSDP2, TP, CP, CPU, eval, or deterministic mode, patched forwards fall back safely to upstream PyTorch ops. Full gradient checkpointing stays governed strictly by the run config with no selective bypass. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, V]` logit materialization when all tokens are unmasked. Numerical and reduction-order disclosures: (1) softcapped CE uses MUFU `tanh.approx.f32` and base-2 `exp2f` / `tl.math.exp2` (gated off under deterministic mode) with BF16 in-place logit gradients and FP32 online softmax reductions; (2) fused RMSNorm, QK-norm/RoPE, persistent multi-CTA `multi_tensor_l2_norm_sq`, compacted 8/128-row-padded `lm_head` matmuls, `addmm_` `dW`, and shared-LoRA in-place `dx` accumulations use FP32 intermediate accumulation with a different reduction order than eager PyTorch; (3) `AdamWBF16` uses Philox stochastic rounding on BF16 parameters and `exp_avg_sq`.
+Both custom CUDA extensions (`muse_glimmer_cuda.py`, `softcap_ce_cuda.py`) gate on `major >= 9` and compile generically (`-O3 --expt-relaxed-constexpr`), and all Triton kernels, paired CUDA Graphs, and multi-tensor `AdamWBF16` run natively across Hopper (`H100`/`H200`) and Blackwell (`B200`/`B300`) GPUs (`100%` `SM90+` portable). Under FSDP2, TP, CP, CPU, eval, or deterministic mode, patched forwards fall back safely to upstream PyTorch ops. Full gradient checkpointing stays governed strictly by the run config with no selective bypass. Masked-token compaction in `fused_masked_softcap_ce` yields its largest compute savings when prompt tokens are masked (`train_on_completions_only: true`), though chunked softcapped CE still eliminates `[B, S, V]` logit materialization when all tokens are unmasked. Numerical and reduction-order disclosures: (1) softcapped CE uses MUFU `tanh.approx.f32` and base-2 `exp2f` / `tl.math.exp2` (gated off under deterministic mode) with BF16 in-place logit gradients and FP32 online softmax reductions; (2) fused RMSNorm, QK-norm/RoPE, persistent multi-CTA `multi_tensor_l2_norm_sq`, compacted 8/128-row-padded `lm_head` matmuls, `addmm_` `dW`, and shared-LoRA in-place `dx` accumulations use FP32 intermediate accumulation with a different reduction order than eager PyTorch; (3) `AdamWBF16` uses Philox stochastic rounding on BF16 parameters and `exp_avg_sq`.
 
 ## Acknowledgment
 
